@@ -18,15 +18,22 @@
 
 /**
  * Compute the go-live readiness verdict.
+ *
+ * REG-013 (P0): CONFIRMED critical code findings are launch-blocking, exactly
+ * like critical dependency CVEs — a low aggregate risk score must never
+ * conceal a release-blocking vulnerability. Confirmed high-severity code
+ * findings add review conditions (context-dependent release restriction).
+ *
  * @param {{
  *   deps: { critical: number; high: number };
+ *   code: { critical: number; high: number };
  *   ci: { noPipeline: boolean; noTests: boolean; noCoverage: boolean };
  *   appCheckOff: boolean | null; // true = Firebase App Check off, false = on, null = n/a
  *   disabledCount: number;
  * }} input
  * @returns {Readiness}
  */
-export function computeReadiness({ deps, ci, appCheckOff, disabledCount }) {
+export function computeReadiness({ deps, code, ci, appCheckOff, disabledCount }) {
   /** @type {string[]} */
   const conditions = [];
 
@@ -36,6 +43,14 @@ export function computeReadiness({ deps, ci, appCheckOff, disabledCount }) {
   }
   if (deps.high > 0) {
     conditions.push(`${deps.high} high dependency CVE(s) — upgrade before launch.`);
+  }
+
+  // REG-013: confirmed critical CODE findings block launch the same way.
+  if (code.critical > 0) {
+    conditions.push(`${code.critical} confirmed critical code finding(s) — resolve before launch.`);
+  }
+  if (code.high > 0) {
+    conditions.push(`${code.high} confirmed high code finding(s) — review before launch.`);
   }
 
   // CI maturity: a pipeline that runs tests and enforces coverage catches
@@ -58,8 +73,9 @@ export function computeReadiness({ deps, ci, appCheckOff, disabledCount }) {
     conditions.push(`${disabledCount} check(s) disabled — re-run with them enabled to complete the score.`);
   }
 
-  // Critical CVEs are launch-blocking; anything else is "ship with conditions";
-  // a clean bill produces "ready to go live".
-  const status = deps.critical > 0 ? 'no-go' : conditions.length > 0 ? 'conditional' : 'go';
+  // Critical CVEs OR confirmed critical code findings are launch-blocking;
+  // anything else is "ship with conditions"; a clean bill is "ready to go
+  // live".
+  const status = deps.critical > 0 || code.critical > 0 ? 'no-go' : conditions.length > 0 ? 'conditional' : 'go';
   return { status, conditions };
 }

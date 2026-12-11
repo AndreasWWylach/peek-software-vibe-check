@@ -240,8 +240,15 @@ export async function run(configPath, options) {
 
   // Go-live readiness: dependency CVE severity + CI maturity + App Check +
   // disabled checks — the signals the headline score deliberately excludes.
+  // REG-013: confirmed critical/high CODE findings now enter the verdict too.
+  /** @param {import('./types.mjs').Severity} severity */
+  const codeBySeverity = (severity) =>
+    codeFindings.filter(
+      (finding) => finding.severity === severity && (finding.assessment?.disposition ?? 'confirmed') === 'confirmed',
+    ).length;
   const readiness = computeReadiness({
     deps: { critical: dependencies.critical, high: dependencies.high },
+    code: { critical: codeBySeverity('critical'), high: codeBySeverity('high') },
     ci: {
       noPipeline: hasCiAdvisory(sorted, 'no-pipeline'),
       noTests: hasCiAdvisory(sorted, 'no-tests'),

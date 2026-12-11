@@ -15,34 +15,58 @@ import { detectAppCheckOff } from '../src/stack.mjs';
 
 const CLEAN_CI = { noPipeline: false, noTests: false, noCoverage: false };
 
+/** @param {Partial<Parameters<typeof computeReadiness>[0]>} overrides */
+function readiness(overrides) {
+  return computeReadiness({
+    deps: { critical: 0, high: 0 },
+    code: { critical: 0, high: 0 },
+    ci: CLEAN_CI,
+    appCheckOff: null,
+    disabledCount: 0,
+    ...overrides,
+  });
+}
+
 test('computeReadiness: clean app → go', () => {
-  const r = computeReadiness({ deps: { critical: 0, high: 0 }, ci: CLEAN_CI, appCheckOff: null, disabledCount: 0 });
+  const r = readiness({});
   assert.equal(r.status, 'go');
   assert.deepEqual(r.conditions, []);
 });
 
 test('computeReadiness: high CVEs + no coverage → conditional', () => {
-  const r = computeReadiness({ deps: { critical: 0, high: 3 }, ci: { ...CLEAN_CI, noCoverage: true }, appCheckOff: null, disabledCount: 0 });
+  const r = readiness({ deps: { critical: 0, high: 3 }, ci: { ...CLEAN_CI, noCoverage: true } });
   assert.equal(r.status, 'conditional');
   assert.ok(r.conditions.some((c) => c.includes('3 high')));
   assert.ok(r.conditions.some((c) => c.includes('coverage')));
 });
 
 test('computeReadiness: critical CVE → no-go', () => {
-  const r = computeReadiness({ deps: { critical: 2, high: 0 }, ci: CLEAN_CI, appCheckOff: null, disabledCount: 0 });
+  const r = readiness({ deps: { critical: 2, high: 0 } });
   assert.equal(r.status, 'no-go');
   assert.ok(r.conditions.some((c) => c.includes('2 critical')));
 });
 
+test('REG-013: confirmed critical code findings → no-go', () => {
+  const r = readiness({ code: { critical: 1, high: 0 } });
+  assert.equal(r.status, 'no-go');
+  assert.ok(r.conditions.some((c) => c.includes('1 confirmed critical code finding')));
+});
+
+test('REG-013: confirmed high code findings → conditional review', () => {
+  const r = readiness({ code: { critical: 0, high: 4 } });
+  assert.equal(r.status, 'conditional');
+  assert.ok(r.conditions.some((c) => c.includes('4 confirmed high code finding')));
+});
+
 test('computeReadiness: App Check off + disabled checks are conditions', () => {
-  const r = computeReadiness({ deps: { critical: 0, high: 0 }, ci: CLEAN_CI, appCheckOff: true, disabledCount: 1 });
+  const r = readiness({ appCheckOff: true, disabledCount: 1 });
   assert.equal(r.status, 'conditional');
   assert.ok(r.conditions.some((c) => c.includes('App Check')));
   assert.ok(r.conditions.some((c) => c.includes('1 check')));
 });
 
 test('computeReadiness: CI precedence — noPipeline beats noTests beats noCoverage', () => {
-  const r = computeReadiness({ deps: { critical: 0, high: 0 }, ci: { noPipeline: true, noTests: true, noCoverage: true }, appCheckOff: null, disabledCount: 0 });
+  const r = readiness({ ci: { noPipeline: true, noTests: true, noCoverage: true } });
   assert.deepEqual(r.conditions, ['No CI pipeline — tests and checks are not enforced on every change.']);
 });
 
