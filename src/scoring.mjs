@@ -100,22 +100,32 @@ export function severityPoints(severity) {
 }
 
 /**
- * Summarize dependency (CVE) findings by severity.
+ * Summarize dependency (CVE) findings by severity, distinguishing AFFECTED
+ * COMPONENTS (deduped package+ecosystem findings) from UNIQUE VULNERABILITIES
+ * (normalized CVE ids across all components — REG-002: module records are not
+ * vulnerability records, and neither count may masquerade as the other).
  *
  * Dependencies are reported separately from the code risk score: a CVE is a
  * different remediation ("upgrade this package") than a code flaw ("rewrite
  * this logic"), and the quiz's self-report score has no dependency axis.
  * @param {Finding[]} findings — any findings; only `kind === 'dependency'` count.
- * @returns {{ total: number; critical: number; high: number; medium: number; low: number }}
+ * @returns {{ total: number; components: number; vulnerabilities: number; critical: number; high: number; medium: number; low: number }}
  */
 export function summarizeDependencies(findings) {
   /** @type {Record<Severity, number>} */
   const counts = { critical: 0, high: 0, medium: 0, low: 0 };
+  /** @type {Set<string>} */
+  const cves = new Set();
   for (const finding of findings) {
-    if (finding.kind === 'dependency') counts[finding.severity] += 1;
+    if (finding.kind !== 'dependency') continue;
+    counts[finding.severity] += 1;
+    for (const cve of finding.dependency?.cveIds ?? []) cves.add(cve);
   }
+  const components = counts.critical + counts.high + counts.medium + counts.low;
   return {
-    total: counts.critical + counts.high + counts.medium + counts.low,
+    total: components,
+    components,
+    vulnerabilities: cves.size,
     critical: counts.critical,
     high: counts.high,
     medium: counts.medium,

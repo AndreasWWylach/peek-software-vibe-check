@@ -79,8 +79,13 @@
 
 /**
  * Dependency (CVE) severity rollup — reported separately from the code score.
+ * `total`/`components` count affected packages; `vulnerabilities` counts
+ * unique CVE ids (REG-002: the two quantities are different and neither may
+ * be presented as the other).
  * @typedef {Object} DependencySummary
- * @property {number} total — total dependency findings.
+ * @property {number} total — affected components (compat alias of `components`).
+ * @property {number} [components] - distinct affected package identities.
+ * @property {number} [vulnerabilities] - unique CVE/OSV ids across all components.
  * @property {number} critical
  * @property {number} high
  * @property {number} medium

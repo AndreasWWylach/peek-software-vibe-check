@@ -84,8 +84,10 @@ export function renderMarkdown(report) {
   lines.push('## Overall Risk');
   lines.push(`- **Your code:** ${riskScore.total} / ${riskScore.max} — ${TIER_EMOJI[riskScore.tier]} ${TIER_LABEL[riskScore.tier]}`);
   if (dependencies && dependencies.total > 0) {
+    // REG-002: affected components and unique vulnerabilities are DIFFERENT
+    // quantities — report both, never one dressed as the other.
     lines.push(
-      `- **Dependencies:** ${dependencies.total} known CVE(s) — ${severitySpread(dependencies)} (reported separately below)`,
+      `- **Dependencies:** ${dependencies.components ?? dependencies.total} affected package(s), ${dependencies.vulnerabilities ?? dependencies.total} unique CVE(s) — ${severitySpread(dependencies)} (reported separately below)`,
     );
   } else {
     lines.push('- **Dependencies:** none found.');

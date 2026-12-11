@@ -87,3 +87,21 @@ test('summarizeDependencies rolls up only dependency-kind findings', () => {
   assert.equal(summary.medium, 0);
   assert.equal(summary.low, 0);
 });
+
+test('REG-002: components and unique vulnerabilities are distinct quantities', () => {
+  /** @param {string} pkg @param {string[]} cves */
+  const dep = (pkg, cves) => ({
+    ...finding({ kind: 'dependency', severity: 'high', pillar: 'security' }),
+    dependency: { package: pkg, version: '1.0.0', ecosystem: 'npm', cveIds: cves },
+  });
+  // One vulnerability (CVE-A) affects two packages; another package carries
+  // two CVEs. 3 components, 3 unique CVEs — NOT 5 of anything.
+  const summary = summarizeDependencies([
+    dep('left-pad', ['CVE-A']),
+    dep('right-pad', ['CVE-A', 'CVE-B']),
+    dep('top-pad', ['CVE-B', 'CVE-C']),
+  ]);
+  assert.equal(summary.components, 3);
+  assert.equal(summary.vulnerabilities, 3); // A, B, C — CVE-A/CVE-B recurrences deduped
+  assert.equal(summary.total, 3);
+});
