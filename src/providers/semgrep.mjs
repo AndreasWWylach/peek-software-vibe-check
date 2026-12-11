@@ -246,8 +246,11 @@ export const semgrepProvider = {
     // TD-008 tenant sharpening: use the config's explicit tenant column when
     // present, else DISCOVER the tenant entity (aggregate root) from the app's
     // data layer. The config stays inert — only column names are read.
-    const hasGenericRule = ruleFiles.some((file) => file.endsWith(join('TD-008', 'typescript.yaml')));
-    if (hasGenericRule) {
+    // Gate on the ENABLED rule, not on the TS variant being present: a
+    // go-only config language-filters the TS variant out, but the materialized
+    // rule carries its own Go variant.
+    const hasTd008 = (config.enabledRules ?? []).includes('TD-008');
+    if (hasTd008) {
       const withoutGeneric = ruleFiles.filter(
         (file) => !file.endsWith(join('TD-008', 'typescript.yaml')),
       );
@@ -262,7 +265,14 @@ export const semgrepProvider = {
         ctx.log(`  TD-008 tenant scope: ${explicitColumn} (from config)`);
       } else if (discovery?.descriptor) {
         const descriptor = discovery.descriptor;
-        if (discovery.dataLayer === 'sql') {
+        // The materialized rule carries BOTH the Prisma (TS) variant and the
+        // database/sql + GORM (Go) variant. Raw SQL is checkable by the Go
+        // variant — so a Go app with SQL migrations gets the materialized
+        // rule; only non-Go SQL apps stay "not statically verifiable"
+        // (REG-009: honest disclosure where no checkable variant exists).
+        const isGo = (config.languages ?? []).some((language) => language.toLowerCase() === 'go');
+        const hasScopeColumns = (descriptor.scopeColumns?.length ?? 0) > 0;
+        if (discovery.dataLayer === 'sql' && (!isGo || !hasScopeColumns)) {
           // Raw SQL is not yet checkable by the Prisma query rule — report the
           // discovered tenant root honestly instead of pretending it was checked.
           ruleFiles = withoutGeneric;

@@ -23,7 +23,7 @@ import { commandAvailable } from '../src/proc.mjs';
 
 /** @typedef {import('../src/types.mjs').Report} Report */
 
-const FIXTURE = fileURLToPath(new URL('./fixtures/go-saas', import.meta.url));
+const FIXTURE = fileURLToPath(new URL('../examples/go-saas', import.meta.url));
 const semgrepAvailable = commandAvailable('semgrep');
 const gosecAvailable = commandAvailable('gosec');
 
