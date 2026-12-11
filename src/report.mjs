@@ -62,7 +62,7 @@ export function fixPath(teardownIds) {
  * @returns {string}
  */
 export function renderMarkdown(report) {
-  const { engine, generatedAt, riskScore, pillars, findings, skippedProviders, disabledChecks, notStaticallyVerifiable, dependencies } = report;
+  const { engine, generatedAt, riskScore, pillars, findings, skippedProviders, providerExecution, disabledChecks, notStaticallyVerifiable, dependencies } = report;
   const dependencyFindings = findings.filter((finding) => finding.kind === 'dependency');
   const testFindings = findings.filter((finding) => finding.inTests === true);
   const advisories = findings.filter((finding) => finding.advisory === true);
@@ -183,6 +183,20 @@ export function renderMarkdown(report) {
     for (const skipped of skippedProviders) {
       lines.push(`- **${skipped.id}** (${skipped.reason}): ${skipped.detail ?? ''}`);
     }
+  }
+
+  if (providerExecution && providerExecution.length > 0) {
+    lines.push('');
+    lines.push('## Provider Execution');
+    lines.push('| Provider | Status | Findings |');
+    lines.push('| --- | --- | ---: |');
+    for (const run of providerExecution) {
+      const status = run.status.replace(/-/g, ' ');
+      const count = run.status === 'completed-with-findings' || run.status === 'completed-without-findings' ? String(run.matches) : '—';
+      lines.push(`| ${run.provider} | ${status} | ${count} |`);
+    }
+    lines.push('');
+    lines.push('_Zero-match executions are genuine negative results; `—` means the provider never ran (missing prerequisite, not applicable, or failed)._');
   }
 
   if ((disabledChecks ?? []).length > 0) {

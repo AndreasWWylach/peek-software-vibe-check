@@ -63,6 +63,9 @@
  *   excluded from the risk score.
  * @property {string[]} [corroboratedBy] - provider ids of other engines that
  *   independently flagged the same issue (cross-tool confirmation).
+ * @property {import('./assessment.mjs').Assessment} [assessment] - A0 shared
+ *   contract: disposition, remediation mode, confidence, artifact role and the
+ *   recorded rationale (additive to the report schema).
  */
 
 /**
@@ -90,6 +93,13 @@
  * @property {string} id — provider id.
  * @property {'not-installed' | 'not-applicable' | 'error'} reason
  * @property {string | null} detail — human-readable explanation.
+ */
+
+/**
+ * A0 telemetry contract: one execution record per provider, distinguishing
+ * zero-match completions from partial runs and failures. Unknown measurements
+ * are null, never invented zeros. See `src/assessment.mjs`.
+ * @typedef {import('./assessment.mjs').ProviderExecution} ProviderExecution
  */
 
 /**
@@ -187,6 +197,7 @@
  * @property {Finding[]} findings
  * @property {DependencySummary} dependencies — CVE rollup (reported separately from the code score).
  * @property {SkipRecord[]} skippedProviders
+ * @property {ProviderExecution[]} [providerExecution] - A0 telemetry: one execution record per provider.
  * @property {DisabledCheck[]} disabledChecks — opt-in checks left disabled (not scored).
  * @property {Array<{ teardownId: string; title: string; guidance: string }>} notStaticallyVerifiable
  * @property {Calibration | undefined} calibration — self-report vs scan (when quiz data present).

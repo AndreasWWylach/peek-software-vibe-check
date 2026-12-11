@@ -1,0 +1,170 @@
+// This file is part of vibe-check — the open-source, local deep-scan engine from peek.software (https://peek.software) that audits AI-generated SaaS apps.
+// SPDX-License-Identifier: Apache-2.0
+
+// @ts-check
+/**
+ * @fileoverview A0 shared contracts — the finding assessment layer.
+ *
+ * Phase B backlog §1.1: one assessed finding feeds all developer-facing
+ * artifacts. This module defines the contracts between what a provider
+ * OBSERVES, what the engine ASSESSES it to mean, and what a coding agent
+ * should DO about it.
+ *
+ * First-iteration scope (interfaces, not full classifiers):
+ *   - disposition is derived from signals the engine already has
+ *     (`advisory`, `inTests`); 'suspected'/'hardening'/'suppressed' become
+ *     first-class in A3.
+ *   - unknown context stays explicitly unknown (confidence 'unknown').
+ *   - every disposition carries a `rationale` — suppression without a
+ *     recorded reason is forbidden by contract.
+ */
+import { severityRank } from './scoring.mjs';
+
+/** @typedef {import('./types.mjs').Finding} Finding */
+
+/** @typedef {'confirmed' | 'suspected' | 'hardening' | 'informational' | 'unsupported' | 'suppressed'} Disposition */
+/** @typedef {'fix' | 'investigate' | 'harden' | 'review' | 'none'} RemediationMode */
+/** @typedef {'high' | 'medium' | 'low' | 'unknown'} Confidence */
+/** @typedef {'production' | 'test' | 'build' | 'tooling' | 'unknown'} ArtifactRole */
+
+/**
+ * The assessment attached to every finding (additive to the public report
+ * schema — `peek-report.schema.json` defines it as optional).
+ * @typedef {Object} Assessment
+ * @property {Disposition} disposition — what the finding means.
+ * @property {RemediationMode} mode — what a coding agent should do about it.
+ * @property {Confidence} confidence — how sure the assessment is.
+ * @property {ArtifactRole} artifactRole — where the finding lives.
+ * @property {string} rationale — WHY this disposition was chosen (recorded
+ *   reason; mandatory — suppression without a reason is forbidden).
+ */
+
+/**
+ * Disposition → remediation-mode mapping (Phase B §1.1). Not one-to-one with
+ * disposition: a confirmed vulnerability may still need `investigate` before a
+ * safe fix strategy exists (A1 falls back conservatively).
+ * @type {Record<Disposition, RemediationMode>}
+ */
+export const DEFAULT_MODE_FOR_DISPOSITION = Object.freeze({
+  confirmed: 'fix',
+  suspected: 'investigate',
+  hardening: 'harden',
+  informational: 'none',
+  unsupported: 'review',
+  suppressed: 'none',
+});
+
+/**
+ * First-iteration disposition: informational findings are the ones the engine
+ * already classifies as advisory; everything else the provider pattern-verified
+ * is treated as confirmed. A3 will add suspected/hardening/suppressed.
+ * @param {Finding} finding
+ * @returns {Assessment}
+ */
+export function assessFinding(finding) {
+  if (finding.advisory === true) {
+    return {
+      disposition: 'informational',
+      mode: 'none',
+      confidence: 'high',
+      artifactRole: finding.inTests === true ? 'test' : 'production',
+      rationale: 'Provider observation, classified advisory by engine policy — reported, not scored.',
+    };
+  }
+
+  const artifactRole = finding.inTests === true ? 'test' : 'production';
+  // Teardown findings are catalog-backed (curated pattern + editorial facts);
+  // hygiene findings are provider heuristics; dependency findings are
+  // advisory-database backed.
+  const confidence = finding.kind === 'teardown' ? 'high' : finding.kind === 'dependency' ? 'high' : 'medium';
+
+  return {
+    disposition: 'confirmed',
+    mode: DEFAULT_MODE_FOR_DISPOSITION.confirmed,
+    confidence,
+    artifactRole,
+    rationale:
+      finding.kind === 'dependency'
+        ? 'Advisory-database match for an installed component.'
+        : finding.kind === 'teardown'
+          ? 'Curated teardown rule matched the pattern at the reported location.'
+          : 'Provider rule matched the pattern at the reported location.',
+  };
+}
+
+/**
+ * Attach an assessment to every finding (mutates a fresh copy — callers pass
+ * the sorted array before it is embedded in the report).
+ * @param {Finding[]} findings
+ * @returns {Finding[]} the same array (assessments attached in place).
+ */
+export function assessFindings(findings) {
+  for (const finding of findings) {
+    if (!finding.assessment) {
+      finding.assessment = assessFinding(finding);
+    }
+  }
+  return findings;
+}
+
+/**
+ * Provider execution status — the A0 telemetry contract (Phase B A5/B-08).
+ * Distinguishes successful zero-match runs from partial runs and failures.
+ * @typedef {'completed-with-findings' | 'completed-without-findings' | 'partially-completed' | 'excluded-by-scope' | 'not-applicable' | 'missing-prerequisite' | 'failed' | 'unsupported'} ExecutionStatus
+ */
+
+/**
+ * One provider's execution record. Measurements the provider does not expose
+ * are recorded as `null` (unknown) — NEVER invented as zero (B-08).
+ * @typedef {Object} ProviderExecution
+ * @property {string} provider — provider id.
+ * @property {ExecutionStatus} status
+ * @property {number} matches — findings emitted (0 is meaningful only for
+ *   completed runs).
+ * @property {number | null} eligibleFiles — unknown until A5.
+ * @property {number | null} analyzedFiles — unknown until A5.
+ * @property {number | null} skippedFiles — unknown until A5.
+ * @property {number | null} executedRules — unknown until A5.
+ * @property {string[]} limitations — machine-readable limitation notes.
+ */
+
+/**
+ * Build a provider execution record.
+ * @param {string} provider
+ * @param {ExecutionStatus} status
+ * @param {{ matches?: number; limitations?: string[] }} [options]
+ * @returns {ProviderExecution}
+ */
+export function executionRecord(provider, status, options = {}) {
+  return {
+    provider,
+    status,
+    matches: options.matches ?? 0,
+    eligibleFiles: null,
+    analyzedFiles: null,
+    skippedFiles: null,
+    executedRules: null,
+    limitations: options.limitations ?? [],
+  };
+}
+
+/**
+ * Severity-ordered disposition precedence for grouping (A1 uses the assessed
+ * findings; higher severity assessment wins the group's severity).
+ * @param {Disposition} disposition
+ * @returns {number} rank (higher = worse).
+ */
+export function dispositionRank(disposition) {
+  const order = /** @type {Record<Disposition, number>} */ ({
+    confirmed: 4,
+    suspected: 3,
+    hardening: 2,
+    informational: 1,
+    unsupported: 1,
+    suppressed: 0,
+  });
+  return order[disposition];
+}
+
+// Re-exported for consumers that group by severity rank without importing scoring.
+export { severityRank };

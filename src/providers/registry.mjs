@@ -15,21 +15,25 @@
 /** @typedef {import('../types.mjs').RunContext} RunContext */
 /** @typedef {import('../types.mjs').Finding} Finding */
 /** @typedef {import('../types.mjs').SkipRecord} SkipRecord */
+/** @typedef {import('../types.mjs').ProviderExecution} ProviderExecution */
 
 import { paint } from '../color.mjs';
+import { executionRecord } from '../assessment.mjs';
 
 /**
  * Run every registered provider that is both installed and applicable.
  * @param {Provider[]} providers
  * @param {ScanConfig} config
  * @param {RunContext} ctx
- * @returns {Promise<{ findings: Finding[]; skipped: SkipRecord[] }>}
+ * @returns {Promise<{ findings: Finding[]; skipped: SkipRecord[]; executions: ProviderExecution[] }>}
  */
 export async function runProviders(providers, config, ctx) {
   /** @type {Finding[]} */
   const findings = [];
   /** @type {SkipRecord[]} */
   const skipped = [];
+  /** @type {ProviderExecution[]} */
+  const executions = [];
 
   for (const provider of providers) {
     ctx.log(paint('36', `▸ ${provider.name} …`));
@@ -40,6 +44,7 @@ export async function runProviders(providers, config, ctx) {
         reason: 'not-installed',
         detail: `${provider.name} is not installed; install it to enable this check.`,
       });
+      executions.push(executionRecord(provider.id, 'missing-prerequisite'));
       ctx.log(paint('90', '  skipped (not installed)'));
       continue;
     }
@@ -50,6 +55,7 @@ export async function runProviders(providers, config, ctx) {
         reason: 'not-applicable',
         detail: `${provider.name} does not apply to this app.`,
       });
+      executions.push(executionRecord(provider.id, 'not-applicable'));
       ctx.log(paint('90', '  skipped (not applicable)'));
       continue;
     }
@@ -57,14 +63,20 @@ export async function runProviders(providers, config, ctx) {
     try {
       const found = await provider.run(config, ctx);
       findings.push(...found);
+      executions.push(
+        executionRecord(provider.id, found.length > 0 ? 'completed-with-findings' : 'completed-without-findings', {
+          matches: found.length,
+        }),
+      );
       // Positive counts stand out (yellow); zero is calm (dim).
       ctx.log(paint(found.length > 0 ? '33' : '90', `  ${found.length} finding(s)`));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       skipped.push({ id: provider.id, reason: 'error', detail: message });
+      executions.push(executionRecord(provider.id, 'failed', { limitations: [message] }));
       ctx.log(paint('31', `  error: ${message}`));
     }
   }
 
-  return { findings, skipped };
+  return { findings, skipped, executions };
 }

@@ -21,6 +21,11 @@
       "$ref": "#/definitions/dependencySummary"
     },
     "skippedProviders": { "type": "array", "items": { "$ref": "#/definitions/skippedProvider" } },
+    "providerExecution": {
+      "type": "array",
+      "description": "A0 telemetry: one execution record per provider. Status distinguishes zero-match completions from partial runs and failures; unknown measurements are null, never invented zeros.",
+      "items": { "$ref": "#/definitions/providerExecution" }
+    },
     "disabledChecks": { "type": "array", "items": { "$ref": "#/definitions/disabledCheck" } },
     "stack": {
       "type": "object",
@@ -130,6 +135,10 @@
         "dependency": { "anyOf": [{ "$ref": "#/definitions/dependencyInfo" }, { "type": "null" }] },
         "inTests": { "type": "boolean" },
         "advisory": { "type": "boolean" },
+        "assessment": {
+          "description": "A0 shared contract: disposition, remediation mode, confidence, artifact role and recorded rationale.",
+          "$ref": "#/definitions/assessment"
+        },
         "corroboratedBy": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
       }
     },
@@ -173,6 +182,44 @@
         "id": { "type": "string" },
         "reason": { "enum": ["not-installed", "not-applicable", "error"] },
         "detail": { "type": ["string", "null"] }
+      }
+    },
+    "assessment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["disposition", "mode", "confidence", "artifactRole", "rationale"],
+      "properties": {
+        "disposition": { "enum": ["confirmed", "suspected", "hardening", "informational", "unsupported", "suppressed"] },
+        "mode": { "enum": ["fix", "investigate", "harden", "review", "none"] },
+        "confidence": { "enum": ["high", "medium", "low", "unknown"] },
+        "artifactRole": { "enum": ["production", "test", "build", "tooling", "unknown"] },
+        "rationale": { "type": "string" }
+      }
+    },
+    "providerExecution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "status", "matches"],
+      "properties": {
+        "provider": { "type": "string" },
+        "status": {
+          "enum": [
+            "completed-with-findings",
+            "completed-without-findings",
+            "partially-completed",
+            "excluded-by-scope",
+            "not-applicable",
+            "missing-prerequisite",
+            "failed",
+            "unsupported"
+          ]
+        },
+        "matches": { "type": "integer", "minimum": 0 },
+        "eligibleFiles": { "type": ["integer", "null"], "minimum": 0 },
+        "analyzedFiles": { "type": ["integer", "null"], "minimum": 0 },
+        "skippedFiles": { "type": ["integer", "null"], "minimum": 0 },
+        "executedRules": { "type": ["integer", "null"], "minimum": 0 },
+        "limitations": { "type": "array", "items": { "type": "string" } }
       }
     },
     "disabledCheck": {

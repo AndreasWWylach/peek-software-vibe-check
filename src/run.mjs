@@ -44,6 +44,7 @@ import { detectAgentProvenance } from './agent-provenance.mjs';
 import { renderFixPrompts } from './fix-prompts.mjs';
 import { parseFixClaims, verifyFixClaims } from './claim-check.mjs';
 import { corroborateFindings, dedupeFindings, sortFindings } from './findings.mjs';
+import { assessFindings } from './assessment.mjs';
 import { computeScores, MAX_TOTAL_SCORE, summarizeDependencies } from './scoring.mjs';
 import { computeCalibration } from './calibration.mjs';
 import { computeReadiness } from './readiness.mjs';
@@ -141,7 +142,7 @@ export async function run(configPath, options) {
     log(`  agent provenance: ${agentProvenance.signals.join('; ')}`);
   }
 
-  const { findings, skipped } = await runProviders(
+  const { findings, skipped, executions } = await runProviders(
     [semgrepProvider, osvProvider, madgeProvider, sccProvider, gitleaksProvider, eslintProvider, testsProvider, firebaseProvider, rlsProvider, csrfProvider, corsProvider, depsProvider, headersProvider, rateLimitProvider, ciProvider, checkovProvider, hadolintProvider, trivyProvider, banditProvider, gosecProvider, phpstanProvider],
     config,
     ctx,
@@ -211,6 +212,12 @@ export async function run(configPath, options) {
       log(`  agent-log claims: ${verified.length} (${contradicted.length} contradicted, ${verified.filter((c) => c.status === 'holds').length} hold)`);
     }
   }
+  // A0 shared contract: every finding carries its assessment (disposition,
+  // remediation mode, confidence, artifact role, recorded rationale). Scoring
+  // and remediation consume the ASSESSED finding — the same object that feeds
+  // all three developer-facing artifacts.
+  assessFindings(sorted);
+
   // Dependency CVEs score separately: "upgrade this package" is not the same
   // remediation as "rewrite this code", and the quiz has no dependency axis.
   // Advisory findings (e.g. a secret in a conventional config file) are flagged
@@ -253,6 +260,7 @@ export async function run(configPath, options) {
     findings: sorted,
     dependencies,
     skippedProviders: skipped,
+    providerExecution: executions,
     disabledChecks: disabled,
     notStaticallyVerifiable: notVerifiable,
     stack,
