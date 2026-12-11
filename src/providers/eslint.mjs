@@ -8,12 +8,18 @@
  * The one language-native linter from the core-v1 tier (docs §5.7). It runs a
  * small, deterministic set of core rules against JS-family files and reports
  * findings as `kind: 'hygiene'`, pillar `qa` — cheap, high-signal coverage on
- * top of the teardown rules. TypeScript + the type-aware TD-044
- * (`no-floating-promises`) are deferred to a follow-up that ships
- * typescript-eslint.
+ * top of the teardown rules.
+ *
+ * TypeScript scope (REG-023): when the app is TypeScript AND the repo ships
+ * its own flat config (`eslint.config.{js,mjs,cjs}`), that config is used —
+ * the team's lint policy applies to `.ts` files, and typescript-eslint
+ * resolves from the config's own node_modules. TS repos without a config
+ * fall back to the shipped core config (JS-family files only); the shipped
+ * config deliberately has no typescript-eslint dependency. JS-only repos
+ * always use the shipped config (stable, dependency-free output).
  */
 import { existsSync } from 'node:fs';
-import { isAbsolute, relative } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commandAvailable, runCommandCapture } from '../proc.mjs';
 
@@ -24,6 +30,44 @@ import { commandAvailable, runCommandCapture } from '../proc.mjs';
 
 /** Absolute path to the shipped flat config (core rules only). */
 const ESLINT_CONFIG = fileURLToPath(new URL('../../rules/eslint/eslint.config.mjs', import.meta.url));
+
+/** Repo-level flat-config file names (checked in order, ESLint 9 flat config). */
+const REPO_CONFIG_NAMES = ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs'];
+
+/**
+ * The repo's own ESLint flat config, when present.
+ * @param {string} repoRoot
+ * @returns {string | null} absolute path, or null.
+ */
+export function repoEslintConfig(repoRoot) {
+  for (const name of REPO_CONFIG_NAMES) {
+    const path = join(repoRoot, name);
+    if (existsSync(path)) return path;
+  }
+  return null;
+}
+
+/**
+ * Does the config list one of the JS-family languages (case-insensitive)?
+ * `typescript` is included — REG-023: a TS repo with a flat config must not
+ * be silently excluded.
+ * @param {import('../types.mjs').ScanConfig} config
+ * @returns {boolean}
+ */
+function isJsFamily(config) {
+  return (config.languages ?? []).some((language) =>
+    ['javascript', 'js', 'typescript'].includes(language.toLowerCase()),
+  );
+}
+
+/**
+ * Has TypeScript been detected (drives the repo-config selection)?
+ * @param {import('../types.mjs').ScanConfig} config
+ * @returns {boolean}
+ */
+function hasTypeScript(config) {
+  return (config.languages ?? []).some((language) => language.toLowerCase() === 'typescript');
+}
 
 /** Map ESLint severity numbers (2 = error, 1 = warning) to our enum. */
 const SEVERITY = /** @type {Record<number, Severity>} */ ({
@@ -36,20 +80,28 @@ export const eslintProvider = {
   id: 'eslint',
   name: 'ESLint (language linter)',
   available: () => commandAvailable('eslint'),
-  applicable: (config) =>
-    (config.languages ?? []).some((language) => ['javascript', 'js'].includes(language)),
-  async run(_config, ctx) {
+  applicable: (config) => isJsFamily(config),
+  async run(config, ctx) {
     const targets = ctx.targets.filter((target) => existsSync(target));
     if (targets.length === 0) {
       ctx.log('  no existing targets — nothing to scan');
       return [];
     }
 
+    // TypeScript repos use their own flat config (REG-023) so .ts files are
+    // actually linted with the team's policy; everyone else gets the shipped
+    // deterministic core config.
+    const repoConfig = hasTypeScript(config) ? repoEslintConfig(ctx.repoRoot) : null;
+    if (repoConfig) {
+      ctx.log(`  using repo config: ${relative(ctx.repoRoot, repoConfig)}`);
+    }
+    const configArg = repoConfig ?? ESLINT_CONFIG;
+
     // eslint exits 1 when errors are present (warnings-only exits 0; a
     // files-not-matched situation exits 2) — capture stdout in all cases.
     const { stdout } = runCommandCapture(
       'eslint',
-      ['--config', ESLINT_CONFIG, '--format', 'json', '--no-warn-ignored', ...targets],
+      ['--config', configArg, '--format', 'json', '--no-warn-ignored', ...targets],
       { cwd: ctx.repoRoot },
     );
     return parseEslintJson(stdout).map((item) => toFinding(item, ctx.repoRoot));
