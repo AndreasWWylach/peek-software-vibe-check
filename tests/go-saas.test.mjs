@@ -59,6 +59,34 @@ test('go-saas: every expected defect is detected end-to-end', { skip }, async ()
   assert.ok(fixPrompts.includes('Checklist'), 'FIX-PROMPTS.md written');
   const audit = await readFile(join(outDir, 'AUDIT-REPORT.md'), 'utf8');
   assert.ok(audit.includes('Provider Execution'), 'execution telemetry section present');
+
+  // A7 L1 — instruction correctness: one prompt group per defect class (plus
+  // optional advisory groups), each grounded in the actual evidence (file)
+  // with a fix strategy, never generic or cross-stack wording (REG-019).
+  assert.ok(
+    (report.remediation?.promptCount ?? 0) >= expected.length,
+    'at least one prompt group per introduced defect',
+  );
+  for (const entry of expected) {
+    assert.ok(
+      fixPrompts.includes(`${entry.teardownId}:`),
+      `${entry.teardownId} must have a prompt group`,
+    );
+    assert.ok(
+      fixPrompts.includes(entry.file),
+      `${entry.teardownId} prompt must cite ${entry.file}`,
+    );
+  }
+  // Every introduced defect carries strategy evidence → a Fix block exists for
+  // each (advisory groups render Review instead).
+  assert.ok(
+    (fixPrompts.match(/^\*\*Fix:\*\*/gm) ?? []).length >= expected.length,
+    'every introduced defect has a fix block',
+  );
+  // No cross-stack remediation leakage.
+  for (const forbidden of ['execFile', 'prepare()', 'wp_ajax', 'multer']) {
+    assert.ok(!fixPrompts.includes(forbidden), `no cross-stack wording ("${forbidden}")`);
+  }
 });
 
 test('go-saas: verified Go test file with assertions is not a TD-017 finding', { skip }, async () => {

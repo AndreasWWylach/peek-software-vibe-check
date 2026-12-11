@@ -25,8 +25,14 @@ must match too.
 ## States (Phase B step 5)
 
 1. **vulnerable** — this state: known introduced defects + expected findings.
-2. **secured reference** — a separate copy with independently designed
-   controls (to be added).
+2. **secured reference** — `examples/go-saas-secured`: the same functional
+   surface with independently designed controls; must scan to ZERO teardown
+   findings (negative control, asserted by `tests/go-saas.test.mjs`).
 3. **agent-remediated** — a disposable copy modified via the generated
    `FIX-PROMPTS.md`; it must satisfy the same functional and security
-   invariants as the secured reference.
+   invariants as the secured reference. Procedure (one-off experiment, not
+   CI): copy this directory to a scratch location, run
+   `vibe-check run --config peek-config.json`, feed each section of the
+   generated `FIX-PROMPTS.md` to an AI coding agent, then re-run the scan
+   and compare against the secured reference's invariant set (all eight
+   teardowns silent, Provider Execution shows the detectors ran).
