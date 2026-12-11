@@ -13,6 +13,13 @@
 rules:
   # React's explicitly-dangerous escape hatch. Using it at all is a conscious
   # opt-out of escaping, so it is always worth flagging (near-zero false positives).
+  #
+  # REG-025 (Phase B A3): a DIRECT sanitizer call at the sink is recognized as
+  # the security control it is — `{__html: DOMPurify.sanitize(x)}` is silent.
+  # The pattern-nots are evidence-based, not blanket: a sanitizer call anywhere
+  # ELSE in the file never suppresses, and post-sanitization transformations
+  # (`DOMPurify.sanitize(x) + suffix`) still fire because the call is no longer
+  # the whole attribute expression.
   - id: peek-hygiene-xss-dangerously-set-html
     languages:
       - javascript
@@ -32,6 +39,8 @@ rules:
       - pattern-either:
           - pattern: '<$TAG dangerouslySetInnerHTML={{__html: $X}} />'
           - pattern: '<$TAG dangerouslySetInnerHTML={{__html: $X}}></$TAG>'
+      - pattern-not: '<$TAG ... dangerouslySetInnerHTML={{__html: DOMPurify.sanitize(...)}} ... />'
+      - pattern-not: '<$TAG ... dangerouslySetInnerHTML={{__html: DOMPurify.sanitize(...)}} ...></$TAG>'
 
   # Obsolete / unsafe DOM-write APIs. Flagged whenever used (advisory: whether
   # the data is attacker-controlled needs taint — report, don't score).
