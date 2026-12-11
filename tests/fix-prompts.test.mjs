@@ -116,3 +116,77 @@ test('renderFixPrompts handles reports without findings', () => {
   assert.equal(count, 0);
   assert.ok(markdown.includes('No actionable findings'));
 });
+
+test('A1: incompatible strategies never share a group (REG-018)', () => {
+  const groups = groupRemediationFindings([
+    finding({
+      kind: 'teardown', teardownId: 'TD-016', title: 'Hardcoded secret', file: 'src/a.ts', line: 1,
+      fixSummary: 'Rotate the Stripe key in the dashboard and move it to the Stripe secret store.',
+    }),
+    finding({
+      kind: 'teardown', teardownId: 'TD-016', title: 'Hardcoded secret', file: 'src/b.ts', line: 2,
+      fixSummary: 'Move the secret to the environment and rotate it.',
+    }),
+    finding({
+      kind: 'teardown', teardownId: 'TD-016', title: 'Hardcoded secret', file: 'src/c.ts', line: 3,
+      fixSummary: 'Move the secret to the environment and rotate it.',
+    }),
+  ]);
+  assert.equal(groups.length, 2, 'Stripe-specific and generic strategies split');
+  assert.equal(groups.find((g) => g.fixSummary?.includes('Stripe'))?.locations.length, 1);
+  assert.equal(groups.find((g) => !g.fixSummary?.includes('Stripe'))?.locations.length, 2);
+});
+
+test('A1: mode derivation — fix, investigate (safe fallback), review', () => {
+  const groups = groupRemediationFindings([
+    finding({ kind: 'teardown', teardownId: 'TD-033', title: 'SQL concat', file: 'a.ts', fixSummary: 'Use placeholders.' }),
+    finding({ kind: 'hygiene', title: 'Opaque thing', file: 'b.ts', fixSummary: null }),
+    finding({ kind: 'hygiene', title: 'Conventional config secret', file: 'c.ts', advisory: true }),
+  ]);
+  const byTitle = new Map(groups.map((g) => [g.title, g]));
+  assert.equal(byTitle.get('SQL concat')?.mode, 'fix');
+  assert.equal(byTitle.get('Opaque thing')?.mode, 'investigate', 'no strategy → investigate, never invent');
+  assert.equal(byTitle.get('Conventional config secret')?.mode, 'review');
+});
+
+test('A1: permutation invariance — any finding order renders identical prompts', () => {
+  const findings = [
+    finding({ kind: 'teardown', teardownId: 'TD-033', title: 'SQL concat', file: 'src/a.ts', line: 10, fixSummary: 'Use placeholders.', message: 'SQL built by concatenation.' }),
+    finding({ kind: 'teardown', teardownId: 'TD-033', title: 'SQL concat', file: 'src/b.ts', line: 20, fixSummary: 'Use placeholders.', message: 'SQL built by concatenation.' }),
+    finding({ kind: 'teardown', teardownId: 'TD-016', title: 'Hardcoded secret', file: 'src/c.ts', line: 3, fixSummary: 'Rotate and move to env.' }),
+    finding({ kind: 'hygiene', title: 'XSS dom write', file: 'src/d.ts', line: 4, advisory: true, source: { provider: 'semgrep', ruleId: 'xss-dom-write' } }),
+  ];
+  const reference = renderFixPrompts({ ...BASE_REPORT, findings }).markdown;
+  for (let i = 0; i < 5; i += 1) {
+    const shuffled = [...findings].sort(() => Math.random() - 0.5);
+    const rendered = renderFixPrompts({ ...BASE_REPORT, findings: shuffled }).markdown;
+    assert.equal(rendered, reference, `permutation ${i} differs`);
+  }
+});
+
+test('A1: rendered prompt shows mode; investigate mode never prints a Fix block', () => {
+  const report = {
+    ...BASE_REPORT,
+    findings: [
+      finding({ kind: 'hygiene', title: 'Opaque thing', file: 'src/b.ts', line: 7, message: 'Provider observation.', fixSummary: null }),
+    ],
+  };
+  const { markdown } = renderFixPrompts(report);
+  assert.ok(markdown.includes('Mode:** Investigate'), 'mode line present');
+  assert.ok(markdown.includes('**Investigate:**'), 'investigation instructions instead of a fix');
+  assert.ok(!markdown.includes('**Fix:**'), 'no invented fix block');
+});
+
+test('A1: fix-mode prompts carry the control-preservation guardrail (REG-024)', () => {
+  const report = {
+    ...BASE_REPORT,
+    findings: [
+      finding({
+        kind: 'teardown', teardownId: 'TD-033', title: 'SQL concat', file: 'src/db.ts', line: 45,
+        message: 'SQL assembled by string concatenation.', fixSummary: 'Pass values as placeholders.',
+      }),
+    ],
+  };
+  const { markdown } = renderFixPrompts(report);
+  assert.ok(markdown.includes('sanitizers, signature verification, checksums'), 'guardrail text');
+});

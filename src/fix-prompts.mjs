@@ -16,6 +16,7 @@ import { severityRank } from './scoring.mjs';
 
 /** @typedef {import('./types.mjs').Finding} Finding */
 /** @typedef {import('./types.mjs').Report} Report */
+/** @typedef {import('./assessment.mjs').RemediationMode} RemediationMode */
 
 /** One remediation group: findings that share a fix. */
 /**
@@ -24,8 +25,9 @@ import { severityRank } from './scoring.mjs';
  * @property {string} title — group heading.
  * @property {string | null} teardownId — TD id (teardown groups only).
  * @property {string | null} ruleId — hygiene rule id (hygiene groups only).
- * @property {string | null} message — shared explanation (first non-empty).
- * @property {string | null} fixSummary — shared fix.
+ * @property {string | null} message — shared explanation (deterministic pick).
+ * @property {string | null} fixSummary — shared fix (the group's strategy evidence).
+ * @property {RemediationMode} mode — fix / investigate / review (REG-008, B-03).
  * @property {Array<{ file: string; line: number | null; note: string }>} locations
  * @property {Array<{ package: string; ecosystem: string | null; cveIds: string[] }>} packages
  * @property {'critical' | 'high' | 'medium' | 'low'} severity — the group's highest severity.
@@ -35,13 +37,20 @@ import { severityRank } from './scoring.mjs';
 /**
  * Group actionable findings into remediation groups.
  *
- * - Teardown findings group by `(teardownId, title)` — one fix per defect class.
- * - Hygiene findings group by `(ruleId, title)`.
- * - Dependency CVEs collapse into ONE group — "upgrade these packages" is a
- *   single remediation, listing every affected package.
+ * A1 contracts (Phase B backlog A1):
+ * - **Conservative grouping (REG-018/B-03):** findings group only on POSITIVE
+ *   evidence of a compatible strategy — same teardown/hygiene id, same title
+ *   AND the same fixSummary text. Different fix text (e.g. the catalog's
+ *   Stripe-specific TD-016 wording next to a provider's generic wording) splits
+ *   into separate groups instead of contaminating one prompt.
+ * - **Permutation invariance:** every merge (message/fixSummary pick, group
+ *   order, location order) is deterministic — the output does not depend on
+ *   provider ordering or finding discovery sequence.
+ * - **Dependency CVEs** collapse into ONE group — "upgrade these packages" is
+ *   a single remediation, listing every affected package.
  *
  * Groups are ordered by highest severity first (teardown groups beat equal
- * hygiene groups — curated fixes outrank linter noise).
+ * hygiene groups — curated fixes outrank linter noise), then by title and key.
  * @param {Finding[]} findings
  * @returns {RemediationGroup[]}
  */
@@ -60,6 +69,10 @@ export function groupRemediationFindings(findings) {
       group.severity = finding.severity;
     }
     if (group.advisory && !finding.advisory) group.advisory = false;
+    // Deterministic shared-text picks (permutation invariance): prefer
+    // non-empty, then the lexicographically smallest wording.
+    group.message = betterText(group.message, finding.message);
+    group.fixSummary = betterText(group.fixSummary, finding.fixSummary);
     if (finding.kind === 'dependency' && finding.dependency) {
       group.packages.push({
         package: finding.dependency.package,
@@ -79,27 +92,74 @@ export function groupRemediationFindings(findings) {
     });
   }
 
-  return [...byKey.values()].sort((a, b) => {
+  const groups = [...byKey.values()];
+  for (const group of groups) {
+    group.mode = deriveMode(group);
+    // Deterministic member ordering (insertion order depends on provider
+    // execution order — sort by file/line for permutation invariance).
+    group.locations.sort((a, b) => a.file.localeCompare(b.file) || (a.line ?? 0) - (b.line ?? 0));
+    group.packages.sort((a, b) => {
+      const byName = a.package.localeCompare(b.package);
+      if (byName !== 0) return byName;
+      return (a.ecosystem ?? '').localeCompare(b.ecosystem ?? '');
+    });
+  }
+
+  return groups.sort((a, b) => {
     const sev = severityRank(b.severity) - severityRank(a.severity);
     if (sev !== 0) return sev;
     // Curated teardown fixes outrank linter noise at equal severity.
     /** @param {RemediationGroup} g */
     const curated = (g) => (g.kind === 'teardown' ? 0 : g.kind === 'dependency' ? 2 : 1);
-    return curated(a) - curated(b);
+    const kind = curated(a) - curated(b);
+    if (kind !== 0) return kind;
+    const title = a.title.localeCompare(b.title);
+    if (title !== 0) return title;
+    // Total order: groups sharing severity/kind/title differ by strategy/id.
+    return `${a.teardownId ?? a.ruleId ?? ''}:${a.fixSummary ?? ''}`.localeCompare(`${b.teardownId ?? b.ruleId ?? ''}:${b.fixSummary ?? ''}`);
   });
 }
 
 /**
- * A stable, dedup-safe key for one remediation group.
+ * Pick the deterministic "better" of two texts: non-empty wins over null, then
+ * lexicographically smallest (so equal groups merge identically in any order).
+ * @param {string | null} current
+ * @param {string | null | undefined} incoming
+ * @returns {string | null}
+ */
+function betterText(current, incoming) {
+  const next = incoming ?? null;
+  if (!current) return next;
+  if (!next) return current;
+  return next < current ? next : current;
+}
+
+/**
+ * Derive the group's remediation mode from its evidence (B-03 safe fallback):
+ * a group without a verified correction strategy becomes 'investigate' — the
+ * generator must never invent an implementation.
+ * @param {RemediationGroup} group
+ * @returns {RemediationMode}
+ */
+function deriveMode(group) {
+  if (group.kind === 'dependency') return 'fix'; // universal upgrade strategy
+  if (group.advisory) return 'review'; // informational — act only if intended
+  return group.fixSummary ? 'fix' : 'investigate';
+}
+
+/**
+ * A stable, dedup-safe key for one remediation group — includes the strategy
+ * text so incompatible strategies can never share a group (REG-018).
  * @param {Finding} finding
  * @returns {string}
  */
 function remediationKey(finding) {
   if (finding.kind === 'dependency') return 'dep:all';
+  const strategy = finding.fixSummary?.trim() ?? '';
   if (finding.kind === 'teardown') {
-    return `td:${finding.teardownId ?? '?'}:${finding.title}`;
+    return `td:${finding.teardownId ?? '?'}:${finding.title}:${strategy}`;
   }
-  return `hy:${finding.source?.ruleId ?? '?'}:${finding.title}`;
+  return `hy:${finding.source?.ruleId ?? '?'}:${finding.title}:${strategy}`;
 }
 
 /**
@@ -119,6 +179,7 @@ function emptyGroup(finding, key) {
     ruleId: finding.kind === 'hygiene' ? (finding.source?.ruleId ?? key) : null,
     message: isDependency ? null : finding.message,
     fixSummary: isDependency ? null : finding.fixSummary,
+    mode: isDependency ? 'fix' : 'investigate', // re-derived after the loop
     locations: [],
     packages: [],
     severity: finding.severity,
@@ -156,7 +217,7 @@ export function renderFixPrompts(report) {
   lines.push('');
   groups.forEach((group, index) => {
     const sev = group.severity.toUpperCase();
-    lines.push(`- [ ] ${index + 1}. ${groupHeading(group)} — ${sev}`);
+    lines.push(`- [ ] ${index + 1}. ${groupHeading(group)} — ${sev} — ${group.mode.toUpperCase()}`);
   });
   lines.push('');
   lines.push('---');
@@ -164,6 +225,8 @@ export function renderFixPrompts(report) {
 
   groups.forEach((group, index) => {
     lines.push(`## Fix ${index + 1} — ${groupHeading(group)}`);
+    lines.push('');
+    lines.push(`**Mode:** ${modeBlurb(group.mode)}`);
     lines.push('');
 
     const locations = group.kind === 'dependency' ? group.packages : group.locations;
@@ -199,9 +262,27 @@ export function renderFixPrompts(report) {
         lines.push(group.message);
         lines.push('');
       }
-      if (group.fixSummary) {
+      if (group.mode === 'fix' && group.fixSummary) {
         lines.push('**Fix:**');
         lines.push(group.fixSummary);
+        lines.push('');
+      } else if (group.mode === 'investigate') {
+        // B-03 safe fallback / REG-016: no verified strategy attached — the
+        // prompt must request review, never invent an implementation.
+        lines.push('**Investigate:**');
+        lines.push(
+          'No verified correction strategy is attached to this group. Confirm',
+          'the defect at each location, design a fix that matches this codebase,',
+          'and only then apply it.',
+        );
+        lines.push('');
+      } else {
+        // mode 'review' — informational observations.
+        lines.push('**Review:**');
+        lines.push(
+          'This observation is advisory (not scored). Act only if it matches',
+          'your intent — otherwise record why you intentionally left it.',
+        );
         lines.push('');
       }
       if (group.teardownId) {
@@ -216,6 +297,13 @@ export function renderFixPrompts(report) {
       '- Then search this codebase for the same pattern and fix those occurrences too.',
       '- Do not change unrelated behavior, and keep the public API/UX identical.',
     );
+    if (group.mode === 'fix') {
+      // REG-024: remediation must preserve existing security controls.
+      lines.push(
+        '- Do not remove or weaken existing security controls while fixing —',
+        'sanitizers, signature verification, checksums and auth checks stay.',
+      );
+    }
     lines.push('');
     lines.push('**Verify:**');
     lines.push(
@@ -247,4 +335,26 @@ export function renderFixPrompts(report) {
 function groupHeading(group) {
   const id = group.teardownId ?? group.ruleId;
   return id ? `${id}: ${group.title}` : group.title;
+}
+
+/**
+ * One-line instruction per remediation mode (REG-008).
+ * @param {RemediationMode} mode
+ * @returns {string}
+ */
+function modeBlurb(mode) {
+  switch (mode) {
+    case 'fix':
+      return 'Fix — apply the correction below, then verify with a re-scan.';
+    case 'harden':
+      return 'Harden — apply the suggested improvement if it fits your threat model.';
+    case 'investigate':
+      return 'Investigate — no verified correction strategy is attached; confirm the defect and design the fix before changing anything.';
+    case 'review':
+      return 'Review — advisory observation; act only if it matches your intent.';
+    case 'none':
+      return 'No action — recorded for awareness only.';
+    default:
+      return mode;
+  }
 }
