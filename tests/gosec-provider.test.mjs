@@ -13,11 +13,12 @@ import { join } from 'node:path';
 import { gosecProvider, parseGosecJson } from '../src/providers/gosec.mjs';
 import { banditProvider } from '../src/providers/bandit.mjs';
 
-test('parseGosecJson maps SQLi/shell TDs to teardowns, others to advisory hygiene', () => {
+test('parseGosecJson maps SQLi/taint-verified shell TDs, G204 stays advisory', () => {
   const stdout = JSON.stringify({
     Issues: [
       { rule_id: 'G201', severity: 'HIGH', confidence: 'HIGH', details: 'SQL string formatting', file: '/repo/app.go', line: '9', column: '5' },
       { rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'Subprocess launched with variable', file: '/repo/app.go', line: '8', column: '10' },
+      { rule_id: 'G702', severity: 'HIGH', confidence: 'HIGH', details: 'Command injection via taint analysis', file: '/repo/app.go', line: '11', column: '20' },
       { rule_id: 'G104', severity: 'LOW', confidence: 'LOW', details: 'Errors unhandled', file: '/repo/app.go', line: '3', column: '1' },
     ],
   });
@@ -30,14 +31,53 @@ test('parseGosecJson maps SQLi/shell TDs to teardowns, others to advisory hygien
   assert.equal(sql?.severity, 'high');
   assert.equal(sql?.line, 9);
 
+  // G204 (variable in subprocess) is common in legitimate Go code — advisory.
   const shell = findings.find((f) => f.source.ruleId === 'G204');
-  assert.equal(shell?.teardownId, 'TD-042');
-  assert.equal(shell?.kind, 'teardown');
+  assert.equal(shell?.teardownId, null);
+  assert.equal(shell?.kind, 'hygiene');
+  assert.equal(shell?.advisory, true);
+
+  // G702 is taint-VERIFIED command injection — scored TD-042.
+  const taintShell = findings.find((f) => f.source.ruleId === 'G702');
+  assert.equal(taintShell?.teardownId, 'TD-042');
+  assert.equal(taintShell?.kind, 'teardown');
 
   const generic = findings.find((f) => f.source.ruleId === 'G104');
   assert.equal(generic?.kind, 'hygiene');
   assert.equal(generic?.teardownId, null);
   assert.equal(generic?.advisory, true);
+});
+
+test('G101 becomes TD-016 only next to a quoted secret literal', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-check-gosec-'));
+  try {
+    // OAuth client ID in a struct literal — gosec flags the literal opening.
+    writeFileSync(
+      join(root, 'oauth.go'),
+      'package oauth\n\ntype OAuth struct {\n\tClientId string\n}\n\nfunc New() OAuth {\n\treturn OAuth{\n\t\tClientId: "abc123",\n\t}\n}\n',
+    );
+    // Hardcoded secret on a single line.
+    writeFileSync(
+      join(root, 'hard.go'),
+      'package main\n\nvar apiKey = "AKIAIOSFODNN7EXAMPLE"\n',
+    );
+    const stdout = JSON.stringify({
+      Issues: [
+        { rule_id: 'G101', severity: 'HIGH', confidence: 'HIGH', details: 'Potential hardcoded credentials', file: join(root, 'oauth.go'), line: '6', column: '10' },
+        { rule_id: 'G101', severity: 'HIGH', confidence: 'HIGH', details: 'Potential hardcoded credentials', file: join(root, 'hard.go'), line: '3', column: '13' },
+      ],
+    });
+
+    const findings = parseGosecJson(stdout, root);
+    const oauth = findings.find((f) => f.file.endsWith('oauth.go'));
+    assert.equal(oauth?.teardownId, null);
+    assert.equal(oauth?.advisory, true);
+    const hard = findings.find((f) => f.file.endsWith('hard.go'));
+    assert.equal(hard?.teardownId, 'TD-016');
+    assert.equal(hard?.kind, 'teardown');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('gosec applicable gates on the go language', () => {

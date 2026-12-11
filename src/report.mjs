@@ -227,6 +227,7 @@ function renderStack(stack) {
   }
   if (stack.prisma) parts.push('Prisma ORM');
   if (stack.sql) parts.push('SQL migrations');
+  if (stack.go) parts.push('Go backend');
   if (stack.express) parts.push('Express');
 
   // PHP backends (composer.json markers). Pimcore is Symfony-based and always

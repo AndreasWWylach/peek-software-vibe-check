@@ -245,6 +245,24 @@ test('renderMarkdown renders a brief App Stack summary from detected markers', (
   assert.ok(markdown.includes('Stripe payments'), markdown);
 });
 
+test('renderMarkdown names the Go backend when the go marker is set', () => {
+  const report = {
+    engine: { name: 'vibe-check', version: '0.1.0', commit: 'abc1234' },
+    generatedAt: '2026-11-13T00:00:00.000Z',
+    riskScore: { total: 0, max: 350, tier: 'green', riskPercentage: 0 },
+    pillars: [],
+    findings: [],
+    dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
+    skippedProviders: [],
+    notStaticallyVerifiable: [],
+    stack: { go: true, sql: true },
+  };
+
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.ok(markdown.includes('Go backend'), markdown);
+  assert.ok(markdown.includes('SQL migrations'), markdown);
+});
+
 test('renderMarkdown omits the App Stack section when no markers were detected', () => {
   const report = {
     engine: { name: 'vibe-check', version: '0.1.0', commit: 'abc1234' },
