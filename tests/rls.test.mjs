@@ -184,6 +184,21 @@ CREATE TABLE logs (id BIGINT PRIMARY KEY);
   assert.equal(findings[0].severity, 'high');
 });
 
+test('REG-001/014: remediation never invents an ownership column', async () => {
+  const findings = await runProvider(
+    `
+CREATE TABLE logs (id BIGINT PRIMARY KEY);
+`,
+    { sql: true, postgres: true },
+  );
+  const [finding] = findings;
+  const fix = finding.fixSummary ?? '';
+  assert.match(fix, /ENABLE ROW LEVEL SECURITY/);
+  assert.match(fix, /investigate|Investigate/, 'investigation-first wording');
+  assert.match(fix, /actual ownership column/i, 'column must come from the schema');
+  assert.doesNotMatch(fix, /tenant_id/, 'no invented tenant column');
+});
+
 test('rlsProvider: a MySQL repo yields no findings', async () => {
   const findings = await runProvider(
     `

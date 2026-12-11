@@ -188,7 +188,10 @@ function unprotectedTableFinding(table, clientDirect) {
 
   const fixSummary = hasPolicies
     ? `Add a migration that runs \`ALTER TABLE ${table.table} ENABLE ROW LEVEL SECURITY;\` so the existing policies take effect.`
-    : `Add a migration that enables RLS and adds a tenant-scoped policy, e.g. \`ALTER TABLE ${table.table} ENABLE ROW LEVEL SECURITY; CREATE POLICY tenant_access ON ${table.table} USING (tenant_id = current_setting('app.tenant_id')::uuid);\``;
+    // REG-001/REG-014: investigation-first — the engine does not know this
+    // table's ownership column (or whether it is tenant-scoped at all), so it
+    // must never generate a policy with an invented `tenant_id` column.
+    : `Investigate whether \`${table.table}\` is tenant-scoped (or deliberately global / single-tenant), then add a migration that runs \`ALTER TABLE ${table.table} ENABLE ROW LEVEL SECURITY;\` and a policy on the table's ACTUAL ownership column from this schema — never apply a copy-paste policy with an unverified column name.`;
 
   return {
     id: `rls:${table.file}:${table.table}`,
