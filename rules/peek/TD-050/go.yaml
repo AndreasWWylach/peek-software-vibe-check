@@ -1,0 +1,64 @@
+# This file is part of vibe-check — the open-source, local deep-scan engine from peek.software (https://peek.software) that audits AI-generated SaaS apps.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Go note: a handler registered via a func literal inside the route setup
+# (`mux.HandleFunc("/webhook", func(w, r) {...})`) is not matchable by the
+# pattern engine in the current semgrep build — metavariable function params
+# never bind. The rule therefore targets NAMED handler functions whose name
+# carries the webhook signal, which is the idiomatic Go layout anyway.
+
+rules:
+  - id: peek-td-050-unverified-webhook-go
+    languages:
+      - go
+    severity: ERROR
+    message: Webhook handler decodes the raw request body directly — no provider-signature verification, so anyone can forge a webhook and flip billing state.
+    metadata:
+      peek:
+        teardownId: TD-050
+        pillar: security
+        severity: critical
+        title: Unverified payment webhook
+        fixSummary: 'Verify the signature before acting (Stripe uses webhook.ConstructEvent on the raw body; PayPal uses POST /v1/notifications/verify-webhook-signature).'
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: |
+              func $NAME($WRITER http.ResponseWriter, $REQ *http.Request) {
+                ...
+                json.NewDecoder($REQ.Body).Decode(&$EVENT)
+                ...
+              }
+          - pattern: |
+              func $NAME($WRITER http.ResponseWriter, $REQ *http.Request) {
+                ...
+                json.Unmarshal($BODY, &$EVENT)
+                ...
+              }
+          - pattern: |
+              func ($RECV) $NAME($WRITER http.ResponseWriter, $REQ *http.Request) {
+                ...
+                json.NewDecoder($REQ.Body).Decode(&$EVENT)
+                ...
+              }
+          - pattern: |
+              func ($RECV) $NAME($WRITER http.ResponseWriter, $REQ *http.Request) {
+                ...
+                json.Unmarshal($BODY, &$EVENT)
+                ...
+              }
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: '(?i).*(webhook|stripe|paypal).*'
+      - pattern-not: |
+          func $NAME($WRITER http.ResponseWriter, $REQ *http.Request) {
+            ...
+            $X.ConstructEvent(...)
+            ...
+          }
+      - pattern-not: |
+          func $NAME($WRITER http.ResponseWriter, $REQ *http.Request) {
+            ...
+            $X.VerifySignature(...)
+            ...
+          }

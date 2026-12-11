@@ -1,0 +1,29 @@
+# This file is part of vibe-check — the open-source, local deep-scan engine from peek.software (https://peek.software) that audits AI-generated SaaS apps.
+# SPDX-License-Identifier: Apache-2.0
+
+rules:
+  - id: peek-td-032-unauthenticated-handler-go
+    languages:
+      - go
+    severity: ERROR
+    message: Identity taken from the request — trust the authenticated session, never client-supplied ids.
+    metadata:
+      peek:
+        teardownId: TD-032
+        pillar: security
+        severity: critical
+        title: Unauthenticated request handler
+        fixSummary: Take the identity from the authenticated session — never from the request.
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: '$R.URL.Query().Get($FIELD)'
+          - pattern: '$R.Form.Get($FIELD)'
+          - pattern: '$R.FormValue($FIELD)'
+          - pattern: '$R.PostFormValue($FIELD)'
+      - metavariable-regex:
+          metavariable: $R
+          regex: '^(r|req|request)$'
+      - metavariable-regex:
+          metavariable: $FIELD
+          regex: '(?i).*(user.?id|uid|owner.?id|account.?id).*'

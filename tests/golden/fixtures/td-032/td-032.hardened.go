@@ -1,0 +1,18 @@
+package fixtures
+
+import "net/http"
+
+type session struct {
+	UserID  string
+	OwnerID string
+}
+
+// HARDENED: identity comes from the authenticated session; request values are
+// not identity keys, so nothing here should fire.
+func handler(r *http.Request, s session) {
+	uid := s.UserID
+	owner := s.OwnerID
+	page := r.URL.Query().Get("page")
+	email := r.FormValue("email")
+	_, _, _, _ = uid, owner, page, email
+}
