@@ -39,19 +39,60 @@ const DEFAULTS = {
 };
 
 /**
- * Common assertion call shapes across Jest/Vitest/Mocha/Chai/Node/Python/PHP. A
- * test file containing none of these almost certainly verifies nothing.
+ * Common assertion call shapes across Jest/Vitest/Mocha/Chai/Node/Python/PHP
+ * AND Go (`t.Error/Fatal/Fail…`, testify `require./assert.`). A test file
+ * containing none of these almost certainly verifies nothing.
+ *
+ * Deliberately excluded (go-starter post-triage refinement, REG-003):
+ * `t.Run` (subtest container), `t.Log/Logf`, `t.Helper`, `t.Skip` are NOT
+ * verification evidence. `require.` only matches the dotted testify form, so
+ * CommonJS `require('./x')` never counts.
  */
 const ASSERTION_RE =
-  /(expect\s*\(|\.should\s*\(|\.should\b|assert[A-Z_]|\bassert\b|assert\s*\(|fail\s*\()/i;
+  /(expect\s*\(|\.should\s*\(|\.should\b|assert[A-Z_]|\bassert\b|assert\s*\(|fail\s*\(|\bt\.(Errorf?|Fatalf?|FailNowf?|Fail)\b|require\.)/i;
+
+/**
+ * Additional Go verification evidence (recognized patterns, REG-020):
+ *   - `// Output:` — Go example-test output comparison.
+ *   - `helper(t, …)` — any call whose FIRST argument is the literal `t`:
+ *     Go helpers that receive `*testing.T` can fail the test (custom
+ *     assertion runners, shared harnesses like `authtest.RunGrants(t, …)`).
+ * Excluded: `func TestXxx(t *testing.T)` DECLARATIONS (lookbehind for
+ * `func `), the `func` keyword itself and control keywords, and `t.Run(...)`
+ * (there `t` is the receiver, not the first argument). Generic helper
+ * instantiations are supported: `refuseCommandArgument[T](t, …)`.
+ */
+const GO_VERIFICATION_RE =
+  /(\/\/\s*Output:|(?<!\bfunc\s)(?:\b(?!func|if|for|switch|select|go|defer|return|case|range|var|type|map|chan)[A-Za-z_]\w*(?:\[[^\]]+\])?\()\s*t\b)/;
+
+/**
+ * A Go test file whose ONLY test function is `TestMain` is a package harness
+ * (`os.Exit(dbtest.RunInOwnDatabase(m))`), not an assertion-bearing test case.
+ */
+const GO_TEST_FUNC_RE =
+  /func\s+(?:\(\s*\w+\s+\*?[\w.]+\s*\)\s*)?(Test\w+)\s*\(/g;
 
 /**
  * Test *declaration* shapes — a file that defines test cases. Fakes, mocks and
  * helpers that merely live under a `test/` dir are not test cases and are not
  * judged for assertions.
+ *
+ * `@Test` is matched case-SENSITIVELY with a `(?!\w.)` guard: the previous
+ * case-insensitive `@Test` matched `@test.com` email addresses and
+ * `@testing-library` imports (the LastSaaS campaign root cause — Go test files
+ * and `setup.ts` were wrongly admitted past this gate).
+ *
+ * Go test functions are matched by a SEPARATE case-sensitive pattern
+ * (`GO_TEST_DECL_RE`): Go requires the exported `Test` prefix, so lowercase
+ * `testUsers()` helpers must not count as declarations.
  */
 const TEST_DECL_RE =
-  /(\b(test|it|describe|spec|suite)\s*\(|def\s+test_|function\s+test|@Test|@pytest\.mark)/i;
+  /(\b(test|it|describe|spec|suite)\s*\(|def\s+test_|function\s+test|@Test(?![\w.])|@pytest\.mark)/i;
+
+/** Case-sensitive Go test-function declarations (`func TestXxx(t *testing.T)`,
+ *  testify suites `func (s *Suite) TestXxx()`). */
+const GO_TEST_DECL_RE =
+  /func\s+(?:\(\s*\w+\s+\*?[\w.]+\s*\)\s*)?Test\w+\s*\(/;
 
 /** @type {Provider} */
 export const testsProvider = {
@@ -82,6 +123,7 @@ export const testsProvider = {
     /** @type {Finding[]} */
     const findings = [];
     let withoutAssertions = 0;
+    let skippedHarness = 0;
     for (const repoFile of testFiles) {
       let content = '';
       try {
@@ -91,13 +133,25 @@ export const testsProvider = {
       }
       // Only judge files that actually declare tests — helpers/fakes/mocks
       // under a test/ dir are fixtures, not test cases.
-      if (!TEST_DECL_RE.test(content)) continue;
+      if (!TEST_DECL_RE.test(content) && !GO_TEST_DECL_RE.test(content)) continue;
+      // Shell test scripts use `test`/`[ ]` shell builtins, not code-style
+      // assertion calls — judging them would be a false positive; skip and
+      // disclose the limitation in the message wording.
+      if (repoFile.endsWith('.sh')) continue;
+      // A package harness (TestMain-only) is not an assertion-bearing case.
+      if (isTestMainOnly(content)) {
+        skippedHarness += 1;
+        continue;
+      }
       if (!hasAssertions(content)) {
         withoutAssertions += 1;
         findings.push(noAssertionFinding(repoFile));
       }
     }
-    ctx.log(`  ${testFiles.length} test file(s), ${withoutAssertions} without assertions`);
+    ctx.log(
+      `  ${testFiles.length} test file(s), ${withoutAssertions} without assertions` +
+        (skippedHarness > 0 ? `, ${skippedHarness} harness-only` : ''),
+    );
     return findings;
   },
 };
@@ -108,7 +162,23 @@ export const testsProvider = {
  * @returns {boolean}
  */
 export function hasAssertions(content) {
-  return ASSERTION_RE.test(content);
+  return ASSERTION_RE.test(content) || GO_VERIFICATION_RE.test(content);
+}
+
+/**
+ * Is this a Go test file whose ONLY test function is `TestMain`? Such files
+ * are package harnesses (database isolation, global setup) — they run the real
+ * tests elsewhere and are not judged for assertions.
+ * @param {string} content
+ * @returns {boolean}
+ */
+function isTestMainOnly(content) {
+  if (!/func\s+(?:\(\s*\w+\s+\*?[\w.]+\s*\)\s*)?TestMain\s*\(/.test(content)) return false;
+  const names = [];
+  for (const match of content.matchAll(GO_TEST_FUNC_RE)) {
+    if (match[1]) names.push(match[1]);
+  }
+  return names.length === 1 && names[0] === 'TestMain';
 }
 
 /**
@@ -165,6 +235,11 @@ function noTestsFinding(ctx) {
 
 /**
  * The TD-017 "hallucinated test" heuristic finding.
+ *
+ * Wording is deliberately hedged: absence of RECOGNIZED verification is not
+ * proof the tests verify nothing — they may use a pattern the heuristic does
+ * not know (custom harnesses, conformance runners). The finding asks for
+ * review, never claims the tests are fake.
  * @param {string} repoFile
  * @returns {Finding}
  */
@@ -178,8 +253,8 @@ function noAssertionFinding(repoFile) {
     severity: DEFAULTS.severity,
     pillar: DEFAULTS.pillar,
     teardownId: TEARDOWN_ID,
-    title: 'Test file with no assertions',
-    message: 'No assertion calls (expect/assert/should…) detected in this test file — it may not actually verify anything.',
+    title: 'Test file with no recognizable assertions',
+    message: 'No recognizable assertion calls (expect/assert/should…, Go failure methods, example output, or helpers taking the test handle) detected in this test file — it may not actually verify anything, or it may use a verification pattern this heuristic does not know. Review it.',
     fixSummary: DEFAULTS.fixSummary,
     source: { provider: 'tests', ruleId: 'no-assertions' },
     dependency: null,

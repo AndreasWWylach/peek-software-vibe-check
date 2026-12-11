@@ -23,6 +23,67 @@ test('hasAssertions recognizes common assertion shapes and rejects stubs', () =>
   assert.equal(hasAssertions('test("x", () => console.log("hi"));'), false);
 });
 
+test('A2: Go native verification methods count as assertions (REG-003)', () => {
+  assert.equal(hasAssertions('if tenant.ID == "" { t.Fatal("expected tenant ID") }'), true);
+  assert.equal(hasAssertions('t.Errorf("got %v, want %v", got, want)'), true);
+  assert.equal(hasAssertions('t.FailNow()'), true);
+  // NOT evidence: log/skip/helper/subtest containers.
+  assert.equal(hasAssertions('t.Logf("progress: %v", step)'), false);
+  assert.equal(hasAssertions('t.Skip("integration test skipped")'), false);
+  assert.equal(hasAssertions('t.Helper()'), false);
+  assert.equal(hasAssertions('t.Run("subtest", func(t *testing.T) {})'), false);
+});
+
+test('A2: testify require./assert. count; CommonJS require() does not', () => {
+  assert.equal(hasAssertions('require.NoError(t, err)'), true);
+  assert.equal(hasAssertions('assert.Equal(t, want, got)'), true);
+  assert.equal(hasAssertions('const helper = require("./helper.js")'), false);
+  assert.equal(hasAssertions("import helpers from 'require-helper'"), false);
+});
+
+test('A2: @test.com emails and @testing-library imports are not test declarations', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-tests-'));
+  try {
+    mkdirSync(join(root, 'src'), { recursive: true });
+    // A Go test file whose only "declaration-looking" token is an email string
+    // and which verifies nothing real must still be judged as a test file by
+    // its func TestFoo declaration — and flagged.
+    writeFileSync(
+      join(root, 'src', 'mail_test.go'),
+      'package src\n\nimport "testing"\n\nfunc TestSendMail(t *testing.T) {\n\tsend("a@test.com")\n}\n',
+    );
+    // A Vitest setup artifact is NOT a test case (LastSaaS setup.ts defect).
+    writeFileSync(join(root, 'src', 'setup.ts'), "import '@testing-library/jest-dom/vitest'\n");
+    const findings = await testsProvider.run(
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src')], log: () => {} }),
+    );
+    assert.equal(findings.length, 1);
+    assert.equal(findings[0].file, 'src/mail_test.go');
+    assert.equal(findings[0].teardownId, 'TD-017');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('A2: Go test files with native verification are not flagged', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-tests-'));
+  try {
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(
+      join(root, 'src', 'calc_test.go'),
+      'package src\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) {\n\tif add(1, 2) != 3 {\n\t\tt.Fatal("add broken")\n\t}\n}\n',
+    );
+    const findings = await testsProvider.run(
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src')], log: () => {} }),
+    );
+    assert.deepEqual(findings, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('tests provider: reports "no tests" when the repo has none', async () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-tests-'));
   try {
