@@ -77,6 +77,18 @@ test('buildTenantRuleYaml enumerates scoped entities explicitly (global models e
   assert.ok(open.includes('$PRISMA.$MODEL.findUnique'));
 });
 
+test('buildTenantRuleYaml emits a Go SQL/GORM rule next to the Prisma one', () => {
+  const yaml = buildTenantRuleYaml('organization_id', ['orders', 'invoices']);
+  assert.ok(yaml.includes('peek-td-008-idor-unscoped-lookup-tenant-go'));
+  assert.ok(yaml.includes("'$DB.Query($QUERY, ...)'"));
+  assert.ok(yaml.includes("'$DB.Where($QUERY, ...)'"));
+  assert.ok(yaml.includes('(?:orders|invoices)'));
+  assert.ok(yaml.includes('(?:organization_id|id_organization_id)'));
+  // Unknown scope → generic SQL keyword fallback.
+  const open = buildTenantRuleYaml('organization_id');
+  assert.ok(open.includes('(?:select|update|delete|insert)'));
+});
+
 test('materializeTenantRule writes a readable rule file and returns its path', () => {
   const dir = mkdtempSync(join(tmpdir(), 'vibe-check-rule-test-'));
   try {
@@ -119,6 +131,31 @@ test(
       assert.ok(count('td-008.vulnerable.findmany.ts') > 0, 'unscoped findMany must fire');
       assert.equal(count('td-008.hardened.ts'), 0, 'scoped update must stay silent');
       assert.equal(count('td-008.hardened.findmany.ts'), 0, 'scoped findMany must stay silent');
+    } finally {
+      rmSync(repoRulesTmp, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'materialized tenant rule fires on unscoped Go queries and stays silent on scoped ones',
+  { skip: semgrepAvailable ? false : 'semgrep not installed — tenant-rule test skipped' },
+  () => {
+    const repoRulesTmp = fileURLToPath(new URL('./.tmp-tenant-rule-go', import.meta.url));
+    const rule = materializeTenantRule('organization_id', ['orders', 'invoices'], repoRulesTmp);
+    const fixturesDir = fileURLToPath(new URL('./fixtures/tenant-go', import.meta.url));
+
+    try {
+      const files = [join(fixturesDir, 'vulnerable.go'), join(fixturesDir, 'hardened.go')];
+      const stdout = runCommand('semgrep', ['--config', rule, '--json', ...files]);
+      const results = /** @type {Array<Record<string, any>>} */ (
+        Array.isArray(JSON.parse(stdout).results) ? JSON.parse(stdout).results : []
+      );
+      /** @param {string} name @returns {number} */
+      const count = (name) => results.filter((result) => String(result.path ?? '').endsWith(name)).length;
+
+      assert.ok(count('vulnerable.go') > 0, 'unscoped Go queries must fire');
+      assert.equal(count('hardened.go'), 0, 'scoped Go queries must stay silent');
     } finally {
       rmSync(repoRulesTmp, { recursive: true, force: true });
     }

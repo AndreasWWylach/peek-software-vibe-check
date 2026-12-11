@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "engine": ">=0.1.0",
+  "targets": ["."],
+  "languages": ["go"],
+  "enabledRules": ["TD-002", "TD-033", "TD-042"]
+}

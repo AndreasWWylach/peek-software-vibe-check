@@ -31,6 +31,7 @@ const madgeAvailable = commandAvailable('madge');
 const sccAvailable = commandAvailable('scc');
 const gitleaksAvailable = commandAvailable('gitleaks');
 const eslintAvailable = commandAvailable('eslint');
+const gosecAvailable = commandAvailable('gosec');
 
 /** Absolute path to the checked-in monolithic-file fixture. */
 const MONOLITH_FIXTURE = fileURLToPath(new URL('../examples/monolith-fixture', import.meta.url));
@@ -40,6 +41,9 @@ const GITLEAKS_FIXTURE = fileURLToPath(new URL('../examples/gitleaks-fixture', i
 
 /** Absolute path to the checked-in eslint (lint) fixture. */
 const ESLINT_FIXTURE = fileURLToPath(new URL('../examples/eslint-fixture', import.meta.url));
+
+/** Absolute path to the checked-in Go (gosec + semgrep) fixture. */
+const GO_FIXTURE = fileURLToPath(new URL('../examples/gosec-fixture', import.meta.url));
 
 /**
  * Run the engine once against the sample app.
@@ -250,5 +254,39 @@ test(
       report.notStaticallyVerifiable.some((item) => item.teardownId === 'TD-008'),
       'expected TD-008 to be reported as not statically verifiable',
     );
+  },
+);
+
+test(
+  'go fixture: gosec + Go teardown rules flow through the full pipeline',
+  { skip: gosecAvailable && semgrepAvailable ? false : 'gosec/semgrep not installed — integration test skipped' },
+  async () => {
+    const outDir = await mkdtemp(join(tmpdir(), 'vibe-check-go-'));
+    const report = /** @type {Report} */ (
+      await run(join(GO_FIXTURE, 'peek-config.json'), {
+        repoRoot: GO_FIXTURE,
+        outDir,
+        quiet: true,
+      })
+    );
+
+    assert.equal(report.stack?.go, true, 'expected the go stack marker');
+    const tds = new Set(
+      report.findings.filter((finding) => finding.kind === 'teardown').map((finding) => finding.teardownId),
+    );
+    assert.ok(tds.has('TD-042'), 'gosec G702 must map to TD-042');
+    assert.ok(tds.has('TD-033'), 'gosec SQL concatenation must map to TD-033');
+    assert.ok(tds.has('TD-002'), 'the Go TD-002 rule must fire on the uncapped LLM call');
+
+    // G204 (subprocess with variable) stays advisory — never scored.
+    const g204 = report.findings.find(
+      (finding) => finding.source?.provider === 'gosec' && finding.source?.ruleId === 'G204',
+    );
+    assert.ok(g204, 'expected a G204 finding from the exec.Command shape');
+    assert.equal(g204?.advisory, true, 'G204 must be advisory');
+
+    // The Markdown report must render the Go backend label.
+    const markdown = await readFile(join(outDir, 'AUDIT-REPORT.md'), 'utf8');
+    assert.ok(markdown.includes('Go backend'), 'expected the Go backend stack label');
   },
 );

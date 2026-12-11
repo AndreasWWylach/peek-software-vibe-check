@@ -8,7 +8,8 @@
  * The config is inert data (trust principle). Discovery (see `src/tenant/`)
  * produces a tenant descriptor; this module turns that inert data into a
  * precise TD-008 rule — requiring exactly the discovered scope column(s) and
- * restricted to the tenant-scoped entities. The config never carries rule code.
+ * restricted to the tenant-scoped entities. The config never carries rule
+ * code. Two variants are emitted: Prisma (TS/JS) and SQL/GORM (Go).
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -98,6 +99,39 @@ export function buildTenantRuleYaml(columnOrColumns, scopedEntities = null) {
     ]),
   );
 
+  // --- Go variant: database/sql + GORM query shapes. The query binds as a
+  // string literal; the regex demands a scoped-table mention and refuses any
+  // occurrence of the scope column (or its `id_<column>` compound form).
+  // Table names are sanitized identifiers from the discovery parsers.
+  const goTables = (scopedEntities ?? []).filter((name) => TENANT_COLUMN_RE.test(name));
+  const tableAlt = goTables.length > 0 ? goTables.join('|') : 'select|update|delete|insert';
+  const goCols = columns.flatMap((column) => [column, `id_${column}`]).join('|');
+  const goRule = [
+    '  - id: peek-td-008-idor-unscoped-lookup-tenant-go',
+    '    languages:',
+    '      - go',
+    '    severity: ERROR',
+    `    message: "SQL data query ${scope}."`,
+    '    metadata:',
+    '      peek:',
+    '        teardownId: TD-008',
+    '        pillar: security',
+    '        severity: critical',
+    '        title: Query without tenant scope',
+    '        fixSummary: Scope every query to the authenticated tenant via a compound key or a tenant filter.',
+    '      category: security',
+    '    patterns:',
+    '      - pattern-either:',
+    "          - pattern: '$DB.Query($QUERY, ...)'",
+    "          - pattern: '$DB.QueryRow($QUERY, ...)'",
+    "          - pattern: '$DB.Exec($QUERY, ...)'",
+    "          - pattern: '$DB.Where($QUERY, ...)'",
+    '      - metavariable-regex:',
+    '          metavariable: $QUERY',
+    `          regex: '^(?![\\s\\S]*\\b(?:${goCols})\\b)[\\s\\S]*(?i)\\b(?:${tableAlt})\\b[\\s\\S]*$'`,
+    '',
+  ];
+
   return [
     'rules:',
     '  - id: peek-td-008-idor-unscoped-lookup-tenant-typescript',
@@ -120,7 +154,7 @@ export function buildTenantRuleYaml(columnOrColumns, scopedEntities = null) {
     '      - pattern-either:',
     queryPatterns,
     ...patternNots,
-    '',
+    ...goRule,
   ].join('\n');
 }
 
