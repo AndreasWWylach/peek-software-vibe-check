@@ -15,8 +15,9 @@ coverage/
 
 # Internal planning & research notes (not part of the public repo)
 internal/
-# …but the go-saas fixture's code directory is part of the public test corpus.
+# …but the go-saas fixtures' code directories are part of the public test corpus.
 !examples/go-saas/internal/
+!examples/go-saas-secured/internal/
 examples/tmp-tenant-e2e/
 
 # Internal design/derivation docs — kept out of the public repo.

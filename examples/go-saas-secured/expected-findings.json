@@ -1,0 +1,4 @@
+{
+  "description": "Negative control for the go-saas fixture (Phase B Track B): the secured reference implements the SAME functionality with independently designed security controls. The full engine pipeline must produce ZERO teardown findings — a silent scan is the expected behavior, not a provider failure.",
+  "expected": []
+}

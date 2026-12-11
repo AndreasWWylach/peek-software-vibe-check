@@ -24,6 +24,8 @@ import { commandAvailable } from '../src/proc.mjs';
 /** @typedef {import('../src/types.mjs').Report} Report */
 
 const FIXTURE = fileURLToPath(new URL('../examples/go-saas', import.meta.url));
+/** Absolute path to the secured reference (negative control). */
+const SECURED_FIXTURE = fileURLToPath(new URL('../examples/go-saas-secured', import.meta.url));
 const semgrepAvailable = commandAvailable('semgrep');
 const gosecAvailable = commandAvailable('gosec');
 
@@ -66,4 +68,31 @@ test('go-saas: verified Go test file with assertions is not a TD-017 finding', {
   );
   const td017 = report.findings.filter((finding) => finding.teardownId === 'TD-017');
   assert.deepEqual(td017, [], 'no TD-017 false positives on the fixture');
+});
+
+test('go-saas-secured: negative control — zero teardown findings', { skip }, async () => {
+  const outDir = await mkdtemp(join(tmpdir(), 'vibe-go-saas-secured-'));
+  const report = /** @type {Report} */ (
+    await run(join(SECURED_FIXTURE, 'peek-config.json'), { repoRoot: SECURED_FIXTURE, outDir, quiet: true })
+  );
+
+  // A silent scan is the expected behavior — not a provider failure. The
+  // Provider Execution records prove the detectors actually ran.
+  const teardowns = report.findings.filter(
+    (finding) => finding.kind === 'teardown' && finding.advisory !== true,
+  );
+  assert.deepEqual(
+    teardowns.map((finding) => `${finding.teardownId} @ ${finding.file}`),
+    [],
+    'correctly secured code must produce zero teardown findings',
+  );
+
+  // The Go detection actually ran (not skipped) and completed clean.
+  const semgrepRun = report.providerExecution?.find((run) => run.provider === 'semgrep');
+  assert.equal(semgrepRun?.status, 'completed-without-findings', 'semgrep ran and found nothing');
+  const gosecRun = report.providerExecution?.find((run) => run.provider === 'gosec');
+  assert.ok(
+    gosecRun && gosecRun.status !== 'missing-prerequisite' && gosecRun.status !== 'failed',
+    'gosec ran on the secured fixture',
+  );
 });
