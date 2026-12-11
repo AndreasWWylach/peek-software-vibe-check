@@ -55,6 +55,18 @@ const GOSEC_TD_MAP = /** @type {Record<string, string>} */ ({
 });
 
 /**
+ * Go-specific fix summaries for the TDs gosec maps. These are authored for Go
+ * (placeholder arguments, argument arrays) — the catalog's fix text is written
+ * for other stacks and must NOT be inherited here (REG-019).
+ * @type {Record<string, string>}
+ */
+const GOSEC_FIX_SUMMARIES = Object.freeze({
+  'TD-033': 'Pass raw values as placeholder arguments — never concatenate input into the SQL string.',
+  'TD-042': 'Use an argument array — no shell, no metacharacter interpretation — and validate inputs against an allowlist.',
+  'TD-016': 'Move the secret to a server-side environment variable or secret store and rotate it.',
+});
+
+/**
  * A quoted literal assigned to a secret-named field on the same line — the
  * only G101 shape treated as a real hardcoded credential (TD-016). OAuth
  * client IDs, middleware-name constants and field assignments from settings
@@ -142,7 +154,7 @@ function toFinding(issue, repoRoot) {
     teardownId,
     title,
     message: teardownId ? null : `${title} (confidence: ${String(issue.confidence ?? '?')})`,
-    fixSummary: null,
+    fixSummary: teardownId ? (GOSEC_FIX_SUMMARIES[teardownId] ?? null) : null,
     source: { provider: 'gosec', ruleId },
     dependency: null,
     advisory: !teardownId,

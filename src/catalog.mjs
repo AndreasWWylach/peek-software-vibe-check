@@ -33,6 +33,31 @@ import { fileURLToPath } from 'node:url';
 /** Absolute path to the vendored catalog snapshot. */
 const CATALOG_PATH = fileURLToPath(new URL('../catalog/teardowns.json', import.meta.url));
 
+/**
+ * File extension → language, for the REG-019 evidence gate: a catalog
+ * fixSummary written for one stack must never be inherited by findings from
+ * another (e.g. the catalog's PHP `prepare()` wording must not reach Go
+ * findings). Findings without a recognizable extension keep severity/pillar
+ * facts but never inherit a fixSummary.
+ * @type {Record<string, string[]>}
+ */
+const LANGUAGES_BY_EXTENSION = {
+  '.go': ['go'],
+  '.py': ['python'],
+  '.php': ['php'],
+  '.ts': ['typescript', 'javascript'],
+  '.tsx': ['typescript', 'javascript'],
+  '.mts': ['typescript', 'javascript'],
+  '.cts': ['typescript', 'javascript'],
+  '.js': ['javascript', 'typescript'],
+  '.jsx': ['javascript', 'typescript'],
+  '.mjs': ['javascript', 'typescript'],
+  '.cjs': ['javascript', 'typescript'],
+  '.rb': ['ruby'],
+  '.kt': ['kotlin'],
+  '.rs': ['rust'],
+};
+
 /** Lazily-built in-memory index (id → fact). */
 /** @type {Map<string, TeardownFact> | null} */
 let index = null;
@@ -77,6 +102,13 @@ export async function listTeardowns() {
  * which provider flagged it (semgrep, bandit, gosec, …). A provider's own
  * severity is only a fallback until the catalog fact resolves.
  *
+ * REG-019 evidence gate: a fixSummary is INHERITED only when the fact's
+ * `languages` list includes the finding's language. Catalog fix text written
+ * for one stack (PHP `prepare()`, Node `execFile()`, Stripe `PaymentIntent`)
+ * must never reach findings from another stack — a finding without an
+ * evidenced, compatible fix keeps `fixSummary: null`, and the A1 remediation
+ * generator falls back to 'investigate' instead of shipping wrong guidance.
+ *
  * @param {Finding[]} findings
  * @returns {Promise<Finding[]>} the same array, enriched in place.
  */
@@ -85,9 +117,26 @@ export async function enrichTeardowns(findings) {
     if (!finding.teardownId) continue;
     const fact = await lookupTeardown(finding.teardownId);
     if (!fact) continue;
-    finding.fixSummary = finding.fixSummary ?? fact.fixSummary;
+    // Language-agnostic editorial facts always apply.
     finding.severity = fact.severity;
     finding.pillar = fact.pillar;
+    // Provider-authored fix text always wins (it was written for this stack).
+    if (finding.fixSummary) continue;
+    // Catalog fallback requires language evidence (REG-019).
+    if (fact.languages.some((lang) => languagesFor(finding.file).includes(lang))) {
+      finding.fixSummary = fact.fixSummary;
+    }
   }
   return findings;
+}
+
+/**
+ * Candidate languages for a finding's file (REG-019 evidence gate).
+ * @param {string} file — repo-relative finding path.
+ * @returns {string[]} empty when the extension is unrecognized.
+ */
+function languagesFor(file) {
+  const match = /(\.[a-z0-9]+)$/i.exec(file);
+  if (!match) return [];
+  return LANGUAGES_BY_EXTENSION[match[1].toLowerCase()] ?? [];
 }
