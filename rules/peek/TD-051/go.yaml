@@ -1,0 +1,36 @@
+# This file is part of vibe-check — the open-source, local deep-scan engine from peek.software (https://peek.software) that audits AI-generated SaaS apps.
+# SPDX-License-Identifier: Apache-2.0
+
+# TD-051 — Entitlement granted from a client-supplied value.
+#
+# The vulnerable shape: a billing/entitlement field (`BillingTier`, `PlanID`,
+# `PriceID`, …) written straight from a request value (query/form). The
+# hardened shape derives the tier from the provider-verified subscription.
+
+rules:
+  - id: peek-td-051-client-entitlement-go
+    languages:
+      - go
+    severity: ERROR
+    message: Billing entitlement granted from a client-supplied value — verify the subscription with the provider and derive the tier server-side.
+    metadata:
+      peek:
+        teardownId: TD-051
+        pillar: security
+        severity: critical
+        title: Entitlement granted from client claim
+        fixSummary: Derive the entitlement from the provider-verified subscription/plan and write that — never a billing tier, plan id, or price id the client sent.
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: '$TYPE{$FIELD: $REQ.URL.Query().Get($KEY), ...}'
+          - pattern: '$TYPE{$FIELD: $REQ.FormValue($KEY), ...}'
+          - pattern: '$TYPE{$FIELD: $REQ.PostFormValue($KEY), ...}'
+          - pattern: '$TYPE{$FIELD: $REQ.Form.Get($KEY), ...}'
+          - pattern: '$FIELD := $REQ.URL.Query().Get($KEY)'
+          - pattern: '$FIELD := $REQ.FormValue($KEY)'
+          - pattern: '$FIELD := $REQ.PostFormValue($KEY)'
+          - pattern: '$FIELD = $REQ.FormValue($KEY)'
+      - metavariable-regex:
+          metavariable: $FIELD
+          regex: '(?i)^(billingTier|subscriptionTier|planId|priceId|entitlement|accessTier)$'

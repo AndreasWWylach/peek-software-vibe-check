@@ -1,0 +1,32 @@
+# This file is part of vibe-check — the open-source, local deep-scan engine from peek.software (https://peek.software) that audits AI-generated SaaS apps.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Go note: gosec's taint rules (G201/G202/G701) already catch SQL built from a
+# traced source; this rule catches the string-building shape itself, so it also
+# fires when the input arrives via an untracked path (closure, struct field, …).
+
+rules:
+  - id: peek-td-033-string-built-sql-go
+    languages:
+      - go
+    severity: ERROR
+    message: SQL query built by string formatting — pass raw values as placeholder arguments, never concatenate input into the SQL string.
+    metadata:
+      peek:
+        teardownId: TD-033
+        pillar: security
+        severity: critical
+        title: String-built SQL
+        fixSummary: Pass raw values as placeholder arguments — never concatenate input into the SQL string.
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: '$DB.Query(fmt.Sprintf($QUERY, ...))'
+          - pattern: '$DB.QueryRow(fmt.Sprintf($QUERY, ...))'
+          - pattern: '$DB.Exec(fmt.Sprintf($QUERY, ...))'
+          - pattern: '$DB.QueryContext($CTX, fmt.Sprintf($QUERY, ...))'
+          - pattern: '$DB.QueryRowContext($CTX, fmt.Sprintf($QUERY, ...))'
+          - pattern: '$DB.ExecContext($CTX, fmt.Sprintf($QUERY, ...))'
+      - metavariable-regex:
+          metavariable: $QUERY
+          regex: '(?i).*(select|insert|update|delete|drop|alter).*'

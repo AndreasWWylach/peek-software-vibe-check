@@ -1,0 +1,44 @@
+# This file is part of vibe-check — the open-source, local deep-scan engine from peek.software (https://peek.software) that audits AI-generated SaaS apps.
+# SPDX-License-Identifier: Apache-2.0
+
+rules:
+  - id: peek-td-002-unbounded-llm-tokens-go
+    languages:
+      - go
+    severity: ERROR
+    message: LLM call without a max_tokens cap — output is unbounded and spend is unconstrained.
+    metadata:
+      peek:
+        teardownId: TD-002
+        pillar: runtime
+        severity: critical
+        title: LLM call without a token cap
+        fixSummary: Require auth, rate-limit per user, cap max_tokens, truncate input, use the cheapest model that fits the job, and set a provider-level spend alert.
+      category: runtime
+    patterns:
+      - pattern: |
+          $CLIENT.Chat.Completions.New($CTX, openai.ChatCompletionNewParams{
+            ...
+          })
+      - pattern-not: '$CLIENT.Chat.Completions.New($CTX, openai.ChatCompletionNewParams{..., MaxTokens: $T, ...})'
+      - pattern-not: '$CLIENT.Chat.Completions.New($CTX, openai.ChatCompletionNewParams{..., MaxCompletionTokens: $T, ...})'
+
+  - id: peek-td-002-unbounded-llm-legacy-go
+    languages:
+      - go
+    severity: ERROR
+    message: LLM call without a max_tokens cap — output is unbounded and spend is unconstrained.
+    metadata:
+      peek:
+        teardownId: TD-002
+        pillar: runtime
+        severity: critical
+        title: LLM call without a token cap
+        fixSummary: Require auth, rate-limit per user, cap max_tokens, truncate input, use the cheapest model that fits the job, and set a provider-level spend alert.
+      category: runtime
+    patterns:
+      - pattern: |
+          $CLIENT.Chat.Completions.New($CTX, openai.ChatCompletionRequest{
+            ...
+          })
+      - pattern-not: '$CLIENT.Chat.Completions.New($CTX, openai.ChatCompletionRequest{..., MaxTokens: $T, ...})'
