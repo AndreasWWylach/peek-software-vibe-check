@@ -44,7 +44,7 @@ export async function runProviders(providers, config, ctx) {
       continue;
     }
 
-    if (!provider.applicable(config)) {
+    if (!provider.applicable(config, ctx)) {
       skipped.push({
         id: provider.id,
         reason: 'not-applicable',

@@ -131,7 +131,7 @@
  * @property {string} id
  * @property {string} name — human-readable name.
  * @property {() => Promise<boolean> | boolean} available — is the binary installed?
- * @property {(config: ScanConfig) => boolean} applicable — does it fit this app?
+ * @property {(config: ScanConfig, ctx?: RunContext) => boolean} applicable — does it fit this app?
  * @property {(config: ScanConfig, ctx: RunContext) => Promise<Finding[]>} run
  */
 

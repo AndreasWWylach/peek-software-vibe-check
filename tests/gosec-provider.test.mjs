@@ -7,6 +7,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { gosecProvider, parseGosecJson } from '../src/providers/gosec.mjs';
 import { banditProvider } from '../src/providers/bandit.mjs';
 
@@ -46,6 +49,29 @@ test('mixed repos route bandit+gosec only when their language is present', () =>
   const mixed = makeConfig(['javascript', 'python', 'go']);
   assert.equal(banditProvider.applicable(mixed), true);
   assert.equal(gosecProvider.applicable(mixed), true);
+});
+
+test('bare config (no languages) still runs gosec on a Go module', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-check-gosec-'));
+  try {
+    writeFileSync(join(root, 'go.mod'), 'module example.com/app\n');
+    const ctx = /** @type {any} */ ({ repoRoot: root });
+    assert.equal(gosecProvider.applicable(makeConfig([]), ctx), true);
+    // A non-Go bare config must NOT trigger the exception.
+    assert.equal(gosecProvider.applicable(makeConfig(['javascript']), ctx), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('bare config without a Go module skips gosec', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-check-gosec-'));
+  try {
+    const ctx = /** @type {any} */ ({ repoRoot: root });
+    assert.equal(gosecProvider.applicable(makeConfig([]), ctx), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 /**

@@ -6,8 +6,8 @@
  * @fileoverview Scan-time stack detection.
  *
  * Framework/service markers are read from the repo itself — `firebase.json`,
- * `package.json` dependencies, `*.rules` files, `schema.prisma` — never asked
- * of the user (the same "the code knows, so read the code" principle as the
+ * `package.json` dependencies, `composer.json`, `go.mod`, `*.rules` files,
+ * `schema.prisma` — never asked of the user (the same "the code knows, so read the code" principle as the
  * tenant-column auto-detection). Markers both gate framework-specific rules
  * and feed the report's App Stack summary.
  */
@@ -93,6 +93,10 @@ export function scanRepo(repoRoot, targets) {
   if (existsSync(join(repoRoot, 'firebase.json'))) markers.add('firebase');
   readPackageJson(join(repoRoot, 'package.json'), markers);
   readComposerJson(join(repoRoot, 'composer.json'), markers);
+  // Go module definition or dependency lockfile — both mark a Go codebase.
+  if (existsSync(join(repoRoot, 'go.mod')) || existsSync(join(repoRoot, 'go.sum'))) {
+    markers.add('go');
+  }
   // Rules files typically live at the repo root — outside any scan target.
   recordRootRules('firestore.rules', repoRoot, markers, rulesFiles);
   recordRootRules('storage.rules', repoRoot, markers, rulesFiles);
@@ -182,6 +186,10 @@ function walk(dir, repoRoot, markers, rulesFiles, state) {
         // `supabase/config.toml` — the canonical Supabase project marker, even
         // when the JS SDK is not a dependency.
         markers.add('supabase');
+      } else if (entry.name === 'go.mod' || entry.name === 'go.sum') {
+        // Go modules can live in subdirectories (multi-module monorepos) —
+        // any module file marks the repo as a Go codebase.
+        markers.add('go');
       } else if (entry.name === 'firebase.json') {
         markers.add('firebase');
       } else if (entry.name.toLowerCase().endsWith('.sql')) {

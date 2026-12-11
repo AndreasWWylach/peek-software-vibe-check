@@ -7,8 +7,9 @@
  *
  * gosec gives Go the dataflow/taint checks our Semgrep pattern rules lack
  * (command injection via os/exec, SQL injection via database/sql, hardcoded
- * credentials). Language-gated: applies only when `go` is in the config's
- * detected languages, so mixed repos get gosec only on their Go module.
+ * credentials). Language-gated: applies when `go` is in the config's detected
+ * languages — or, for a bare config that lists NO languages, when the repo
+ * root has a go.mod/go.sum (see `applicable`).
  *
  * Finding mapping: G201/G202/G701 (SQL) → TD-033, G204/G702 (command) → TD-042,
  * G101 (hardcoded creds) → TD-016 — so they dedup + corroborate with
@@ -53,7 +54,15 @@ export const gosecProvider = {
   id: 'gosec',
   name: 'gosec (Go)',
   available: () => commandAvailable('gosec'),
-  applicable: (config) => hasLanguage(config, 'go'),
+  applicable: (config, ctx) =>
+    hasLanguage(config, 'go') ||
+    // Bare-config exception: with NO languages listed, semgrep already runs
+    // every rule variant, but language-gated tools (gosec, bandit, …) would
+    // silently skip. A go.mod/go.sum at the repo root is unambiguous evidence
+    // that this is a Go codebase — run gosec for it.
+    (config.languages.length === 0 &&
+      ctx !== undefined &&
+      (existsSync(join(ctx.repoRoot, 'go.mod')) || existsSync(join(ctx.repoRoot, 'go.sum')))),
   async run(_config, ctx) {
     // gosec needs a Go module to analyze (`./...` resolves from the module
     // root). Run from the repo root — Go modules in subdirs are not yet

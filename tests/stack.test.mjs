@@ -94,3 +94,24 @@ test('detectStack reads composer.json require keys for PHP backends', () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('detectStack marks Go repos via go.mod or go.sum', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-check-stack-'));
+  try {
+    writeFileSync(join(root, 'go.mod'), 'module example.com/app\n');
+    assert.equal(detectStack(root, [root]).go, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('detectStack finds nested Go modules in multi-module monorepos', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-check-stack-'));
+  try {
+    mkdirSync(join(root, 'services', 'api'), { recursive: true });
+    writeFileSync(join(root, 'services', 'api', 'go.mod'), 'module example.com/api\n');
+    assert.equal(detectStack(root, [root]).go, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
