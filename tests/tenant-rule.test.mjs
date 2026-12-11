@@ -83,10 +83,24 @@ test('buildTenantRuleYaml emits a Go SQL/GORM rule next to the Prisma one', () =
   assert.ok(yaml.includes("'$DB.Query($QUERY, ...)'"));
   assert.ok(yaml.includes("'$DB.Where($QUERY, ...)'"));
   assert.ok(yaml.includes('(?:orders|invoices)'));
-  assert.ok(yaml.includes('(?:organization_id|id_organization_id)'));
+  // Snake and compound forms must all count as tenant scope (Track B
+  // baseline: snake_case SQL was a false positive before this fix).
+  assert.ok(yaml.includes('organization_id'));
+  assert.ok(yaml.includes('id_organization_id'));
   // Unknown scope → generic SQL keyword fallback.
   const open = buildTenantRuleYaml('organization_id');
   assert.ok(open.includes('(?:select|update|delete|insert)'));
+});
+
+test('buildTenantRuleYaml Go variant recognizes snake_case spellings of camelCase columns', () => {
+  // Discovery yields camelCase (`organizationId`); Go SQL writes snake_case
+  // (`organization_id`) — the materialized regex must refuse BOTH.
+  const yaml = buildTenantRuleYaml('organizationId', ['Projects']);
+  assert.ok(yaml.includes('organizationId'));
+  assert.ok(yaml.includes('organization_id'));
+  assert.ok(yaml.includes('id_organizationId'));
+  assert.ok(yaml.includes('id_organization_id'));
+  assert.ok(yaml.includes('(?i:organizationId|organization_id|id_organizationId|id_organization_id)'));
 });
 
 test('materializeTenantRule writes a readable rule file and returns its path', () => {

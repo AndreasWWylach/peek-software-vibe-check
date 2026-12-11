@@ -21,6 +21,7 @@ rules:
           - pattern: '$R.Form.Get($FIELD)'
           - pattern: '$R.FormValue($FIELD)'
           - pattern: '$R.PostFormValue($FIELD)'
+          - pattern: 'chi.URLParam($R, $FIELD)'
       - metavariable-regex:
           metavariable: $R
           regex: '^(r|req|request)$'

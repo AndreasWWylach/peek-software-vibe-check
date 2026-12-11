@@ -49,6 +49,21 @@ function normalizeColumns(columnOrColumns) {
 }
 
 /**
+ * camelCase → snake_case identifier conversion (`organizationId` →
+ * `organization_id`, `id_organizationId` → `id_organization_id`), used so the
+ * materialized Go TD-008 rule recognizes SQL's conventional snake_case column
+ * spellings as tenant scope.
+ * @param {string} name
+ * @returns {string}
+ */
+function toSnakeCase(name) {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .toLowerCase();
+}
+
+/**
  * Build the materialized TD-008 rule YAML for one or more tenant columns.
  *
  * Replaces the generic hardcoded column list with the discovered (or
@@ -103,9 +118,19 @@ export function buildTenantRuleYaml(columnOrColumns, scopedEntities = null) {
   // string literal; the regex demands a scoped-table mention and refuses any
   // occurrence of the scope column (or its `id_<column>` compound form).
   // Table names are sanitized identifiers from the discovery parsers.
+  //
+  // Go SQL is written in snake_case (`organization_id`) while discovery
+  // columns are camelCase (`organizationId`) — BOTH forms (plus both compound
+  // forms) must count as tenant scope, otherwise a correctly scoped query is
+  // a false positive (Track B baseline TD-008 secured case).
   const goTables = (scopedEntities ?? []).filter((name) => TENANT_COLUMN_RE.test(name));
   const tableAlt = goTables.length > 0 ? goTables.join('|') : 'select|update|delete|insert';
-  const goCols = columns.flatMap((column) => [column, `id_${column}`]).join('|');
+  const goCols = columns
+    .flatMap((column) => {
+      const snake = toSnakeCase(column);
+      return [column, snake, `id_${column}`, `id_${snake}`];
+    })
+    .join('|');
   const goRule = [
     '  - id: peek-td-008-idor-unscoped-lookup-tenant-go',
     '    languages:',
@@ -128,7 +153,7 @@ export function buildTenantRuleYaml(columnOrColumns, scopedEntities = null) {
     "          - pattern: '$DB.Where($QUERY, ...)'",
     '      - metavariable-regex:',
     '          metavariable: $QUERY',
-    `          regex: '^(?![\\s\\S]*\\b(?:${goCols})\\b)[\\s\\S]*(?i)\\b(?:${tableAlt})\\b[\\s\\S]*$'`,
+    `          regex: '^(?![\\s\\S]*\\b(?i:${goCols})\\b)[\\s\\S]*(?i)\\b(?:${tableAlt})\\b[\\s\\S]*$'`,
     '',
   ];
 

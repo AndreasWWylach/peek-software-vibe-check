@@ -71,9 +71,14 @@ const GOSEC_FIX_SUMMARIES = Object.freeze({
  * only G101 shape treated as a real hardcoded credential (TD-016). OAuth
  * client IDs, middleware-name constants and field assignments from settings
  * (`ClientSecret: o.clientSecret`) stay advisory.
+ *
+ * `[:=]{1,2}` covers all three Go assignment shapes: `x := "…"` (short
+ * declaration), `Field: "…"` (struct literal) and `x = "…"` (var/assignment).
+ * The Track B baseline caught the `:=` gap: canonical Go secrets were demoted
+ * to advisory.
  */
 const HARDCODED_SECRET_LINE_RE =
-  /(secret|password|passwd|api[_-]?key|apikey|credential)[^=:]*[:=][^=]*"[^"]/i;
+  /(secret|password|passwd|api[_-]?key|apikey|credential)[^=:]*[:=]{1,2}[^=]*"[^"]/i;
 
 /** @type {Provider} */
 export const gosecProvider = {

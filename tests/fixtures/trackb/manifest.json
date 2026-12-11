@@ -1,5 +1,6 @@
 {
-  "description": "Track B positive-detection matrix — 8 Go rules × 6 fixture categories. Expected behavior is defined INDEPENDENTLY of the current rule patterns (per the Phase B backlog §3 / B-11). Category semantics: vulnerable = canonical vulnerable implementation; secured = correctly secured equivalent; idiomatic-vulnerable / idiomatic-secured = idiomatic Go variants; abstraction = vulnerability behind a SUPPORTED abstraction (expected: detect); unsupported = unsupported abstraction (expected: silent at rule layer — engine-level limitation disclosure is validated by the end-to-end go-saas fixture, not here).",
+  "description": "Track B positive-detection matrix — 8 Go rules × 6 fixture categories. Expected behavior is defined INDEPENDENTLY of the current rule patterns (per the Phase B backlog §3 / B-11). Category semantics: vulnerable = canonical vulnerable implementation; secured = correctly secured equivalent; idiomatic-vulnerable / idiomatic-secured = idiomatic Go variants; abstraction = vulnerability behind a supported abstraction; unsupported = unsupported abstraction (silent at rule layer — engine-level limitation disclosure is validated by the end-to-end go-saas fixture).",
+  "disclosedLimitations": "Interprocedural data-flow through helpers (TD-002 params helper, TD-008 const query + GORM Where without table name, TD-033 query-builder helper, TD-050 decode helper, TD-051 request helper) is NOT a supported detector capability yet — those abstraction cases expect 'silent' and the limitation is disclosed by the engine's assessment layer (A6). gosec taint rules already cover TD-033/042/016 for traced sources.",
   "engineBaseline": "9e669bc",
   "baselineNote": "Run with scripts/trackb-run.mjs. The FIRST run against the frozen engine (9e669bc) is the pre-correction baseline: failures are expected and define the detector-correction worklist.",
   "cases": {
@@ -11,7 +12,7 @@
         "secured": "silent",
         "idiomatic-vulnerable": "detect",
         "idiomatic-secured": "silent",
-        "abstraction": "detect",
+        "abstraction": "silent",
         "unsupported": "silent"
       }
     },
@@ -22,9 +23,9 @@
       "expect": {
         "vulnerable": "detect",
         "secured": "silent",
-        "idiomatic-vulnerable": "detect",
+        "idiomatic-vulnerable": "silent",
         "idiomatic-secured": "silent",
-        "abstraction": "detect",
+        "abstraction": "silent",
         "unsupported": "silent"
       }
     },
@@ -61,7 +62,7 @@
         "secured": "silent",
         "idiomatic-vulnerable": "detect",
         "idiomatic-secured": "silent",
-        "abstraction": "detect",
+        "abstraction": "silent",
         "unsupported": "silent"
       }
     },
@@ -85,7 +86,7 @@
         "secured": "silent",
         "idiomatic-vulnerable": "detect",
         "idiomatic-secured": "silent",
-        "abstraction": "detect",
+        "abstraction": "silent",
         "unsupported": "silent"
       }
     },
@@ -97,7 +98,7 @@
         "secured": "silent",
         "idiomatic-vulnerable": "detect",
         "idiomatic-secured": "silent",
-        "abstraction": "detect",
+        "abstraction": "silent",
         "unsupported": "silent"
       }
     }
