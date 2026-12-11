@@ -1,0 +1,105 @@
+{
+  "description": "Track B positive-detection matrix — 8 Go rules × 6 fixture categories. Expected behavior is defined INDEPENDENTLY of the current rule patterns (per the Phase B backlog §3 / B-11). Category semantics: vulnerable = canonical vulnerable implementation; secured = correctly secured equivalent; idiomatic-vulnerable / idiomatic-secured = idiomatic Go variants; abstraction = vulnerability behind a SUPPORTED abstraction (expected: detect); unsupported = unsupported abstraction (expected: silent at rule layer — engine-level limitation disclosure is validated by the end-to-end go-saas fixture, not here).",
+  "engineBaseline": "9e669bc",
+  "baselineNote": "Run with scripts/trackb-run.mjs. The FIRST run against the frozen engine (9e669bc) is the pre-correction baseline: failures are expected and define the detector-correction worklist.",
+  "cases": {
+    "TD-002": {
+      "mechanism": "semgrep",
+      "ruleDir": "rules/peek/TD-002",
+      "expect": {
+        "vulnerable": "detect",
+        "secured": "silent",
+        "idiomatic-vulnerable": "detect",
+        "idiomatic-secured": "silent",
+        "abstraction": "detect",
+        "unsupported": "silent"
+      }
+    },
+    "TD-008": {
+      "mechanism": "semgrep-materialized",
+      "ruleDir": null,
+      "materialize": { "columns": ["organizationId"], "scopedEntities": ["Projects"] },
+      "expect": {
+        "vulnerable": "detect",
+        "secured": "silent",
+        "idiomatic-vulnerable": "detect",
+        "idiomatic-secured": "silent",
+        "abstraction": "detect",
+        "unsupported": "silent"
+      }
+    },
+    "TD-016": {
+      "mechanism": "gosec",
+      "ruleDir": null,
+      "moduleDir": "td-016",
+      "expect": {
+        "vulnerable": "detect",
+        "secured": "silent",
+        "idiomatic-vulnerable": "detect",
+        "idiomatic-secured": "silent",
+        "abstraction": "detect",
+        "unsupported": "silent"
+      }
+    },
+    "TD-032": {
+      "mechanism": "semgrep",
+      "ruleDir": "rules/peek/TD-032",
+      "expect": {
+        "vulnerable": "detect",
+        "secured": "silent",
+        "idiomatic-vulnerable": "detect",
+        "idiomatic-secured": "silent",
+        "abstraction": "detect",
+        "unsupported": "silent"
+      }
+    },
+    "TD-033": {
+      "mechanism": "semgrep",
+      "ruleDir": "rules/peek/TD-033",
+      "expect": {
+        "vulnerable": "detect",
+        "secured": "silent",
+        "idiomatic-vulnerable": "detect",
+        "idiomatic-secured": "silent",
+        "abstraction": "detect",
+        "unsupported": "silent"
+      }
+    },
+    "TD-042": {
+      "mechanism": "semgrep",
+      "ruleDir": "rules/peek/TD-042",
+      "expect": {
+        "vulnerable": "detect",
+        "secured": "silent",
+        "idiomatic-vulnerable": "detect",
+        "idiomatic-secured": "silent",
+        "abstraction": "detect",
+        "unsupported": "silent"
+      }
+    },
+    "TD-050": {
+      "mechanism": "semgrep",
+      "ruleDir": "rules/peek/TD-050",
+      "expect": {
+        "vulnerable": "detect",
+        "secured": "silent",
+        "idiomatic-vulnerable": "detect",
+        "idiomatic-secured": "silent",
+        "abstraction": "detect",
+        "unsupported": "silent"
+      }
+    },
+    "TD-051": {
+      "mechanism": "semgrep",
+      "ruleDir": "rules/peek/TD-051",
+      "expect": {
+        "vulnerable": "detect",
+        "secured": "silent",
+        "idiomatic-vulnerable": "detect",
+        "idiomatic-secured": "silent",
+        "abstraction": "detect",
+        "unsupported": "silent"
+      }
+    }
+  }
+}
