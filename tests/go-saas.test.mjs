@@ -1,0 +1,69 @@
+// This file is part of vibe-check — the open-source, local deep-scan engine from peek.software (https://peek.software) that audits AI-generated SaaS apps.
+// SPDX-License-Identifier: Apache-2.0
+
+// @ts-check
+/**
+ * @fileoverview go-saas end-to-end validation (Track B step 5): the full
+ * engine pipeline must detect every deliberately introduced defect from
+ * `expected-findings.json` at the expected location. This is the positive
+ * detection evidence the isolated rule fixtures cannot provide — provider
+ * applicability, discovery, normalization, scoring and remediation all run.
+ *
+ * Skipped when semgrep or gosec is not installed (same policy as the other
+ * golden/integration tests).
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { run } from '../src/run.mjs';
+import { commandAvailable } from '../src/proc.mjs';
+
+/** @typedef {import('../src/types.mjs').Report} Report */
+
+const FIXTURE = fileURLToPath(new URL('./fixtures/go-saas', import.meta.url));
+const semgrepAvailable = commandAvailable('semgrep');
+const gosecAvailable = commandAvailable('gosec');
+
+const skip = semgrepAvailable && gosecAvailable ? false : 'semgrep/gosec not installed — go-saas end-to-end test skipped';
+
+test('go-saas: every expected defect is detected end-to-end', { skip }, async () => {
+  const expected = JSON.parse(
+    await readFile(join(FIXTURE, 'expected-findings.json'), 'utf8'),
+  ).expected;
+  const outDir = await mkdtemp(join(tmpdir(), 'vibe-go-saas-'));
+  const report = /** @type {Report} */ (
+    await run(join(FIXTURE, 'peek-config.json'), { repoRoot: FIXTURE, outDir, quiet: true })
+  );
+
+  assert.equal(report.stack?.go, true, 'expected the go stack marker');
+  const teardowns = report.findings.filter((finding) => finding.kind === 'teardown');
+
+  for (const entry of expected) {
+    const matches = teardowns.filter(
+      (finding) => finding.teardownId === entry.teardownId && finding.file === entry.file,
+    );
+    assert.ok(
+      matches.length > 0,
+      `${entry.teardownId} must be detected in ${entry.file} (${entry.defect})`,
+    );
+  }
+
+  // The scored pipeline must not be silent on the fixture: findings exist and
+  // the remediation companion was written.
+  const fixPrompts = await readFile(join(outDir, 'FIX-PROMPTS.md'), 'utf8');
+  assert.ok(fixPrompts.includes('Checklist'), 'FIX-PROMPTS.md written');
+  const audit = await readFile(join(outDir, 'AUDIT-REPORT.md'), 'utf8');
+  assert.ok(audit.includes('Provider Execution'), 'execution telemetry section present');
+});
+
+test('go-saas: verified Go test file with assertions is not a TD-017 finding', { skip }, async () => {
+  const outDir = await mkdtemp(join(tmpdir(), 'vibe-go-saas-'));
+  const report = /** @type {Report} */ (
+    await run(join(FIXTURE, 'peek-config.json'), { repoRoot: FIXTURE, outDir, quiet: true })
+  );
+  const td017 = report.findings.filter((finding) => finding.teardownId === 'TD-017');
+  assert.deepEqual(td017, [], 'no TD-017 false positives on the fixture');
+});

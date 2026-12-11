@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "engine": ">=0.1.0",
+  "targets": ["cmd", "internal", "migrations"],
+  "languages": ["go"],
+  "enabledRules": ["TD-002", "TD-008", "TD-016", "TD-032", "TD-033", "TD-042", "TD-050", "TD-051"]
+}

@@ -1,0 +1,45 @@
+{
+  "description": "Independently defined expected security behavior for the deliberately vulnerable go-saas fixture (Track B end-to-end validation, ChatGPT §12). Each entry must appear in the full-pipeline report — expected properties are defined by the DEFECT, not by the current rule implementation.",
+  "expected": [
+    {
+      "teardownId": "TD-002",
+      "file": "internal/handlers/chat.go",
+      "defect": "LLM call without a token cap — unbounded output and spend."
+    },
+    {
+      "teardownId": "TD-008",
+      "file": "internal/handlers/projects.go",
+      "defect": "Tenant-scoped table queried without the organization scope."
+    },
+    {
+      "teardownId": "TD-016",
+      "file": "internal/handlers/secrets.go",
+      "defect": "Hardcoded credential-shaped secret."
+    },
+    {
+      "teardownId": "TD-032",
+      "file": "internal/handlers/users.go",
+      "defect": "Identity read straight from the request."
+    },
+    {
+      "teardownId": "TD-033",
+      "file": "internal/handlers/projects.go",
+      "defect": "SQL query built by string formatting."
+    },
+    {
+      "teardownId": "TD-042",
+      "file": "internal/handlers/convert.go",
+      "defect": "Client-supplied value passed through a shell."
+    },
+    {
+      "teardownId": "TD-050",
+      "file": "internal/handlers/webhook.go",
+      "defect": "Webhook body decoded without signature verification."
+    },
+    {
+      "teardownId": "TD-051",
+      "file": "internal/handlers/billing.go",
+      "defect": "Billing tier granted from a client-supplied value."
+    }
+  ]
+}
