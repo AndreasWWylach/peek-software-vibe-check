@@ -184,6 +184,8 @@ Sixteen golden-tested teardown rules (one per `(TD × language)` group under
 | [TD-058](https://peek.software/teardowns/TD-058) | Weak, fast, unsalted password hashing |
 | [TD-059](https://peek.software/teardowns/TD-059) | File uploads without validation (`multer` without `fileFilter`) |
 
+For a full overview of teardowns and their details please visit [https://peek.software/teardowns](https://peek.software/teardowns).
+
 Hardening rules that are not teardown-specific (XSS, secrets, HTTP headers, …)
 live under `rules/hygiene/` and run on every scan.
 
