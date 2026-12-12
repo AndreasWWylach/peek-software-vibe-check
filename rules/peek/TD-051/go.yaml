@@ -6,6 +6,11 @@
 # The vulnerable shape: a billing/entitlement field (`BillingTier`, `PlanID`,
 # `PriceID`, …) written straight from a request value (query/form). The
 # hardened shape derives the tier from the provider-verified subscription.
+#
+# REG-012: writing a `PriceID`/`PriceId` field is CHECKOUT plan selection
+# (the client picks what to BUY; the entitlement is granted server-side after
+# payment verification) — never a TD-051 violation, so those struct writes are
+# excluded. Plan/tier/entitlement field writes stay flagged.
 
 rules:
   - id: peek-td-051-client-entitlement-go
@@ -34,3 +39,11 @@ rules:
       - metavariable-regex:
           metavariable: $FIELD
           regex: '(?i)^(billingTier|subscriptionTier|planId|priceId|entitlement|accessTier)$'
+      - pattern-not: '$TYPE{..., PriceID: $REQ.FormValue($KEY), ...}'
+      - pattern-not: '$TYPE{..., PriceId: $REQ.FormValue($KEY), ...}'
+      - pattern-not: '$TYPE{..., PriceID: $REQ.URL.Query().Get($KEY), ...}'
+      - pattern-not: '$TYPE{..., PriceId: $REQ.URL.Query().Get($KEY), ...}'
+      - pattern-not: '$TYPE{..., PriceID: $REQ.PostFormValue($KEY), ...}'
+      - pattern-not: '$TYPE{..., PriceId: $REQ.PostFormValue($KEY), ...}'
+      - pattern-not: '$TYPE{..., PriceID: $REQ.Form.Get($KEY), ...}'
+      - pattern-not: '$TYPE{..., PriceId: $REQ.Form.Get($KEY), ...}'

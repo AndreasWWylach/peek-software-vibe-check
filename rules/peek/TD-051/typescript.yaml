@@ -32,3 +32,11 @@ rules:
       - metavariable-regex:
           metavariable: $FIELD
           regex: '(?i)^(billingTier|subscriptionTier|planId|priceId|entitlement|accessTier)$'
+      # REG-012: priceId/priceID writes are checkout plan selection, not an
+      # entitlement grant (the grant happens server-side after payment).
+      - pattern-not: '{ priceId: $REQ.query.$KEY, ... }'
+      - pattern-not: '{ priceID: $REQ.query.$KEY, ... }'
+      - pattern-not: '{ priceId: $REQ.body.$KEY, ... }'
+      - pattern-not: '{ priceID: $REQ.body.$KEY, ... }'
+      - pattern-not: '{ priceId: $REQ.params.$KEY, ... }'
+      - pattern-not: '{ priceID: $REQ.params.$KEY, ... }'
