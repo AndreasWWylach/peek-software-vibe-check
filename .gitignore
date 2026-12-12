@@ -22,3 +22,4 @@ examples/tmp-tenant-e2e/
 
 # Internal design/derivation docs — kept out of the public repo.
 docs/
+tests/fixtures/trackb/results.json
