@@ -96,12 +96,52 @@ export function isInertSecret(lineText) {
 }
 
 /**
+ * Whether the flagged line carries a deterministic SYNTHETIC credential shape
+ * (A3 classification): sequential hex, repeated characters, word-list
+ * fixtures. These are reported as informational advisories — never scored,
+ * never silently dropped — because a real credential could in principle
+ * resemble one (PlatformKit post-triage).
+ *
+ * Only QUOTED literals are judged, and the shapes are deliberately
+ * low-entropy: a genuine secret will not match them.
+ * @param {string} lineText — the flagged source line (never stored)
+ * @returns {boolean}
+ */
+export function isSyntheticCredential(lineText) {
+  const candidates = [...lineText.matchAll(/['"]([A-Za-z0-9_.\/+=-]{6,})['"]/g)].map((match) => match[1] ?? '');
+  if (candidates.length === 0) return false;
+  return candidates.some((value) => {
+    if (/(.)\1{7,}/.test(value)) return true; // aaaaaaaa
+    if (/^(?:0123456789abcdef|abcdef0123456789|1234567890)+$/i.test(value)) return true; // sequential hex
+    if (/^(?:foobar|foobarbaz|foobaz|barbaz|fizz|buzz|lorem|ipsum|dummy|fake|example|changeme|qwerty|asdfgh|zxcvbn)[0-9._-]*$/i.test(value)) return true; // word-list fixtures
+    if (/^(?:abcd){2,}$/i.test(value)) return true;
+    if (/^(?:test|dev|local|staging|example|fake|dummy)[._-]?(?:key|secret|token|value|pass)$/i.test(value)) return true;
+    return false;
+  });
+}
+
+/**
+ * Classify a flagged secret line into one of four dispositions.
+ * @param {string} lineText — the flagged source line (never stored)
+ * @param {string} file — absolute path (for the Firebase Auth REST usage test)
+ * @returns {'public-by-design' | 'inert' | 'synthetic' | 'scored'}
+ */
+export function classifySecretValue(lineText, file) {
+  if (isPublicByDesignValue(lineText, file)) return 'public-by-design';
+  if (isInertSecret(lineText)) return 'inert';
+  if (isSyntheticCredential(lineText)) return 'synthetic';
+  return 'scored';
+}
+
+/**
  * Should this flagged secret line be skipped outright (public-by-design or
- * inert), rather than reported as a finding?
+ * inert), rather than reported as a finding? Synthetic shapes are NOT skipped
+ * — they are reported as informational advisories instead.
  * @param {string} lineText — the flagged source line (never stored)
  * @param {string} file — absolute path
  * @returns {boolean}
  */
 export function shouldSkipSecret(lineText, file) {
-  return isPublicByDesignValue(lineText, file) || isInertSecret(lineText);
+  const classification = classifySecretValue(lineText, file);
+  return classification === 'public-by-design' || classification === 'inert';
 }

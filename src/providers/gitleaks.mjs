@@ -16,7 +16,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { commandAvailable, runCommandCapture } from '../proc.mjs';
 import { lookupTeardown } from '../catalog.mjs';
 import { hasNonCodeExt, isEnvFile, isIgnoredDir, isSecretConfigFile, isVendoredPath } from '../ignore.mjs';
-import { readLine, shouldSkipSecret } from '../secretClassify.mjs';
+import { classifySecretValue, readLine } from '../secretClassify.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').RunContext} RunContext */
@@ -103,6 +103,7 @@ export const gitleaksProvider = {
     const findings = [];
     let skipped = 0;
     let publicSkipped = 0;
+    let syntheticCount = 0;
     /** @type {Map<string, boolean>} Firebase web config memo, keyed by absolute path. */
     const firebaseMemo = new Map();
     for (const target of targets) {
@@ -140,12 +141,20 @@ export const gitleaksProvider = {
           publicSkipped += 1;
           continue;
         }
-        // Value-level public-by-design: the Firebase Auth REST `key` (the public
-        // web apiKey) and reCAPTCHA/App Check site keys. Inspects the flagged
-        // line for a boolean decision only — never copies the value out.
+        // Value-level classification: public-by-design / inert values are
+        // skipped; deterministic SYNTHETIC shapes are reported as
+        // informational advisories (transparency, never scored) with a
+        // recorded rationale (A0/A3). Inspects the flagged line for a
+        // boolean decision only — never copies the value out.
         const flaggedLine = readLine(abs, leak.line);
-        if (shouldSkipSecret(flaggedLine, abs)) {
+        const classification = classifySecretValue(flaggedLine, abs);
+        if (classification === 'public-by-design' || classification === 'inert') {
           publicSkipped += 1;
+          continue;
+        }
+        if (classification === 'synthetic') {
+          syntheticCount += 1;
+          findings.push(syntheticFinding(leak, ctx.repoRoot));
           continue;
         }
         findings.push(toFinding(leak, ctx.repoRoot, fact));
@@ -153,6 +162,9 @@ export const gitleaksProvider = {
     }
     if (publicSkipped > 0) {
       ctx.log(`  gitleaks: skipped ${publicSkipped} public-by-design key(s) (Firebase web config / App Check site key / Firebase Auth REST key)`);
+    }
+    if (syntheticCount > 0) {
+      ctx.log(`  gitleaks: ${syntheticCount} synthetic/placeholder secret shape(s) reported as informational`);
     }
     if (skipped > 0) {
       ctx.log(`  gitleaks: skipped ${skipped} leak(s) in ignored dirs / .env files`);
@@ -231,6 +243,42 @@ function toFinding(leak, repoRoot, fact) {
       : 'Move the value to a server-side environment variable or secrets manager and rotate it — it is committed to git history.',
     source: { provider: 'gitleaks', ruleId: leak.ruleId },
     dependency: null,
+  };
+}
+
+/**
+ * An informational finding for a deterministic synthetic credential shape
+ * (A3): reported for transparency with a recorded rationale — never scored,
+ * never silently dropped. The secret value itself is never copied out.
+ * @param {{ ruleId: string; description: string; file: string; line: number }} leak
+ * @param {string} repoRoot
+ * @returns {Finding}
+ */
+function syntheticFinding(leak, repoRoot) {
+  const repoFile = repoRelative(leak.file, repoRoot);
+  const line = leak.line > 0 ? leak.line : null;
+  return {
+    id: `gitleaks:${repoFile}:${line ?? 0}:${leak.ruleId}:synthetic`,
+    kind: 'hygiene',
+    file: repoFile,
+    line,
+    column: null,
+    severity: 'low',
+    pillar: 'security',
+    teardownId: null,
+    advisory: true,
+    title: 'Synthetic / placeholder secret shape',
+    message: 'gitleaks flagged a credential-shaped value that matches a known synthetic/placeholder shape (deterministic fixture data). Reported for transparency, not scored — confirm it is not a real credential before ignoring.',
+    fixSummary: 'Confirm the value is test fixture data; if it is a real credential, rotate it immediately.',
+    source: { provider: 'gitleaks', ruleId: leak.ruleId },
+    dependency: null,
+    assessment: {
+      disposition: 'informational',
+      mode: 'none',
+      confidence: 'high',
+      artifactRole: 'unknown',
+      rationale: 'Deterministic synthetic credential shape (A3 secret classification) — reported, not scored.',
+    },
   };
 }
 

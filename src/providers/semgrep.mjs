@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { commandAvailable, runCommand } from '../proc.mjs';
 import { enrichTeardowns } from '../catalog.mjs';
 import { isIgnoredDir, isVendoredPath } from '../ignore.mjs';
-import { readLine, shouldSkipSecret } from '../secretClassify.mjs';
+import { classifySecretValue, readLine } from '../secretClassify.mjs';
 import { materializeTenantRule, readTenantColumn } from './tenant-rule.mjs';
 import { discoverTenant, guidanceFor } from '../tenant/discover.mjs';
 
@@ -326,7 +326,11 @@ export const semgrepProvider = {
     const stdout = runCommand('semgrep', args, { cwd: ctx.repoRoot });
     const findings = parseSemgrepJson(stdout, ctx.repoRoot)
       .filter((finding) => !isIgnoredDir(finding.file) && !isVendoredPath(finding.file))
-      .filter((finding) => !isClassifiedSecret(finding, ctx.repoRoot));
+      // Value-level classification (A3): public-by-design / inert TD-016
+      // matches are dropped; SYNTHETIC shapes become informational advisories
+      // with a recorded rationale instead of scored secrets.
+      .map((finding) => classifiedSecretFinding(finding, ctx.repoRoot))
+      .filter((finding) => finding !== null);
     // Promote vendored rules that map to a deterministic-defect teardown
     // (SQLi / command injection) from advisory hygiene to scored teardowns.
     for (const finding of findings) {
@@ -357,7 +361,34 @@ export const semgrepProvider = {
 export function isClassifiedSecret(finding, repoRoot) {
   if (finding.teardownId !== 'TD-016' || finding.line == null) return false;
   const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
-  return shouldSkipSecret(readLine(abs, finding.line), abs);
+  const classification = classifySecretValue(readLine(abs, finding.line), abs);
+  return classification === 'public-by-design' || classification === 'inert';
+}
+
+/**
+ * A3 classification for semgrep TD-016 matches: public-by-design / inert
+ * shapes are dropped; synthetic shapes become informational advisories with a
+ * recorded rationale; everything else passes through untouched.
+ * @param {Finding} finding
+ * @param {string} repoRoot
+ * @returns {Finding | null}
+ */
+function classifiedSecretFinding(finding, repoRoot) {
+  if (finding.teardownId !== 'TD-016' || finding.line == null) return finding;
+  const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
+  const classification = classifySecretValue(readLine(abs, finding.line), abs);
+  if (classification === 'public-by-design' || classification === 'inert') return null;
+  if (classification === 'synthetic') {
+    finding.advisory = true;
+    finding.assessment = {
+      disposition: 'informational',
+      mode: 'none',
+      confidence: 'high',
+      artifactRole: 'unknown',
+      rationale: 'Deterministic synthetic credential shape (A3 secret classification) — reported, not scored.',
+    };
+  }
+  return finding;
 }
 
 /**
