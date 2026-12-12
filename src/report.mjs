@@ -95,13 +95,31 @@ export function renderMarkdown(report) {
   lines.push('## Overall Risk');
   lines.push(`- **Your code:** ${riskScore.total} / ${riskScore.max} — ${TIER_EMOJI[riskScore.tier]} ${TIER_LABEL[riskScore.tier]}`);
   if (dependencies && dependencies.total > 0) {
-    // REG-002: affected components and unique vulnerabilities are DIFFERENT
-    // quantities — report both, never one dressed as the other.
+    // REG-002: affected components, canonical vulnerabilities and advisory
+    // identifiers are DIFFERENT quantities — report all three, never one
+    // dressed as another.
+    const components = dependencies.components ?? dependencies.total;
+    const vulnerabilities = dependencies.vulnerabilities ?? components;
+    const identifiers = dependencies.identifiers;
+    const identifierNote = identifiers != null && identifiers !== vulnerabilities
+      ? ` from ${identifiers} advisory identifier(s)`
+      : '';
     lines.push(
-      `- **Dependencies:** ${dependencies.components ?? dependencies.total} affected package(s), ${dependencies.vulnerabilities ?? dependencies.total} unique CVE(s) — ${severitySpread(dependencies)} (reported separately below)`,
+      `- **Dependencies:** ${components} affected package(s), ${vulnerabilities} canonical vulnerabilit${vulnerabilities === 1 ? 'y' : 'ies'}${identifierNote} — ${severitySpread(dependencies)} (reported separately below)`,
     );
   } else {
     lines.push('- **Dependencies:** none found.');
+  }
+  if (
+    riskScore.total === 0 &&
+    (unsupported.length > 0 ||
+      (report.notStaticallyVerifiable ?? []).length > 0 ||
+      (disabledChecks ?? []).length > 0)
+  ) {
+    // Zero assessed risk points is a COVERAGE statement, not assurance —
+    // unsupported contexts, unverifiable layers and opt-in checks are
+    // disclosed in their sections below.
+    lines.push('- **Zero assessed risk points ≠ complete assurance** — unsupported contexts, unverifiable layers and opt-in checks are disclosed below.');
   }
   lines.push('');
   lines.push(...renderStack(report.stack));
@@ -130,7 +148,7 @@ export function renderMarkdown(report) {
     lines.push(`| ${pillar.label} | ${pillar.score} | ${pillar.max} |`);
   }
   lines.push('');
-  lines.push('_How this is scored: each risk group (a teardown or rule) scores once at its worst severity — critical 20, high 10, medium 5, low 2 — plus one point per additional affected location, per pillar (capped at the pillar max). Repeated manifestations of the same underlying risk do not accumulate (REG-005). Dependency CVEs are not part of this score; they are reported separately below._');
+  lines.push('_How this is scored: each risk group (a teardown or rule) scores once at its worst severity — critical 20, high 10, medium 5, low 2 — plus one point per additional affected location, per pillar (capped at the pillar max). Repeated manifestations of the same underlying risk do not accumulate (REG-005). Dependency advisories are not part of this score; they are reported separately below._');
   lines.push('');
 
   if (report.calibration) {
@@ -138,8 +156,8 @@ export function renderMarkdown(report) {
   }
 
   if (dependencyFindings.length > 0) {
-    lines.push('## External Dependencies (CVEs)');
-    lines.push('| Severity | Package | Version | CVEs | Fix |');
+    lines.push('## External Dependencies (advisories)');
+    lines.push('| Severity | Package | Version | Advisory identifiers | Fix |');
     lines.push('| --- | --- | --- | --- | --- |');
     for (const finding of dependencyFindings) {
       lines.push(formatDependency(finding));
@@ -193,7 +211,10 @@ export function renderMarkdown(report) {
       'Paste each section into any AI coding agent that can edit files — Claude Code, Cursor, Codex, aider, OpenCode with DeepSeek — or use the bundled `skills/vibe-check` Claude Code skill.',
     );
     lines.push(
-      'Every prompt ends with verification: re-run the scan and confirm the finding is gone — the fix is proven by the scanner, not claimed by the model.',
+      'Every prompt ends with verification: re-run the scan and confirm the',
+      'detection condition no longer triggers — a re-scan does not by itself',
+      'prove the vulnerability is corrected; behavioral verification remains',
+      'the team\'s responsibility.',
     );
   }
 
@@ -371,7 +392,7 @@ function renderVerdict(riskScore, codeFindings, dependencies, dependencyFindings
       (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity],
     )[0];
     lines.push(
-      `Your dependencies carry **${dependencies.total} known CVE(s)**` +
+      `Your dependencies include **${dependencies.total} affected package(s) with advisories**` +
         (worst
           ? `; the worst is ${worst.severity} \`${worst.dependency?.package ?? worst.file}\` — upgrade to fix.`
           : '.'),
@@ -397,6 +418,9 @@ function renderReadiness(readiness) {
   lines.push(`**${emoji} ${label}**`);
   for (const condition of readiness.conditions) {
     lines.push(`- ${condition}`);
+  }
+  for (const note of readiness.notes ?? []) {
+    lines.push(`- ℹ️ ${note}`);
   }
   lines.push('');
   return lines;
@@ -452,7 +476,7 @@ function renderSummary(codeFindings, dependencies, testFindings, advisories) {
   for (const provider of order) {
     if (provider === 'osv') {
       if (dependencies && dependencies.total > 0) {
-        lines.push(`| OSV-Scanner | ${dependencies.total} CVE(s) | ${severitySpread(dependencies)} — see External Dependencies |`);
+        lines.push(`| OSV-Scanner | ${dependencies.total} affected package(s) | ${severitySpread(dependencies)} — see External Dependencies |`);
       } else {
         lines.push('| OSV-Scanner | 0 | — |');
       }
@@ -545,7 +569,7 @@ function formatDependency(finding) {
   const corroboration = finding.corroboratedBy?.length
     ? ` *(confirmed by ${finding.corroboratedBy.join(' + ')})*`
     : '';
-  return `| ${finding.severity} | \`${pkg}\`${corroboration} | ${dep?.version ?? '?'} | ${cves || (finding.source.ruleId ?? 'CVE')} |${fix} |`;
+  return `| ${finding.severity} | \`${pkg}\`${corroboration} | ${dep?.version ?? '?'} | ${cves || (finding.source.ruleId ?? 'advisory')} |${fix} |`;
 }
 
 /**
@@ -630,7 +654,10 @@ function formatFinding(finding) {
   if (finding.message && finding.message !== finding.title) {
     parts.push(`  - ${finding.message}`);
   }
-  if (finding.fixSummary && finding.assessment?.disposition !== 'unsupported') {
+  // Fix strategies render only for CONFIRMED dispositions — a suspected /
+  // hardening / informational observation must not read like a mandate.
+  const disposition = finding.assessment?.disposition;
+  if (finding.fixSummary && (disposition === 'confirmed' || disposition === undefined)) {
     parts.push(`  - 🔧 Fix: ${finding.fixSummary}`);
   }
   if (finding.corroboratedBy && finding.corroboratedBy.length > 0) {
@@ -638,7 +665,6 @@ function formatFinding(finding) {
   }
   // Non-confirmed dispositions render their recorded limitation inline — a
   // reported-but-not-scored observation must never look like a verdict.
-  const disposition = finding.assessment?.disposition;
   if (disposition && disposition !== 'confirmed' && disposition !== 'hardening' && finding.assessment?.rationale) {
     parts.push(`  - ${DISPOSITION_BADGE[disposition] ?? 'ℹ️'} **${disposition}** — ${finding.assessment.rationale}`);
   }
@@ -711,7 +737,9 @@ function formatFindingGroup(key, findings) {
 
   const lines = [`- ${marker} **${key}** — ${first.title} (${findings.length})`];
   if (first.message && first.message !== first.title) lines.push(`  - ${first.message}`);
-  if (first.fixSummary && first.assessment?.disposition !== 'unsupported') lines.push(`  - 🔧 Fix: ${first.fixSummary}`);
+  if (first.fixSummary && (first.assessment?.disposition === 'confirmed' || first.assessment?.disposition === undefined)) {
+    lines.push(`  - 🔧 Fix: ${first.fixSummary}`);
+  }
   if (first.corroboratedBy?.length) {
     lines.push(`  - 🤝 Confirmed by ${first.corroboratedBy.join(' + ')} (cross-tool agreement).`);
   }

@@ -37,12 +37,14 @@ export function computeReadiness({ deps, code, ci, appCheckOff, disabledCount })
   /** @type {string[]} */
   const conditions = [];
 
-  // Dependency CVEs are the strongest, most objective launch blocker.
+  // Dependency advisories are the strongest, most objective launch blocker.
+  // The count is AFFECTED PACKAGES (REG-002) — never identifiers dressed up
+  // as vulnerabilities.
   if (deps.critical > 0) {
-    conditions.push(`${deps.critical} critical dependency CVE(s) — patch before launch.`);
+    conditions.push(`${deps.critical} critical affected package(s) with advisories — patch before launch.`);
   }
   if (deps.high > 0) {
-    conditions.push(`${deps.high} high dependency CVE(s) — upgrade before launch.`);
+    conditions.push(`${deps.high} high affected package(s) with advisories — upgrade before launch.`);
   }
 
   // REG-013: confirmed critical CODE findings block launch the same way.
@@ -68,14 +70,19 @@ export function computeReadiness({ deps, code, ci, appCheckOff, disabledCount })
     conditions.push('App Check enforcement is off — callables do not verify the client.');
   }
 
-  // Disabled checks mean the score is incomplete (see the Disabled Checks section).
+  // Opt-in checks left disabled are a COVERAGE note, never an incompleteness
+  // verdict: an unconfigured architectural preference (e.g. TD-019 monolithic-
+  // file detection) must not make an otherwise completed assessment look
+  // unfinished, and must not block or condition go-live on its own.
+  /** @type {string[]} */
+  const notes = [];
   if (disabledCount > 0) {
-    conditions.push(`${disabledCount} check(s) disabled — re-run with them enabled to complete the score.`);
+    notes.push(`${disabledCount} opt-in check(s) left disabled — the score covers configured checks only; see the Disabled Checks section of the report.`);
   }
 
   // Critical CVEs OR confirmed critical code findings are launch-blocking;
   // anything else is "ship with conditions"; a clean bill is "ready to go
   // live".
   const status = deps.critical > 0 || code.critical > 0 ? 'no-go' : conditions.length > 0 ? 'conditional' : 'go';
-  return { status, conditions };
+  return { status, conditions, notes };
 }

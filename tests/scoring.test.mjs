@@ -128,5 +128,54 @@ test('REG-002: components and unique vulnerabilities are distinct quantities', (
   ]);
   assert.equal(summary.components, 3);
   assert.equal(summary.vulnerabilities, 3); // A, B, C — CVE-A/CVE-B recurrences deduped
+  assert.equal(summary.identifiers, 3);
   assert.equal(summary.total, 3);
+});
+
+test('REG-015: groups sharing an alias collapse into one canonical vulnerability', () => {
+  const shared = {
+    kind: 'dependency',
+    severity: 'high',
+    pillar: 'security',
+  };
+  /** @param {string} pkg @param {Array<{ primary: string; identifiers: string[] }>} groups */
+  const withGroup = (pkg, groups) => ({
+    ...finding(/** @type {any} */ (shared)),
+    dependency: {
+      package: pkg,
+      version: '1.0.0',
+      ecosystem: 'npm',
+      cveIds: [...new Set(groups.flatMap((g) => g.identifiers))],
+      primaryIds: groups.map((g) => g.primary),
+      groups,
+    },
+  });
+  const summary = summarizeDependencies([
+    withGroup('left-pad', [{ primary: 'GO-2023-1', identifiers: ['GO-2023-1', 'CVE-2023-1'] }]),
+    withGroup('right-pad', [{ primary: 'GHSA-2023-2', identifiers: ['GHSA-2023-2', 'CVE-2023-1'] }]),
+  ]);
+  assert.equal(summary.components, 2, 'two affected packages');
+  assert.equal(summary.vulnerabilities, 1, 'one canonical vulnerability across aliases');
+  assert.equal(summary.identifiers, 3, 'GO-2023-1 + GHSA-2023-2 + CVE-2023-1');
+});
+
+test('REG-015: unrelated advisories on one package never merge', () => {
+  const finding = {
+    kind: 'dependency',
+    severity: 'high',
+    pillar: 'security',
+    dependency: {
+      package: 'pkg',
+      version: '1.0.0',
+      ecosystem: 'npm',
+      cveIds: ['GO-1', 'CVE-1', 'GO-2', 'CVE-2'],
+      primaryIds: ['GO-1', 'GO-2'],
+      groups: [
+        { primary: 'GO-1', identifiers: ['GO-1', 'CVE-1'] },
+        { primary: 'GO-2', identifiers: ['GO-2', 'CVE-2'] },
+      ],
+    },
+  };
+  const summary = summarizeDependencies([/** @type {any} */ (finding)]);
+  assert.equal(summary.vulnerabilities, 2, 'two unrelated advisories stay separate');
 });

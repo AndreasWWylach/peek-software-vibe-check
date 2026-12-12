@@ -27,7 +27,9 @@ import { severityRank } from './scoring.mjs';
  * @property {string | null} ruleId — hygiene rule id (hygiene groups only).
  * @property {string | null} message — shared explanation (deterministic pick).
  * @property {string | null} fixSummary — shared fix (the group's strategy evidence).
- * @property {RemediationMode} mode — fix / investigate / review (REG-008, B-03).
+ * @property {string | null} rationale — the members' assessed rationale (why this mode was chosen).
+ * @property {RemediationMode} mode — fix / investigate / harden / review / none (REG-008, B-03).
+ * @property {RemediationMode | null} assessmentMode — the members' assessed mode (authoritative; null when findings carry no assessment).
  * @property {boolean} unsupported — members carry an unsupported-abstraction disposition.
  * @property {Array<{ file: string; line: number | null; note: string }>} locations
  * @property {Array<{ package: string; ecosystem: string | null; cveIds: string[] }>} packages
@@ -74,6 +76,7 @@ export function groupRemediationFindings(findings) {
     // non-empty, then the lexicographically smallest wording.
     group.message = betterText(group.message, finding.message);
     group.fixSummary = betterText(group.fixSummary, finding.fixSummary);
+    group.rationale = betterText(group.rationale, finding.assessment?.rationale ?? null);
     if (finding.kind === 'dependency' && finding.dependency) {
       group.packages.push({
         package: finding.dependency.package,
@@ -136,14 +139,20 @@ function betterText(current, incoming) {
 }
 
 /**
- * Derive the group's remediation mode from its evidence (B-03 safe fallback):
- * a group without a verified correction strategy becomes 'investigate' — the
- * generator must never invent an implementation.
+ * Derive the group's remediation mode (C1: the assessment is authoritative).
+ *
+ * When findings carry an assessment, its `mode` decides — the catalog's
+ * fixSummary is SUBORDINATE to the assessment (a suspected credential with
+ * catalog fix text is still investigated, never mandatorily fixed).
+ * Unassessed findings (e.g. old persisted JSON) fall back to the evidence
+ * heuristics: dependency → fix, advisory → review, unsupported → review,
+ * strategy text present → fix, otherwise investigate (B-03 safe fallback).
  * @param {RemediationGroup} group
  * @returns {RemediationMode}
  */
 function deriveMode(group) {
   if (group.kind === 'dependency') return 'fix'; // universal upgrade strategy
+  if (group.assessmentMode) return group.assessmentMode;
   if (group.advisory) return 'review'; // informational — act only if intended
   if (group.unsupported) return 'review'; // REG-009: could not be established
   return group.fixSummary ? 'fix' : 'investigate';
@@ -184,7 +193,9 @@ function emptyGroup(finding, key) {
     ruleId: finding.kind === 'hygiene' ? (finding.source?.ruleId ?? key) : null,
     message: isDependency ? null : finding.message,
     fixSummary: isDependency ? null : finding.fixSummary,
+    rationale: finding.assessment?.rationale ?? null,
     mode: isDependency ? 'fix' : 'investigate', // re-derived after the loop
+    assessmentMode: finding.assessment?.mode ?? null,
     unsupported: finding.assessment?.disposition === 'unsupported',
     locations: [],
     packages: [],
@@ -200,6 +211,7 @@ function emptyGroup(finding, key) {
  */
 export function renderFixPrompts(report) {
   const groups = groupRemediationFindings(report.findings ?? []);
+  /** @type {string[]} */
   const lines = [];
 
   lines.push(`# Fix Prompts — ${report.engine?.name ?? 'vibe-check'} remediation guide`);
@@ -219,7 +231,7 @@ export function renderFixPrompts(report) {
     return { markdown: lines.join('\n') + '\n', count: 0 };
   }
 
-  lines.push(`## Checklist (${groups.length} fixes)`);
+  lines.push(`## Checklist (${groups.length} remediation items)`);
   lines.push('');
   groups.forEach((group, index) => {
     const sev = group.severity.toUpperCase();
@@ -259,6 +271,7 @@ export function renderFixPrompts(report) {
         're-run the dependency lockfile install. Never pin to a version the',
         'advisory says is still affected.',
       );
+      lines.push('');
     } else {
       lines.push('**Locations:**');
       lines.push(bullet);
@@ -268,57 +281,14 @@ export function renderFixPrompts(report) {
         lines.push(group.message);
         lines.push('');
       }
-      if (group.mode === 'fix' && group.fixSummary) {
-        lines.push('**Fix:**');
-        lines.push(group.fixSummary);
-        lines.push('');
-      } else if (group.mode === 'investigate') {
-        // B-03 safe fallback / REG-016: no verified strategy attached — the
-        // prompt must request review, never invent an implementation.
-        lines.push('**Investigate:**');
-        lines.push(
-          'No verified correction strategy is attached to this group. Confirm',
-          'the defect at each location, design a fix that matches this codebase,',
-          'and only then apply it.',
-        );
-        lines.push('');
-      } else {
-        // mode 'review' — informational observations or unsupported contexts.
-        lines.push('**Review:**');
-        lines.push(
-          'This observation is advisory or could not be conclusively assessed',
-          '(not scored). Act only if it matches your intent — otherwise record',
-          'why you intentionally left it.',
-        );
-        lines.push('');
-      }
+      renderModeDirective(lines, group);
       if (group.teardownId) {
         lines.push(`**Deep dive:** https://peek.software/teardowns/${group.teardownId}`);
         lines.push('');
       }
     }
 
-    lines.push('**Scope:**');
-    lines.push(
-      '- Fix every location listed above.',
-      '- Then search this codebase for the same pattern and fix those occurrences too.',
-      '- Do not change unrelated behavior, and keep the public API/UX identical.',
-    );
-    if (group.mode === 'fix') {
-      // REG-024: remediation must preserve existing security controls.
-      lines.push(
-        '- Do not remove or weaken existing security controls while fixing —',
-        'sanitizers, signature verification, checksums and auth checks stay.',
-      );
-    }
-    lines.push('');
-    lines.push('**Verify:**');
-    lines.push(
-      '- Re-run the same `vibe-check run --config <your-config>` that produced this report.',
-      '- Confirm none of the locations above is reported again.',
-      '- Run the project\'s own test suite.',
-    );
-    lines.push('');
+    renderScopeAndVerify(lines, group);
     lines.push('---');
     lines.push('');
   });
@@ -327,7 +297,8 @@ export function renderFixPrompts(report) {
   lines.push(
     'When every box above is ticked, record the result in the team\'s run log',
     '(e.g. `docs/BUILD_RUN_<date>.md`) as `- [x] <finding id> — fixed in <file>`,',
-    'or `- [ ] <finding id> — false positive, <why>` when you intentionally left it.',
+    '`- [x] <finding id> — investigated, <conclusion + evidence>`, or',
+    '`- [ ] <finding id> — false positive, <why>` when you intentionally left it.',
     'A later scan can then cross-check each claim against the code.',
   );
 
@@ -345,6 +316,162 @@ function groupHeading(group) {
 }
 
 /**
+ * Render the group's action directive. C1/C2: the MODE determines the whole
+ * prompt structure — a catalog fixSummary is subordinate to the assessment and
+ * is never rendered as a mandatory instruction outside fix mode.
+ * @param {string[]} lines
+ * @param {RemediationGroup} group
+ */
+function renderModeDirective(lines, group) {
+  switch (group.mode) {
+    case 'fix':
+      lines.push('**Fix:**');
+      lines.push(group.fixSummary ?? 'Correct the defect at each location below.');
+      lines.push('');
+      break;
+    case 'investigate':
+      // REG-008/B-03 + suspected credentials: evidence first, code later.
+      lines.push('**Investigate:**');
+      lines.push(
+        'Establish whether the finding exists at each location BEFORE changing',
+        'code — e.g. confirm whether a credential-like value is a real secret',
+        'or a placeholder fixture. If you confirm a genuine defect or live',
+        'credential, remediate it and record the evidence; otherwise document',
+        'your conclusion and leave the location unchanged.',
+      );
+      renderRationale(lines, group);
+      lines.push('');
+      break;
+    case 'harden':
+      lines.push('**Evaluate:**');
+      lines.push(
+        'This is an optional defense-in-depth observation, not a demonstrated',
+        'defect. Evaluate whether the change fits this application — a',
+        'legitimate outcome is NO change (e.g. a single-tenant app may not',
+        'need row-level security).',
+      );
+      if (group.fixSummary) {
+        lines.push('');
+        lines.push(`Possible hardening (only where appropriate): ${group.fixSummary}`);
+      }
+      renderRationale(lines, group);
+      lines.push('');
+      break;
+    case 'review':
+      lines.push('**Review:**');
+      lines.push(
+        'Examine the observation — an advisory or a control the engine could',
+        'not conclusively assess (not scored). Document your decision; the',
+        'finding may legitimately REMAIN after review.',
+      );
+      renderRationale(lines, group);
+      lines.push('');
+      break;
+    default:
+      lines.push('**No action:**');
+      lines.push('Recorded for awareness only — no modification is expected.');
+      lines.push('');
+  }
+}
+
+/**
+ * Render the recorded assessment rationale — the agent must know WHY the
+ * engine chose this mode, not just what to do.
+ * @param {string[]} lines
+ * @param {RemediationGroup} group
+ */
+function renderRationale(lines, group) {
+  if (!group.rationale) return;
+  lines.push('');
+  lines.push(`**Why this assessment:** ${group.rationale}`);
+}
+
+/**
+ * Render mode-specific scope, guardrails and verification criteria (C2).
+ *
+ * - fix: mandatory correction, full scope, control-preservation guardrail,
+ *   behavioral verification + re-scan (honest about what a re-scan proves).
+ * - investigate: gather evidence before code changes; conclusion + evidence
+ *   is the completion criterion.
+ * - harden: optional; may legitimately end in no change.
+ * - review: document a decision; re-scan disappearance is NOT required.
+ * - none: nothing to render.
+ * @param {string[]} lines
+ * @param {RemediationGroup} group
+ */
+function renderScopeAndVerify(lines, group) {
+  const preserveControls = [
+    '- Do not remove or weaken existing security controls while changing code —',
+    'sanitizers, signature verification, checksums and auth checks stay.',
+  ];
+  switch (group.mode) {
+    case 'fix':
+      lines.push('**Scope:**');
+      lines.push(
+        '- Fix every location listed above.',
+        '- Then search this codebase for the same pattern and fix those occurrences too.',
+        '- Do not change unrelated behavior, and keep the public API/UX identical.',
+      );
+      // REG-024: remediation must preserve existing security controls.
+      lines.push(...preserveControls);
+      lines.push('');
+      lines.push('**Verify:**');
+      lines.push(
+        '- Run the project\'s own test suite and any behavioral or security-specific',
+        'verification relevant to this change.',
+        '- Re-run the same `vibe-check run --config <your-config>` that produced this',
+        'report and confirm none of the locations above is reported again.',
+      );
+      lines.push(
+        'Note: a re-scan confirms only that the detection condition no longer',
+        'triggers — it does not by itself prove the vulnerability is corrected;',
+        'behavioral verification remains the team\'s responsibility.',
+      );
+      break;
+    case 'investigate':
+      lines.push('**Scope:**');
+      lines.push('- Examine each location; do not modify code until the question is settled.');
+      lines.push('');
+      lines.push('**Verify:**');
+      lines.push(
+        '- Record the conclusion and supporting evidence for every location',
+        '(real defect → remediated with evidence; fixture/placeholder → documented).',
+        'A finding may remain if it was intentionally left.',
+      );
+      break;
+    case 'harden':
+      lines.push('**Scope:**');
+      lines.push(
+        '- Evaluate each location; implement only where appropriate, or document',
+        'why no change is needed.',
+      );
+      // Any mode that may lead to code modification carries the guardrail.
+      lines.push(...preserveControls);
+      lines.push('');
+      lines.push('**Verify:**');
+      lines.push(
+        '- Document the decision per location. If implemented, verify the benefit',
+        'and that existing behavior is preserved.',
+      );
+      break;
+    case 'review':
+      lines.push('**Scope:**');
+      lines.push('- Examine the observation and document a decision; the finding may remain.');
+      lines.push(...preserveControls);
+      lines.push('');
+      lines.push('**Verify:**');
+      lines.push(
+        '- A documented decision (accepted, rejected, or mitigated) closes this item —',
+        're-scan disappearance is NOT required.',
+      );
+      break;
+    default:
+      break;
+  }
+  lines.push('');
+}
+
+/**
  * One-line instruction per remediation mode (REG-008).
  * @param {RemediationMode} mode
  * @returns {string}
@@ -352,13 +479,13 @@ function groupHeading(group) {
 function modeBlurb(mode) {
   switch (mode) {
     case 'fix':
-      return 'Fix — apply the correction below, then verify with a re-scan.';
+      return 'Fix — apply the correction below, verify with tests and a re-scan.';
     case 'harden':
-      return 'Harden — apply the suggested improvement if it fits your threat model.';
+      return 'Harden — optional defense-in-depth; implement only where appropriate.';
     case 'investigate':
-      return 'Investigate — no verified correction strategy is attached; confirm the defect and design the fix before changing anything.';
+      return 'Investigate — establish whether the finding exists before changing anything.';
     case 'review':
-      return 'Review — advisory observation; act only if it matches your intent.';
+      return 'Review — examine and document a decision; the finding may remain.';
     case 'none':
       return 'No action — recorded for awareness only.';
     default:

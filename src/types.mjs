@@ -37,7 +37,14 @@
  * @property {string} package — package name.
  * @property {string | null} version — affected version (null when unknown).
  * @property {string | null} ecosystem — OSV ecosystem (npm/PyPI/Packagist/…).
- * @property {string[]} cveIds — associated CVE/OSV ids.
+ * @property {string[]} cveIds — ALL advisory identifiers (canonical ids +
+ *   aliases) — the raw provider evidence (REG-002: not a vulnerability count).
+ * @property {string[]} [primaryIds] - canonical advisory ids, one per OSV
+ *   advisory group; absent on reports predating the canonical accounting
+ *   (REG-015).
+ * @property {Array<{ primary: string; identifiers: string[] }>} [groups] -
+ *   per-advisory-group identifier sets; shared aliases between groups are the
+ *   evidence two groups are one vulnerability (REG-015).
  */
 
 /**
@@ -80,12 +87,14 @@
 /**
  * Dependency (CVE) severity rollup — reported separately from the code score.
  * `total`/`components` count affected packages; `vulnerabilities` counts
- * unique CVE ids (REG-002: the two quantities are different and neither may
- * be presented as the other).
+ * CANONICAL vulnerabilities after alias-aware collapsing; `identifiers`
+ * counts every advisory id observed (REG-002/REG-015: three distinct
+ * quantities, none may be presented as another).
  * @typedef {Object} DependencySummary
  * @property {number} total — affected components (compat alias of `components`).
  * @property {number} [components] - distinct affected package identities.
- * @property {number} [vulnerabilities] - unique CVE/OSV ids across all components.
+ * @property {number} [vulnerabilities] - canonical vulnerabilities (alias-aware).
+ * @property {number} [identifiers] - distinct advisory identifiers (CVE/GHSA/GO/…).
  * @property {number} critical
  * @property {number} high
  * @property {number} medium
@@ -172,6 +181,8 @@
  * @typedef {Object} Readiness
  * @property {'go' | 'conditional' | 'no-go'} status
  * @property {string[]} conditions — human-readable launch conditions.
+ * @property {string[]} [notes] - informational notes (coverage disclosures
+ *   like opt-in checks left disabled) that never block or condition go-live.
  */
 
 /**

@@ -100,37 +100,111 @@ export function severityPoints(severity) {
 }
 
 /**
- * Summarize dependency (CVE) findings by severity, distinguishing AFFECTED
- * COMPONENTS (deduped package+ecosystem findings) from UNIQUE VULNERABILITIES
- * (normalized CVE ids across all components — REG-002: module records are not
- * vulnerability records, and neither count may masquerade as the other).
+ * Summarize dependency (CVE) findings by severity, keeping the four distinct
+ * quantities apart (REG-002/REG-015):
+ *
+ *   - affected COMPONENTS: deduped package+ecosystem findings,
+ *   - component–vulnerability relationships: implicit in each component's
+ *     identifier list,
+ *   - canonical VULNERABILITIES: advisory groups collapsed across aliases,
+ *   - advisory IDENTIFIERS: every CVE/GHSA/GO/… id observed.
+ *
+ * Canonicalization is alias-aware: two advisory groups that share any
+ * identifier (an id or an alias) are ONE vulnerability — one vuln affecting
+ * two modules with three aliases is 1 vulnerability and 3 identifiers, never
+ * 3 vulnerabilities.
  *
  * Dependencies are reported separately from the code risk score: a CVE is a
  * different remediation ("upgrade this package") than a code flaw ("rewrite
  * this logic"), and the quiz's self-report score has no dependency axis.
  * @param {Finding[]} findings — any findings; only `kind === 'dependency'` count.
- * @returns {{ total: number; components: number; vulnerabilities: number; critical: number; high: number; medium: number; low: number }}
+ * @returns {{ total: number; components: number; vulnerabilities: number; identifiers: number; critical: number; high: number; medium: number; low: number }}
  */
 export function summarizeDependencies(findings) {
   /** @type {Record<Severity, number>} */
   const counts = { critical: 0, high: 0, medium: 0, low: 0 };
   /** @type {Set<string>} */
-  const cves = new Set();
+  const identifiers = new Set();
+  const dependencies = [];
   for (const finding of findings) {
     if (finding.kind !== 'dependency') continue;
     counts[finding.severity] += 1;
-    for (const cve of finding.dependency?.cveIds ?? []) cves.add(cve);
+    dependencies.push(finding);
+    for (const cve of finding.dependency?.cveIds ?? []) identifiers.add(cve);
   }
   const components = counts.critical + counts.high + counts.medium + counts.low;
   return {
     total: components,
     components,
-    vulnerabilities: cves.size,
+    vulnerabilities: countCanonicalVulnerabilities(dependencies),
+    identifiers: identifiers.size,
     critical: counts.critical,
     high: counts.high,
     medium: counts.medium,
     low: counts.low,
   };
+}
+
+/**
+ * Count canonical vulnerabilities with alias-aware union-find: identifiers
+ * that co-occur in one advisory group are linked; groups that share any
+ * identifier merge into a single canonical vulnerability.
+ * @param {Finding[]} dependencies — dependency findings only.
+ * @returns {number}
+ */
+function countCanonicalVulnerabilities(dependencies) {
+  /** @type {Map<string, string>} */
+  const parent = new Map();
+  /**
+   * Union-find root lookup with path compression.
+   * @param {string} id
+   * @returns {string}
+   */
+  const find = (id) => {
+    let root = id;
+    while (parent.get(root) !== undefined && parent.get(root) !== root) {
+      root = /** @type {string} */ (parent.get(root));
+    }
+    // Path compression.
+    let node = id;
+    while (parent.get(node) !== undefined && parent.get(node) !== node) {
+      const next = /** @type {string} */ (parent.get(node));
+      parent.set(node, root);
+      node = next;
+    }
+    parent.set(root, root);
+    return root;
+  };
+  /**
+   * Link two identifiers into one canonical set.
+   * @param {string} a
+   * @param {string} b
+   */
+  const union = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+
+  /** @type {string[]} */
+  const primaries = [];
+  for (const finding of dependencies) {
+    const dep = finding.dependency;
+    if (!dep) continue;
+    const groups = dep.groups?.length
+      ? dep.groups
+      : dep.primaryIds?.length
+        ? dep.primaryIds.map((primary) => ({ primary, identifiers: [primary] }))
+        : (dep.cveIds ?? []).map((id) => ({ primary: id, identifiers: [id] }));
+    for (const group of groups) {
+      primaries.push(group.primary);
+      // Link the advisory id with ITS OWN identifiers only — identifiers from
+      // a different advisory group must never merge through this one.
+      for (const id of group.identifiers) union(group.primary, id);
+    }
+  }
+  const roots = new Set(primaries.map((id) => find(id)));
+  return roots.size;
 }
 
 /** Severity rank → points (inverse of SEVERITY_POINTS, keyed by rank). */

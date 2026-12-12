@@ -58,11 +58,17 @@ test('REG-013: confirmed high code findings → conditional review', () => {
   assert.ok(r.conditions.some((c) => c.includes('4 confirmed high code finding')));
 });
 
-test('computeReadiness: App Check off + disabled checks are conditions', () => {
+test('computeReadiness: App Check off is a condition; opt-in disabled checks are notes, not blockers', () => {
   const r = readiness({ appCheckOff: true, disabledCount: 1 });
   assert.equal(r.status, 'conditional');
   assert.ok(r.conditions.some((c) => c.includes('App Check')));
-  assert.ok(r.conditions.some((c) => c.includes('1 check')));
+  assert.ok(!r.conditions.some((c) => c.includes('disabled')), 'opt-in checks never condition go-live');
+  assert.ok((r.notes ?? []).some((n) => n.includes('1 opt-in check')));
+
+  // With ONLY an opt-in check disabled, the assessment is complete → go.
+  const clean = readiness({ disabledCount: 1 });
+  assert.equal(clean.status, 'go');
+  assert.deepEqual(clean.conditions, []);
 });
 
 test('computeReadiness: CI precedence — noPipeline beats noTests beats noCoverage', () => {

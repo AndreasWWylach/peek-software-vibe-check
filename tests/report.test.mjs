@@ -62,7 +62,7 @@ test('renderMarkdown lists dependency CVEs in a separate section, not in the cod
   };
 
   const markdown = renderMarkdown(/** @type {any} */ (report));
-  assert.ok(markdown.includes('## External Dependencies (CVEs)'), markdown);
+  assert.ok(markdown.includes('## External Dependencies (advisories)'), markdown);
   assert.ok(markdown.includes('proxy-addr'), markdown);
   assert.ok(markdown.includes('CVE-2026-90711'), markdown);
   // The dependency must NOT contribute to the code risk score.

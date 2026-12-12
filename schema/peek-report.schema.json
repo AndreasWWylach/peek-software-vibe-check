@@ -159,7 +159,24 @@
         "package": { "type": "string" },
         "version": { "type": ["string", "null"] },
         "ecosystem": { "type": ["string", "null"] },
-        "cveIds": { "type": "array", "items": { "type": "string" } }
+        "cveIds": { "type": "array", "items": { "type": "string" } },
+        "primaryIds": {
+          "description": "Canonical advisory ids, one per OSV advisory group (REG-015).",
+          "type": "array", "items": { "type": "string" }
+        },
+        "groups": {
+          "description": "Per-advisory-group identifier sets — shared aliases across groups are the evidence of one canonical vulnerability.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["primary", "identifiers"],
+            "properties": {
+              "primary": { "type": "string" },
+              "identifiers": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
       }
     },
     "dependencySummary": {
@@ -173,7 +190,11 @@
           "type": "integer", "minimum": 0
         },
         "vulnerabilities": {
-          "description": "Unique CVE/OSV ids across all components (REG-002).",
+          "description": "Canonical vulnerabilities after alias-aware collapsing (REG-002/REG-015).",
+          "type": "integer", "minimum": 0
+        },
+        "identifiers": {
+          "description": "Distinct advisory identifiers (CVE/GHSA/GO/…), never a vulnerability count.",
           "type": "integer", "minimum": 0
         },
         "critical": { "type": "integer", "minimum": 0 },
@@ -286,7 +307,12 @@
       "required": ["status", "conditions"],
       "properties": {
         "status": { "enum": ["go", "conditional", "no-go"] },
-        "conditions": { "type": "array", "items": { "type": "string" } }
+        "conditions": { "type": "array", "items": { "type": "string" } },
+        "notes": {
+          "description": "Informational coverage notes — never blockers.",
+          "type": "array",
+          "items": { "type": "string" }
+        }
       }
     },
     "agentProvenance": {

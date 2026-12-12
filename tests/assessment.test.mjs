@@ -13,6 +13,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  applyDockerContext,
   assessFinding,
   assessFindings,
   applySourceContext,
@@ -162,6 +163,72 @@ test('A3: `.DB()` transaction accessor makes TD-008 unsupported, not confirmed',
     const plain = finding({ file: 'plain.go', line: 4, kind: 'teardown', teardownId: 'TD-008' });
     applySourceContext(plain, dir);
     assert.equal(plain.assessment, undefined, 'plain queries are not refined');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C4: ADD --checksum observations are parser-compatibility reviews, never fixes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-docker-'));
+  try {
+    writeFileSync(
+      join(dir, 'checksum.Dockerfile'),
+      'FROM alpine:3.20\nADD --checksum=sha256:68f86e1f807f35847b9453a7049b3d59375c4eef441a4afffc215a24c843a409 https://example.com/x.tar.gz /tmp/x.tar.gz\nCOPY ./app /app\n',
+      'utf8',
+    );
+
+    // checkov CKV_DOCKER_4 on the --checksum ADD line.
+    const ckv = finding({
+      kind: 'hygiene',
+      file: 'checksum.Dockerfile',
+      line: 2,
+      source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' },
+    });
+    applyDockerContext(ckv, dir);
+    assert.equal(ckv.assessment?.disposition, 'informational');
+    assert.equal(ckv.assessment?.mode, 'review');
+    assert.equal(ckv.assessment?.artifactRole, 'build');
+    assert.match(ckv.assessment?.rationale ?? '', /--checksum/);
+    assert.match(ckv.assessment?.rationale ?? '', /preserve the digest/i);
+
+    // hadolint DL1000 parser gap on the same line.
+    const dl = finding({
+      kind: 'hygiene',
+      file: 'checksum.Dockerfile',
+      line: 2,
+      message: 'invalid flag: --checksum',
+      source: { provider: 'hadolint', ruleId: 'DL1000' },
+    });
+    applyDockerContext(dl, dir);
+    assert.equal(dl.assessment?.disposition, 'informational');
+    assert.equal(dl.assessment?.mode, 'review');
+    assert.match(dl.assessment?.rationale ?? '', /Parser-compatibility/);
+
+    // A plain COPY line (no --checksum) keeps the default — no refinement.
+    const plainCopy = finding({
+      kind: 'hygiene',
+      file: 'checksum.Dockerfile',
+      line: 4,
+      source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' },
+    });
+    applyDockerContext(plainCopy, dir);
+    assert.equal(plainCopy.assessment, undefined, 'plain COPY is not refined');
+
+    // An ADD without --checksum is a real best-practice observation, not a
+    // parser gap — no refinement either.
+    writeFileSync(
+      join(dir, 'plain.Dockerfile'),
+      'FROM alpine:3.20\nADD https://example.com/x.tar.gz /tmp/x.tar.gz\n',
+      'utf8',
+    );
+    const plainAdd = finding({
+      kind: 'hygiene',
+      file: 'plain.Dockerfile',
+      line: 2,
+      source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' },
+    });
+    applyDockerContext(plainAdd, dir);
+    assert.equal(plainAdd.assessment, undefined, 'unverified ADD is not a parser gap');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

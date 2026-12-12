@@ -108,7 +108,7 @@ test('renderFixPrompts includes evidence, fix, teardown link and verification', 
   assert.ok(markdown.includes('Pass values as placeholders.'), 'fixSummary');
   assert.ok(markdown.includes('https://peek.software/teardowns/TD-033'), 'teardown deep link');
   assert.ok(markdown.includes('vibe-check run --config'), 're-run verification instruction');
-  assert.ok(markdown.includes('## Checklist (1 fixes)'), 'master checklist');
+  assert.ok(markdown.includes('## Checklist (1 remediation items)'), 'master checklist');
 });
 
 test('renderFixPrompts handles reports without findings', () => {
@@ -245,4 +245,181 @@ test('A1: fix-mode prompts carry the control-preservation guardrail (REG-024)', 
   };
   const { markdown } = renderFixPrompts(report);
   assert.ok(markdown.includes('sanitizers, signature verification, checksums'), 'guardrail text');
+});
+
+test('C1: suspected credential with catalog Stripe fix — investigate, no Stripe text, no mandatory rotation', () => {
+  const report = {
+    ...BASE_REPORT,
+    findings: [
+      finding({
+        kind: 'teardown',
+        teardownId: 'TD-016',
+        title: 'Hardcoded secret',
+        file: 'e2e/frame-floor.spec.ts',
+        line: 31,
+        severity: 'critical',
+        inTests: true,
+        fixSummary: 'Create a Stripe PaymentIntent in a server-side route handler and rotate the key.',
+        assessment: {
+          disposition: 'suspected',
+          mode: 'investigate',
+          confidence: 'medium',
+          artifactRole: 'test',
+          rationale: 'Credential-like value in a test fixture — validity unverified.',
+        },
+      }),
+    ],
+  };
+  const { markdown } = renderFixPrompts(report);
+  assert.match(markdown, /Mode:\*\* Investigate/);
+  assert.match(markdown, /\*\*Investigate:\*\*/);
+  assert.ok(!markdown.includes('PaymentIntent'), 'no Stripe strategy for investigate mode');
+  assert.ok(!markdown.includes('**Fix:**'), 'no fix block');
+  assert.ok(!markdown.includes('Fix every location'), 'no mandatory fix scope');
+  assert.ok(!markdown.includes('Confirm none of the locations above is reported again'), 'no disappearance requirement');
+});
+
+test('C1: hardening RLS in a single-tenant app — harden mode, no-change outcome permitted', () => {
+  const report = {
+    ...BASE_REPORT,
+    findings: [
+      finding({
+        kind: 'teardown',
+        teardownId: 'TD-008',
+        title: 'Missing row-level security',
+        file: 'migrations/001.sql',
+        line: 3,
+        severity: 'medium',
+        fixSummary: 'Enable RLS and add a policy on the actual ownership column.',
+        assessment: {
+          disposition: 'hardening',
+          mode: 'harden',
+          confidence: 'high',
+          artifactRole: 'production',
+          rationale: 'No demonstrated client-direct access path.',
+        },
+      }),
+    ],
+  };
+  const { markdown } = renderFixPrompts(report);
+  assert.match(markdown, /Mode:\*\* Harden/);
+  assert.match(markdown, /\*\*Evaluate:\*\*/);
+  assert.ok(markdown.includes('legitimate outcome is NO change'), 'no-change outcome permitted');
+  assert.ok(!markdown.includes('Fix every location'), 'no mandatory fix scope');
+  assert.ok(markdown.includes('sanitizers, signature verification, checksums'), 'guardrail on every code-modifying mode');
+});
+
+test('C2: review mode — document decision, disappearance NOT required, guardrail present', () => {
+  const report = {
+    ...BASE_REPORT,
+    findings: [
+      finding({
+        kind: 'teardown',
+        teardownId: 'TD-008',
+        title: 'Query without tenant scope',
+        file: 'internal/service.go',
+        line: 447,
+        severity: 'critical',
+        fixSummary: 'Scope the query to the tenant.',
+        assessment: {
+          disposition: 'unsupported',
+          mode: 'review',
+          confidence: 'medium',
+          artifactRole: 'production',
+          rationale: 'Unsupported transaction abstraction.',
+        },
+      }),
+    ],
+  };
+  const { markdown } = renderFixPrompts(report);
+  assert.match(markdown, /Mode:\*\* Review/);
+  assert.ok(markdown.includes('may legitimately REMAIN'), 'finding may remain');
+  assert.ok(markdown.includes('re-scan disappearance is NOT required'), 'no disappearance requirement');
+  assert.ok(!markdown.includes('Fix every location'), 'no mandatory fix scope');
+  assert.ok(markdown.includes('sanitizers, signature verification, checksums'), 'guardrail present');
+});
+
+test('C2: informational advisories — no action, no scope, no verify', () => {
+  const report = {
+    ...BASE_REPORT,
+    findings: [
+      finding({
+        kind: 'hygiene',
+        title: 'Container image has no HEALTHCHECK',
+        file: 'Dockerfile',
+        line: 1,
+        severity: 'medium',
+        advisory: true,
+        assessment: {
+          disposition: 'informational',
+          mode: 'none',
+          confidence: 'high',
+          artifactRole: 'build',
+          rationale: 'Provider observation, advisory.',
+        },
+      }),
+    ],
+  };
+  const { markdown } = renderFixPrompts(report);
+  assert.match(markdown, /Mode:\*\* No action/);
+  assert.ok(markdown.includes('**No action:**'), 'no-action directive');
+  assert.ok(!markdown.includes('**Scope:**'), 'no scope section');
+  assert.ok(!markdown.includes('**Verify:**'), 'no verify section');
+});
+
+test('C1: the assessed mode wins over the catalog strategy (group-level authority)', () => {
+  const groups = groupRemediationFindings([
+    finding({
+      kind: 'teardown',
+      teardownId: 'TD-016',
+      title: 'Hardcoded secret',
+      file: 'scripts/x.sh',
+      line: 252,
+      severity: 'high',
+      inTests: true,
+      fixSummary: 'Rotate and move to the secret store.',
+      assessment: {
+        disposition: 'suspected',
+        mode: 'investigate',
+        confidence: 'medium',
+        artifactRole: 'test',
+        rationale: 'Validity unverified.',
+      },
+    }),
+  ]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].mode, 'investigate');
+});
+
+test('C4: checksum parser-compatibility review preserves digest verification, never rewrites to COPY', () => {
+  const report = {
+    ...BASE_REPORT,
+    findings: [
+      finding({
+        kind: 'hygiene',
+        title: 'Ensure that COPY is used instead of ADD in Dockerfiles',
+        file: 'checksum.Dockerfile',
+        line: 2,
+        severity: 'medium',
+        advisory: true,
+        source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' },
+        assessment: {
+          disposition: 'informational',
+          mode: 'review',
+          confidence: 'high',
+          artifactRole: 'build',
+          rationale: 'Parser-compatibility limitation: this instruction uses `ADD --checksum` (Docker-verified digest). The provider cannot see that control — do not rewrite to COPY, which drops the checksum; preserve the digest verification if you modify this line.',
+        },
+      }),
+    ],
+  };
+  const { markdown } = renderFixPrompts(report);
+  assert.match(markdown, /Mode:\*\* Review/);
+  assert.match(markdown, /\*\*Why this assessment:\*\* Parser-compatibility/);
+  assert.ok(markdown.includes('--checksum'), 'the digest control is named');
+  assert.ok(markdown.includes('preserve the digest verification'), 'preservation is explicit');
+  assert.ok(markdown.includes('checksums and auth checks stay'), 'guardrail present');
+  assert.ok(!markdown.includes('**Fix:**'), 'never a mandatory fix');
+  assert.ok(!markdown.includes('Fix every location'), 'no mandatory scope');
+  assert.ok(markdown.includes('re-scan disappearance is NOT required'), 'finding may remain');
 });

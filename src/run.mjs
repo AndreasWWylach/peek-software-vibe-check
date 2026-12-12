@@ -44,7 +44,7 @@ import { detectAgentProvenance } from './agent-provenance.mjs';
 import { renderFixPrompts } from './fix-prompts.mjs';
 import { parseFixClaims, verifyFixClaims } from './claim-check.mjs';
 import { corroborateFindings, dedupeFindings, sortFindings } from './findings.mjs';
-import { assessFindings, applySourceContext } from './assessment.mjs';
+import { assessFindings, applyDockerContext, applySourceContext } from './assessment.mjs';
 import { computeScores, MAX_TOTAL_SCORE, summarizeDependencies } from './scoring.mjs';
 import { computeCalibration } from './calibration.mjs';
 import { computeReadiness } from './readiness.mjs';
@@ -214,10 +214,13 @@ export async function run(configPath, options) {
   }
   // A3 source-level context refinement BEFORE assessment: recognize
   // abstraction boundaries the rule layer cannot see (e.g. `.DB()` transaction
-  // accessors) so the assessment records 'unsupported' instead of a confirmed
-  // defect the engine cannot establish.
+  // accessors) and provider parser gaps (`ADD --checksum`) so the assessment
+  // records 'unsupported'/'informational' instead of a confirmed defect the
+  // engine cannot establish — and never instructs an agent to delete an
+  // integrity control it cannot see.
   for (const finding of sorted) {
     applySourceContext(finding, options.repoRoot);
+    applyDockerContext(finding, options.repoRoot);
   }
 
   // A0 shared contract: every finding carries its assessment (disposition,

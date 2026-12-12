@@ -160,6 +160,46 @@ export function applySourceContext(finding, repoRoot) {
 }
 
 /**
+ * A3 Docker parser-compatibility context (REG-022/REG-024, ChatGPT response2
+ * §4.4): `ADD --checksum=sha256:…` is integrity-verified by Docker itself, but
+ * neither provider can see that control:
+ *
+ *   - hadolint's parser does not know the `--checksum` flag and reports
+ *     DL1000 "invalid flag" — a compatibility limitation, not a defect;
+ *   - checkov flags CKV_DOCKER_4 (COPY instead of ADD), and a naive
+ *     ADD→COPY rewrite would SILENTLY REMOVE the digest verification, because
+ *     COPY does not support `--checksum`.
+ *
+ * Both observations are assessed informational with REVIEW mode and an
+ * explicit preservation rationale: the finding stays visible, never becomes a
+ * mandatory rewrite, and any modification must keep the digest verification.
+ * @param {Finding} finding
+ * @param {string} repoRoot
+ * @returns {Finding} the same finding, assessment refined in place.
+ */
+export function applyDockerContext(finding, repoRoot) {
+  if (finding.kind !== 'hygiene' || finding.assessment) return finding;
+  const provider = finding.source.provider;
+  const ruleId = finding.source.ruleId ?? '';
+  const checksumConflict =
+    (provider === 'checkov' && ruleId === 'CKV_DOCKER_4') ||
+    (provider === 'hadolint' && ruleId === 'DL1000');
+  if (!checksumConflict || finding.line == null) return finding;
+  const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
+  const lineText = readLine(abs, finding.line);
+  const mentionsChecksum = /--checksum/i.test(lineText) || /--checksum/i.test(finding.message ?? '');
+  if (!mentionsChecksum) return finding;
+  finding.assessment = {
+    disposition: 'informational',
+    mode: 'review',
+    confidence: 'high',
+    artifactRole: 'build',
+    rationale: 'Parser-compatibility limitation: this instruction uses `ADD --checksum` (Docker-verified digest). The provider cannot see that control — do not rewrite to COPY, which drops the checksum; preserve the digest verification if you modify this line.',
+  };
+  return finding;
+}
+
+/**
  * Provider execution status — the A0 telemetry contract (Phase B A5/B-08).
  * Distinguishes successful zero-match runs from partial runs and failures.
  * @typedef {'completed-with-findings' | 'completed-without-findings' | 'partially-completed' | 'excluded-by-scope' | 'not-applicable' | 'missing-prerequisite' | 'failed' | 'unsupported'} ExecutionStatus

@@ -147,17 +147,35 @@ export function parseOsvJson(stdout, repoRoot) {
       /** @type {string[]} */
       const cveIds = [];
       /** @type {string[]} */
+      const primaryIds = [];
+      /** @type {Array<{ primary: string; identifiers: string[] }>} */
+      const advisoryGroups = [];
+      /** @type {string[]} */
       const titles = [];
       let severity = /** @type {Severity} */ ('medium');
 
       // Preferred: osv-scanner v2 `groups` — one entry per advisory, with the
       // numeric CVSS `max_severity`.
       for (const group of groups) {
-        for (const id of /** @type {any[]} */ (Array.isArray(group.ids) ? group.ids : [])) {
-          if (typeof id === 'string') cveIds.push(id);
+        const ids = /** @type {any[]} */ (Array.isArray(group.ids) ? group.ids : []);
+        const groupIdentifiers = [];
+        for (const id of ids) {
+          if (typeof id === 'string') {
+            cveIds.push(id);
+            groupIdentifiers.push(id);
+          }
         }
         for (const alias of /** @type {any[]} */ (Array.isArray(group.aliases) ? group.aliases : [])) {
-          if (typeof alias === 'string') cveIds.push(alias);
+          if (typeof alias === 'string') {
+            cveIds.push(alias);
+            groupIdentifiers.push(alias);
+          }
+        }
+        // Canonical identity: the advisory's own id (first entry), which may
+        // be aliased by CVEs / GHSA / GO ids in other findings (REG-015).
+        if (typeof ids[0] === 'string') {
+          primaryIds.push(ids[0]);
+          advisoryGroups.push({ primary: ids[0], identifiers: [...new Set(groupIdentifiers)] });
         }
         if (typeof group.max_severity === 'string') {
           const score = Number.parseFloat(group.max_severity);
@@ -168,9 +186,17 @@ export function parseOsvJson(stdout, repoRoot) {
       // Fallback: detailed `vulnerabilities` entries (v1 / additional detail).
       for (const vuln of vulns) {
         const id = String(vuln.id ?? '');
-        if (id) cveIds.push(id);
-        for (const alias of /** @type {any[]} */ (Array.isArray(vuln.aliases) ? vuln.aliases : [])) {
-          if (typeof alias === 'string') cveIds.push(alias);
+        if (id) {
+          cveIds.push(id);
+          primaryIds.push(id);
+          const vulnIdentifiers = [id];
+          for (const alias of /** @type {any[]} */ (Array.isArray(vuln.aliases) ? vuln.aliases : [])) {
+            if (typeof alias === 'string') {
+              cveIds.push(alias);
+              vulnIdentifiers.push(alias);
+            }
+          }
+          advisoryGroups.push({ primary: id, identifiers: [...new Set(vulnIdentifiers)] });
         }
         const dbSeverity = vuln.database_specific?.severity;
         if (typeof dbSeverity === 'string') {
@@ -181,6 +207,7 @@ export function parseOsvJson(stdout, repoRoot) {
       }
 
       const uniqueCves = [...new Set(cveIds)].sort();
+      const uniquePrimaries = [...new Set(primaryIds)].sort();
       findings.push({
         id: `osv:${name}:${ecosystem ?? ''}`,
         kind: 'dependency',
@@ -191,10 +218,10 @@ export function parseOsvJson(stdout, repoRoot) {
         pillar: 'security',
         teardownId: null,
         title: titles[0] ?? uniqueCves[0] ?? `Vulnerable dependency ${name}`,
-        message: uniqueCves.length > 0 ? `${uniqueCves.length} known advisories` : null,
+        message: uniqueCves.length > 0 ? `${uniquePrimaries.length} advisory group(s), ${uniqueCves.length} identifier(s)` : null,
         fixSummary: version ? `Upgrade ${name} beyond ${version}` : `Upgrade ${name}`,
         source: { provider: 'osv', ruleId: uniqueCves[0] ?? null },
-        dependency: { package: name, version, ecosystem, cveIds: uniqueCves },
+        dependency: { package: name, version, ecosystem, cveIds: uniqueCves, primaryIds: uniquePrimaries, groups: advisoryGroups },
       });
     }
   }
