@@ -66,8 +66,19 @@ export function renderMarkdown(report) {
   const dependencyFindings = findings.filter((finding) => finding.kind === 'dependency');
   const testFindings = findings.filter((finding) => finding.inTests === true);
   const advisories = findings.filter((finding) => finding.advisory === true);
+  const unsupported = findings.filter(
+    (finding) =>
+      finding.assessment?.disposition === 'unsupported' &&
+      !finding.inTests &&
+      finding.advisory !== true,
+  );
   const codeFindings = findings.filter(
-    (finding) => finding.kind !== 'dependency' && !finding.inTests && !finding.advisory,
+    (finding) =>
+      finding.kind !== 'dependency' &&
+      !finding.inTests &&
+      !finding.advisory &&
+      finding.assessment?.disposition !== 'unsupported' &&
+      finding.assessment?.disposition !== 'suppressed',
   );
 
   /** @type {string[]} */
@@ -156,6 +167,13 @@ export function renderMarkdown(report) {
     lines.push('## Advisories (not scored)');
     lines.push('_Informational — these do not affect the risk score. They are noted for awareness, not as defects._');
     renderFindingBlocks(lines, advisories);
+  }
+
+  if (unsupported.length > 0) {
+    lines.push('');
+    lines.push('## Unsupported abstraction context (not scored)');
+    lines.push('_The engine could not establish these observations — each is reported with its limitation instead of a verdict (REG-009/REG-027)._');
+    renderFindingBlocks(lines, unsupported);
   }
 
   if (report.remediation) {
@@ -581,6 +599,14 @@ function pillarHeading(pillar) {
   return `### ${emoji} ${label}`;
 }
 
+/** Assessment disposition → inline marker for finding blocks. */
+const DISPOSITION_BADGE = {
+  suspected: '🕵️',
+  informational: '💡',
+  unsupported: '⛔',
+  suppressed: '🙈',
+};
+
 /**
  * Format a single finding as a Markdown bullet.
  * @param {Finding} finding
@@ -604,11 +630,17 @@ function formatFinding(finding) {
   if (finding.message && finding.message !== finding.title) {
     parts.push(`  - ${finding.message}`);
   }
-  if (finding.fixSummary) {
+  if (finding.fixSummary && finding.assessment?.disposition !== 'unsupported') {
     parts.push(`  - 🔧 Fix: ${finding.fixSummary}`);
   }
   if (finding.corroboratedBy && finding.corroboratedBy.length > 0) {
     parts.push(`  - 🤝 Confirmed by ${finding.corroboratedBy.join(' + ')} (cross-tool agreement).`);
+  }
+  // Non-confirmed dispositions render their recorded limitation inline — a
+  // reported-but-not-scored observation must never look like a verdict.
+  const disposition = finding.assessment?.disposition;
+  if (disposition && disposition !== 'confirmed' && disposition !== 'hardening' && finding.assessment?.rationale) {
+    parts.push(`  - ${DISPOSITION_BADGE[disposition] ?? 'ℹ️'} **${disposition}** — ${finding.assessment.rationale}`);
   }
   if (finding.teardownId) {
     parts.push(`  → ${teardownPath(finding.teardownId)}`);
@@ -679,9 +711,13 @@ function formatFindingGroup(key, findings) {
 
   const lines = [`- ${marker} **${key}** — ${first.title} (${findings.length})`];
   if (first.message && first.message !== first.title) lines.push(`  - ${first.message}`);
-  if (first.fixSummary) lines.push(`  - 🔧 Fix: ${first.fixSummary}`);
+  if (first.fixSummary && first.assessment?.disposition !== 'unsupported') lines.push(`  - 🔧 Fix: ${first.fixSummary}`);
   if (first.corroboratedBy?.length) {
     lines.push(`  - 🤝 Confirmed by ${first.corroboratedBy.join(' + ')} (cross-tool agreement).`);
+  }
+  const disposition = first.assessment?.disposition;
+  if (disposition && disposition !== 'confirmed' && disposition !== 'hardening' && first.assessment?.rationale) {
+    lines.push(`  - ${DISPOSITION_BADGE[disposition] ?? 'ℹ️'} **${disposition}** — ${first.assessment.rationale}`);
   }
   if (first.teardownId) lines.push(`  → ${teardownPath(first.teardownId)}`);
   for (const finding of findings) lines.push(`  - \`${location(finding)}\``);

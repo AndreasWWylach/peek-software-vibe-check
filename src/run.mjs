@@ -44,7 +44,7 @@ import { detectAgentProvenance } from './agent-provenance.mjs';
 import { renderFixPrompts } from './fix-prompts.mjs';
 import { parseFixClaims, verifyFixClaims } from './claim-check.mjs';
 import { corroborateFindings, dedupeFindings, sortFindings } from './findings.mjs';
-import { assessFindings } from './assessment.mjs';
+import { assessFindings, applySourceContext } from './assessment.mjs';
 import { computeScores, MAX_TOTAL_SCORE, summarizeDependencies } from './scoring.mjs';
 import { computeCalibration } from './calibration.mjs';
 import { computeReadiness } from './readiness.mjs';
@@ -212,6 +212,14 @@ export async function run(configPath, options) {
       log(`  agent-log claims: ${verified.length} (${contradicted.length} contradicted, ${verified.filter((c) => c.status === 'holds').length} hold)`);
     }
   }
+  // A3 source-level context refinement BEFORE assessment: recognize
+  // abstraction boundaries the rule layer cannot see (e.g. `.DB()` transaction
+  // accessors) so the assessment records 'unsupported' instead of a confirmed
+  // defect the engine cannot establish.
+  for (const finding of sorted) {
+    applySourceContext(finding, options.repoRoot);
+  }
+
   // A0 shared contract: every finding carries its assessment (disposition,
   // remediation mode, confidence, artifact role, recorded rationale). Scoring
   // and remediation consume the ASSESSED finding — the same object that feeds
@@ -222,8 +230,15 @@ export async function run(configPath, options) {
   // remediation as "rewrite this code", and the quiz has no dependency axis.
   // Advisory findings (e.g. a secret in a conventional config file) are flagged
   // but not scored — the team's config-placement choice is not a code defect.
+  // Unsupported/suppressed dispositions are reported but never scored: the
+  // engine must not count what it could not establish.
   const codeFindings = sorted.filter(
-    (finding) => finding.kind !== 'dependency' && !finding.inTests && !finding.advisory,
+    (finding) =>
+      finding.kind !== 'dependency' &&
+      !finding.inTests &&
+      !finding.advisory &&
+      finding.assessment?.disposition !== 'unsupported' &&
+      finding.assessment?.disposition !== 'suppressed',
   );
   const scores = computeScores(codeFindings);
   const dependencies = summarizeDependencies(sorted);

@@ -28,6 +28,7 @@ import { severityRank } from './scoring.mjs';
  * @property {string | null} message — shared explanation (deterministic pick).
  * @property {string | null} fixSummary — shared fix (the group's strategy evidence).
  * @property {RemediationMode} mode — fix / investigate / review (REG-008, B-03).
+ * @property {boolean} unsupported — members carry an unsupported-abstraction disposition.
  * @property {Array<{ file: string; line: number | null; note: string }>} locations
  * @property {Array<{ package: string; ecosystem: string | null; cveIds: string[] }>} packages
  * @property {'critical' | 'high' | 'medium' | 'low'} severity — the group's highest severity.
@@ -144,22 +145,26 @@ function betterText(current, incoming) {
 function deriveMode(group) {
   if (group.kind === 'dependency') return 'fix'; // universal upgrade strategy
   if (group.advisory) return 'review'; // informational — act only if intended
+  if (group.unsupported) return 'review'; // REG-009: could not be established
   return group.fixSummary ? 'fix' : 'investigate';
 }
 
 /**
  * A stable, dedup-safe key for one remediation group — includes the strategy
- * text so incompatible strategies can never share a group (REG-018).
+ * text so incompatible strategies can never share a group (REG-018), and the
+ * assessment disposition so confirmed and unsupported observations never
+ * share a prompt.
  * @param {Finding} finding
  * @returns {string}
  */
 function remediationKey(finding) {
   if (finding.kind === 'dependency') return 'dep:all';
   const strategy = finding.fixSummary?.trim() ?? '';
+  const disposition = finding.assessment?.disposition ?? 'confirmed';
   if (finding.kind === 'teardown') {
-    return `td:${finding.teardownId ?? '?'}:${finding.title}:${strategy}`;
+    return `td:${finding.teardownId ?? '?'}:${finding.title}:${disposition}:${strategy}`;
   }
-  return `hy:${finding.source?.ruleId ?? '?'}:${finding.title}:${strategy}`;
+  return `hy:${finding.source?.ruleId ?? '?'}:${finding.title}:${disposition}:${strategy}`;
 }
 
 /**
@@ -180,6 +185,7 @@ function emptyGroup(finding, key) {
     message: isDependency ? null : finding.message,
     fixSummary: isDependency ? null : finding.fixSummary,
     mode: isDependency ? 'fix' : 'investigate', // re-derived after the loop
+    unsupported: finding.assessment?.disposition === 'unsupported',
     locations: [],
     packages: [],
     severity: finding.severity,
@@ -277,11 +283,12 @@ export function renderFixPrompts(report) {
         );
         lines.push('');
       } else {
-        // mode 'review' — informational observations.
+        // mode 'review' — informational observations or unsupported contexts.
         lines.push('**Review:**');
         lines.push(
-          'This observation is advisory (not scored). Act only if it matches',
-          'your intent — otherwise record why you intentionally left it.',
+          'This observation is advisory or could not be conclusively assessed',
+          '(not scored). Act only if it matches your intent — otherwise record',
+          'why you intentionally left it.',
         );
         lines.push('');
       }

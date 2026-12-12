@@ -10,9 +10,12 @@
  * for each pinned specimen and classifies every original teardown finding:
  *
  *   retained               — still present and scored (severity may differ)
- *   reclassified           — still present but advisory / disposition changed
- *   suppressed             — gone; the detecting provider still ran
- *                            (recorded evidence: zero-match execution)
+ *   reclassified           — still present but no longer scored (inTests /
+ *                            advisory / disposition changed / severity changed)
+ *   suppressed             — gone, with class-level verified-FP or explicit
+ *                            assessment evidence (see SUPPRESSED_REASONS)
+ *   no longer detected     — gone; the detecting provider still ran (zero
+ *                            matches) but no class-level evidence yet
  *   newly detected         — only in the corrected report
  *   unexplained disappear. — gone AND the detecting provider did not run
  *
@@ -27,6 +30,19 @@ import { join } from 'node:path';
 const REPOS = ['vergo', 'go-starter', 'platformkit', 'lastsaas'];
 const OLD_ROOT = '/tmp/fullscan';
 const NEW_ROOT = '/tmp/fullscan-phaseb';
+
+/**
+ * Class-level reasons that turn an absence into a SUPPRESSED transition with
+ * verified evidence, instead of a bare 'no longer detected'. Each entry maps a
+ * teardownId / ruleId to the evidence for its expected disappearance.
+ * @type {Record<string, string>}
+ */
+const SUPPRESSED_REASONS = {
+  'TD-017': 'Phase A reconciliation: provider expectations corrected — verified FP regression',
+  'TD-016': 'explicit classification: synthetic / placeholder credential (synthetic-credential contract)',
+  'TD-051': 'REG-012 (ac05dec): checkout pattern-nots corrected — verified FP regression',
+  'xss-dangerously-set-html': 'REG-025 (3bf719a): direct sanitizer calls at the sink are recognized — verified FP regression',
+};
 
 /**
  * A finding key for matching: teardown + file + line (specimens are pinned,
@@ -66,6 +82,15 @@ for (const repo of REPOS) {
   const oldKeys = new Map(oldTeardowns.map((f) => [keyOf(f), f]));
   const newKeys = new Map(newTeardowns.map((f) => [keyOf(f), f]));
 
+  // Hygiene findings that were scored in the frozen engine are compared too —
+  // the campaign accounting must not silently drop them (ChatGPT review §7).
+  const oldHygiene = (oldReport.findings ?? []).filter((f) => f.kind === 'hygiene' && f.advisory !== true);
+  const newHygieneKeys = new Set(
+    (newReport.findings ?? [])
+      .filter((f) => f.kind === 'hygiene')
+      .map((f) => keyOf(f)),
+  );
+
   /** @type {Array<{ transition: string; teardownId: string; file: string; line: number | null; detail: string }>} */
   const rows = [];
 
@@ -75,27 +100,51 @@ for (const repo of REPOS) {
       const provider = oldFinding.source?.provider ?? '?';
       const ran = (newReport.providerExecution ?? []).find((r) => r.provider === provider);
       const ranOk = ran && ran.status.startsWith('completed');
+      const id = oldFinding.teardownId ?? oldFinding.source?.ruleId ?? '?';
+      const reason = SUPPRESSED_REASONS[id];
+      // The same file:line may still be detected under another kind (e.g. a
+      // synthetic secret reclassified to an advisory hygiene finding) — say so
+      // instead of claiming a zero-match run.
+      const reclassifiedMatch = (newReport.findings ?? []).find(
+        (f) => f.file === oldFinding.file && (f.line ?? 0) === (oldFinding.line ?? 0),
+      );
       rows.push({
-        transition: ranOk ? 'suppressed' : 'unexplained disappearance',
-        teardownId: oldFinding.teardownId ?? oldFinding.source?.ruleId ?? '?',
+        transition: !ranOk ? 'unexplained disappearance' : reason ? 'suppressed' : 'no longer detected',
+        teardownId: id,
         file: oldFinding.file,
         line: oldFinding.line,
-        detail: ranOk
-          ? `provider ${provider} ran with zero matches at this location`
-          : `provider ${provider} did not complete (${ran?.status ?? 'missing record'}) — INVESTIGATE`,
+        detail: !ranOk
+          ? `provider ${provider} did not complete (${ran?.status ?? 'missing record'}) — INVESTIGATE`
+          : reason
+            ? reclassifiedMatch
+              ? `${reason}; still detected but reclassified to ${reclassifiedMatch.kind}/${reclassifiedMatch.source?.ruleId ?? '?'} (${reclassifiedMatch.assessment?.disposition ?? 'confirmed'}) in the corrected report`
+              : `${reason}; provider ${provider} ran with zero matches at this location`
+            : reclassifiedMatch
+              ? `reclassified to ${reclassifiedMatch.kind}/${reclassifiedMatch.source?.ruleId ?? '?'} in the corrected report (no class-level evidence yet)`
+              : `provider ${provider} ran with zero matches at this location (no class-level evidence yet)`,
       });
       continue;
     }
-    const scored = newFinding.advisory !== true;
     const disposition = newFinding.assessment?.disposition ?? 'confirmed';
+    const scored =
+      newFinding.advisory !== true &&
+      newFinding.inTests !== true &&
+      disposition !== 'unsupported' &&
+      disposition !== 'suppressed';
     const severityChanged = newFinding.severity !== oldFinding.severity;
     if (!scored || disposition !== 'confirmed' || severityChanged) {
+      const extra = [
+        disposition !== 'confirmed' ? `disposition ${disposition}` : '',
+        newFinding.advisory ? 'advisory' : '',
+        newFinding.inTests ? 'test fixture (not scored)' : '',
+        severityChanged ? `severity ${oldFinding.severity}→${newFinding.severity}` : '',
+      ].filter(Boolean);
       rows.push({
         transition: 'reclassified',
         teardownId: oldFinding.teardownId ?? oldFinding.source?.ruleId ?? '?',
         file: oldFinding.file,
         line: oldFinding.line,
-        detail: `${oldFinding.severity} → ${newFinding.severity}; disposition ${disposition}${newFinding.advisory ? ' (advisory)' : ''}`,
+        detail: extra.join('; '),
       });
     } else {
       rows.push({
@@ -109,20 +158,36 @@ for (const repo of REPOS) {
   }
   for (const [key, newFinding] of newKeys) {
     if (!oldKeys.has(key)) {
+      const disposition = newFinding.assessment?.disposition ?? 'confirmed';
       rows.push({
         transition: 'newly detected',
         teardownId: newFinding.teardownId ?? newFinding.source?.ruleId ?? '?',
         file: newFinding.file,
         line: newFinding.line,
-        detail: `new in corrected engine (${newFinding.severity})`,
+        detail: `new in corrected engine (${newFinding.severity}${disposition !== 'confirmed' ? `; disposition ${disposition}` : ''})`,
       });
     }
+  }
+  for (const oldHygieneFinding of oldHygiene) {
+    if (newHygieneKeys.has(keyOf(oldHygieneFinding))) continue;
+    const ruleId = oldHygieneFinding.source?.ruleId ?? '?';
+    const reason = SUPPRESSED_REASONS[ruleId];
+    rows.push({
+      transition: reason ? 'suppressed' : 'no longer detected',
+      teardownId: ruleId,
+      file: oldHygieneFinding.file,
+      line: oldHygieneFinding.line,
+      detail: reason
+        ? `${reason}; hygiene provider ran, zero matches at this location`
+        : 'hygiene finding absent in corrected engine; provider ran with zero matches (no class-level evidence yet)',
+    });
   }
 
   const counts = {
     retained: rows.filter((r) => r.transition === 'retained').length,
     reclassified: rows.filter((r) => r.transition === 'reclassified').length,
     suppressed: rows.filter((r) => r.transition === 'suppressed').length,
+    noLongerDetected: rows.filter((r) => r.transition === 'no longer detected').length,
     newlyDetected: rows.filter((r) => r.transition === 'newly detected').length,
     unexplained: rows.filter((r) => r.transition === 'unexplained disappearance').length,
   };
@@ -140,8 +205,9 @@ for (const repo of REPOS) {
     `| Count | Transition |`,
     `| ---: | --- |`,
     `| ${counts.retained} | retained (still scored) |`,
-    `| ${counts.reclassified} | reclassified (severity / disposition changed) |`,
-    `| ${counts.suppressed} | suppressed (provider ran, zero matches) |`,
+    `| ${counts.reclassified} | reclassified (not scored / disposition changed) |`,
+    `| ${counts.suppressed} | suppressed (verified FP regression or explicit assessment reason) |`,
+    `| ${counts.noLongerDetected} | no longer detected (provider ran, no class-level evidence yet) |`,
     `| ${counts.newlyDetected} | newly detected |`,
     `| ${counts.unexplained} | unexplained disappearance (investigate) |`,
     '',
@@ -150,7 +216,7 @@ for (const repo of REPOS) {
     '| Transition | TD | File:line | Detail |',
     '| --- | --- | --- | --- |',
   ];
-  const order = { retained: 0, reclassified: 1, suppressed: 2, 'newly detected': 3, 'unexplained disappearance': 4 };
+  const order = { retained: 0, reclassified: 1, suppressed: 2, 'no longer detected': 3, 'newly detected': 4, 'unexplained disappearance': 5 };
   rows
     .sort((a, b) => (order[a.transition] - order[b.transition]) || a.file.localeCompare(b.file))
     .forEach((row) => {
@@ -167,7 +233,7 @@ for (const repo of REPOS) {
     ...counts,
   });
   console.log(
-    `${repo}: ${oldReport.riskScore.total}→${newReport.riskScore.total} (${oldReport.riskScore.tier}→${newReport.riskScore.tier}) · retained ${counts.retained} · reclassified ${counts.reclassified} · suppressed ${counts.suppressed} · new ${counts.newlyDetected} · unexplained ${counts.unexplained}`,
+    `${repo}: ${oldReport.riskScore.total}→${newReport.riskScore.total} (${oldReport.riskScore.tier}→${newReport.riskScore.tier}) · retained ${counts.retained} · reclassified ${counts.reclassified} · suppressed ${counts.suppressed} · no-longer-detected ${counts.noLongerDetected} · new ${counts.newlyDetected} · unexplained ${counts.unexplained}`,
   );
 }
 

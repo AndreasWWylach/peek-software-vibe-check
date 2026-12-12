@@ -18,6 +18,8 @@
  *   - every disposition carries a `rationale` — suppression without a
  *     recorded reason is forbidden by contract.
  */
+import { isAbsolute, join } from 'node:path';
+import { readLine } from './secretClassify.mjs';
 import { severityRank } from './scoring.mjs';
 
 /** @typedef {import('./types.mjs').Finding} Finding */
@@ -73,6 +75,25 @@ export function assessFinding(finding) {
   }
 
   const artifactRole = finding.inTests === true ? 'test' : 'production';
+
+  // A3 uncertainty contract (ChatGPT review §6.1): a credential-like value in
+  // a TEST fixture has unverified validity and context-dependent exposure.
+  // The observation is retained and reported — but the disposition is
+  // SUSPECTED with investigate mode, never a confirmed critical exposure.
+  if (
+    finding.inTests === true &&
+    finding.source.provider === 'gitleaks' &&
+    finding.teardownId === 'TD-016'
+  ) {
+    return {
+      disposition: 'suspected',
+      mode: 'investigate',
+      confidence: 'medium',
+      artifactRole,
+      rationale: 'Credential-like value in a test fixture — validity and exposure context unverified. Establish whether it is a real credential before any rotation.',
+    };
+  }
+
   // Teardown findings are catalog-backed (curated pattern + editorial facts);
   // hygiene findings are provider heuristics; dependency findings are
   // advisory-database backed.
@@ -105,6 +126,37 @@ export function assessFindings(findings) {
     }
   }
   return findings;
+}
+
+/**
+ * A3 source-level context refinement (REG-009/REG-027, ChatGPT review §6.2):
+ * evidence-based recognition of abstraction boundaries the rule layer cannot
+ * see.
+ *
+ * A TD-008 query executed through a `.DB()` transaction accessor
+ * (`tx.DB().Exec(...)`) runs inside a transaction wrapper whose scope
+ * enforcement the engine cannot verify. The finding stays REPORTED, but the
+ * disposition becomes 'unsupported' with review mode — the engine must not
+ * assert a confirmed critical vulnerability it cannot establish. This is NOT
+ * a type-name suppression: the `.DB()` accessor idiom is the observable
+ * abstraction-boundary marker in the source itself.
+ * @param {Finding} finding
+ * @param {string} repoRoot
+ * @returns {Finding} the same finding, assessment refined in place.
+ */
+export function applySourceContext(finding, repoRoot) {
+  if (finding.teardownId !== 'TD-008' || finding.line == null || finding.assessment) return finding;
+  const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
+  const lineText = readLine(abs, finding.line);
+  if (!/\.DB\(\)\.(?:Query|QueryRow|Exec|Where)\b/.test(lineText)) return finding;
+  finding.assessment = {
+    disposition: 'unsupported',
+    mode: 'review',
+    confidence: 'medium',
+    artifactRole: 'production',
+    rationale: "Tenant isolation could not be established at this location: the query executes through an unsupported transaction abstraction (a `.DB()` accessor on a transaction wrapper). Review the transaction's scope enforcement manually.",
+  };
+  return finding;
 }
 
 /**

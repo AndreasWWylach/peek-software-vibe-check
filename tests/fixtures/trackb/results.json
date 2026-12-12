@@ -1,0 +1,443 @@
+{
+  "engine": "9e669bc",
+  "generatedAt": "2026-12-12T01:51:50.922Z",
+  "totals": {
+    "passed": 48,
+    "failed": 0,
+    "skipped": 0
+  },
+  "results": [
+    {
+      "td": "TD-002",
+      "case": "vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-002",
+      "case": "secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-002",
+      "case": "idiomatic-vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-002",
+      "case": "idiomatic-secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-002",
+      "case": "abstraction",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-002",
+      "case": "unsupported",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-008",
+      "case": "vulnerable",
+      "mechanism": "semgrep-materialized",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-008",
+      "case": "secured",
+      "mechanism": "semgrep-materialized",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-008",
+      "case": "idiomatic-vulnerable",
+      "mechanism": "semgrep-materialized",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-008",
+      "case": "idiomatic-secured",
+      "mechanism": "semgrep-materialized",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-008",
+      "case": "abstraction",
+      "mechanism": "semgrep-materialized",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-008",
+      "case": "unsupported",
+      "mechanism": "semgrep-materialized",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-016",
+      "case": "vulnerable",
+      "mechanism": "gosec",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-016",
+      "case": "secured",
+      "mechanism": "gosec",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-016",
+      "case": "idiomatic-vulnerable",
+      "mechanism": "gosec",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-016",
+      "case": "idiomatic-secured",
+      "mechanism": "gosec",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-016",
+      "case": "abstraction",
+      "mechanism": "gosec",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-016",
+      "case": "unsupported",
+      "mechanism": "gosec",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-032",
+      "case": "vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 3,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-032",
+      "case": "secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-032",
+      "case": "idiomatic-vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-032",
+      "case": "idiomatic-secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-032",
+      "case": "abstraction",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-032",
+      "case": "unsupported",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-033",
+      "case": "vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-033",
+      "case": "secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-033",
+      "case": "idiomatic-vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-033",
+      "case": "idiomatic-secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-033",
+      "case": "abstraction",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-033",
+      "case": "unsupported",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-042",
+      "case": "vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-042",
+      "case": "secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-042",
+      "case": "idiomatic-vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-042",
+      "case": "idiomatic-secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-042",
+      "case": "abstraction",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-042",
+      "case": "unsupported",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-050",
+      "case": "vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-050",
+      "case": "secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-050",
+      "case": "idiomatic-vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-050",
+      "case": "idiomatic-secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-050",
+      "case": "abstraction",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-050",
+      "case": "unsupported",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-051",
+      "case": "vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-051",
+      "case": "secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-051",
+      "case": "idiomatic-vulnerable",
+      "mechanism": "semgrep",
+      "expected": "detect",
+      "count": 1,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-051",
+      "case": "idiomatic-secured",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-051",
+      "case": "abstraction",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    },
+    {
+      "td": "TD-051",
+      "case": "unsupported",
+      "mechanism": "semgrep",
+      "expected": "silent",
+      "count": 0,
+      "skipped": null,
+      "pass": true
+    }
+  ]
+}

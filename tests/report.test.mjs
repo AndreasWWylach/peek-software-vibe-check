@@ -317,3 +317,42 @@ test('renderMarkdown reports Pimcore as Twig, not React (admin UI is not the fro
   assert.ok(markdown.includes('Doctrine ORM'), markdown);
   assert.ok(!markdown.includes('React frontend'), markdown);
 });
+
+test('renderMarkdown discloses unsupported-context findings instead of hiding them', () => {
+  const report = {
+    engine: { name: 'vibe-check', version: '0.1.0', commit: 'abc1234' },
+    generatedAt: '2026-11-13T00:00:00.000Z',
+    riskScore: { total: 0, max: 350, tier: 'green', riskPercentage: 0 },
+    pillars: [],
+    findings: [
+      {
+        kind: 'teardown',
+        teardownId: 'TD-008',
+        title: 'Missing tenant isolation',
+        severity: 'critical',
+        file: 'internal/service.go',
+        line: 447,
+        message: 'Unscoped DELETE',
+        inTests: false,
+        advisory: false,
+        source: { provider: 'semgrep', ruleId: 'td-008-go' },
+        assessment: {
+          disposition: 'unsupported',
+          mode: 'review',
+          confidence: 'medium',
+          artifactRole: 'production',
+          rationale: 'Unsupported transaction abstraction (.DB() accessor).',
+        },
+      },
+    ],
+    dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
+    skippedProviders: [],
+    notStaticallyVerifiable: [],
+  };
+
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.ok(markdown.includes('Unsupported abstraction context'), markdown);
+  assert.ok(markdown.includes('not scored'), markdown);
+  assert.ok(markdown.includes('Missing tenant isolation'), markdown);
+  assert.ok(markdown.includes('transaction abstraction'), markdown);
+});

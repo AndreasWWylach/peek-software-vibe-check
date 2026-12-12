@@ -149,6 +149,62 @@ test('A1: mode derivation — fix, investigate (safe fallback), review', () => {
   assert.equal(byTitle.get('Conventional config secret')?.mode, 'review');
 });
 
+test('B-03/REG-009: unsupported-abstraction members render as review, not fix', () => {
+  const groups = groupRemediationFindings([
+    finding({
+      kind: 'teardown',
+      teardownId: 'TD-008',
+      severity: 'critical',
+      title: 'Missing tenant isolation',
+      fixSummary: 'Add a tenant scope filter.',
+      assessment: {
+        disposition: 'unsupported',
+        mode: 'review',
+        confidence: 'medium',
+        artifactRole: 'production',
+        rationale: 'Unsupported transaction abstraction.',
+      },
+    }),
+  ]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].mode, 'review');
+  assert.equal(groups[0].unsupported, true);
+  const md = renderFixPrompts({
+    ...BASE_REPORT,
+    findings: [...BASE_REPORT.findings, finding({
+      kind: 'teardown',
+      teardownId: 'TD-008',
+      severity: 'critical',
+      title: 'Missing tenant isolation',
+      fixSummary: 'Add a tenant scope filter.',
+      assessment: {
+        disposition: 'unsupported',
+        mode: 'review',
+        confidence: 'medium',
+        artifactRole: 'production',
+        rationale: 'Unsupported transaction abstraction.',
+      },
+    })],
+  }).markdown;
+  assert.match(md, /\*\*Review:\*\*/);
+  assert.doesNotMatch(md, /\*\*Fix:\*\*/);
+});
+
+test('B-03/REG-018: confirmed and unsupported members never share a group', () => {
+  const confirmed = finding({ kind: 'teardown', teardownId: 'TD-008', severity: 'critical', title: 'T', fixSummary: 'Fix it.' });
+  const unsupported = finding({
+    kind: 'teardown',
+    teardownId: 'TD-008',
+    severity: 'critical',
+    title: 'T',
+    fixSummary: 'Fix it.',
+    assessment: { disposition: 'unsupported', mode: 'review', confidence: 'medium', artifactRole: 'production', rationale: 'x' },
+  });
+  const groups = groupRemediationFindings([confirmed, unsupported]);
+  assert.equal(groups.length, 2);
+  assert.deepEqual(groups.map((g) => g.mode).sort(), ['fix', 'review']);
+});
+
 test('A1: permutation invariance — any finding order renders identical prompts', () => {
   const findings = [
     finding({ kind: 'teardown', teardownId: 'TD-033', title: 'SQL concat', file: 'src/a.ts', line: 10, fixSummary: 'Use placeholders.', message: 'SQL built by concatenation.' }),
