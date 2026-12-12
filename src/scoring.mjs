@@ -204,18 +204,25 @@ function countCanonicalVulnerabilities(dependencies) {
     const dep = finding.dependency;
     if (!dep) continue;
     for (const id of dep.cveIds ?? []) allIdentifiers.add(id);
+    // Relationship evidence comes in two shapes: per-advisory groups, or
+    // canonical primary ids (self-identifying advisories). When NEITHER is
+    // present the identifiers carry NO relationship evidence — they must NOT
+    // be fabricated into covered singletons; the final pass below retains
+    // them as provisionally distinct AND discloses them via `unresolved`.
     const groups = dep.groups?.length
       ? dep.groups
       : dep.primaryIds?.length
         ? dep.primaryIds.map((primary) => ({ primary, identifiers: [primary] }))
-        : (dep.cveIds ?? []).map((id) => ({ primary: id, identifiers: [id] }));
-    for (const group of groups) {
-      primaries.push(group.primary);
-      // Link the advisory id with ITS OWN identifiers only — identifiers from
-      // a different advisory group must never merge through this one.
-      for (const id of group.identifiers) {
-        covered.add(id);
-        union(group.primary, id);
+        : null;
+    if (groups) {
+      for (const group of groups) {
+        primaries.push(group.primary);
+        // Link the advisory id with ITS OWN identifiers only — identifiers from
+        // a different advisory group must never merge through this one.
+        for (const id of group.identifiers) {
+          covered.add(id);
+          union(group.primary, id);
+        }
       }
     }
   }

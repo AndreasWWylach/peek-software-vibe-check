@@ -200,3 +200,20 @@ test('REG-015: identifiers missing from group metadata count provisionally — n
   assert.equal(summary.vulnerabilities, 4, '2 grouped + 2 provisionally distinct');
   assert.equal(summary.unresolved, 2, 'the ungrouped identifiers are disclosed');
 });
+
+test('REG-015 edge case: entirely absent group metadata — identifiers are unresolved, not covered', () => {
+  const f = /** @type {any} */ ({
+    kind: 'dependency',
+    severity: 'high',
+    pillar: 'security',
+    dependency: {
+      package: 'legacy-pkg', version: '1.0.0', ecosystem: 'npm',
+      cveIds: ['CVE-A', 'CVE-B'],
+      // No groups, no primaryIds — a provider record without relationship
+      // metadata. Both identifiers must count provisionally AND be disclosed.
+    },
+  });
+  const summary = summarizeDependencies([f]);
+  assert.equal(summary.vulnerabilities, 2, 'both identifiers count provisionally distinct');
+  assert.equal(summary.unresolved, 2, 'absence of evidence is disclosed, never covered');
+});
