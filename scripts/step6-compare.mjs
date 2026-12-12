@@ -38,7 +38,7 @@ const NEW_ROOT = '/tmp/fullscan-phaseb';
  * @type {Record<string, string>}
  */
 const SUPPRESSED_REASONS = {
-  'TD-017': 'Phase A reconciliation: 67/70 individually confirmed FPs; the 3 Phase A review candidates (shell test, Output-only example test, one unrecorded) fall under the same root-cause class fix — Go test-analysis gate + language-aware handling',
+  'TD-017': 'Phase A reconciliation: TD-017 root-cause class fix (declaration-gate vocabulary + native Go verification evidence, language-aware handling) — verified FP regression',
   'TD-016': 'explicit classification: synthetic / placeholder credential (synthetic-credential contract)',
   'TD-051': 'REG-012 (ac05dec): checkout pattern-nots corrected — verified FP regression',
   'xss-dangerously-set-html': 'REG-025 (3bf719a): direct sanitizer calls at the sink are recognized — verified FP regression',

@@ -119,8 +119,12 @@ export function groupRemediationFindings(findings) {
     if (kind !== 0) return kind;
     const title = a.title.localeCompare(b.title);
     if (title !== 0) return title;
-    // Total order: groups sharing severity/kind/title differ by strategy/id.
-    return `${a.teardownId ?? a.ruleId ?? ''}:${a.fixSummary ?? ''}`.localeCompare(`${b.teardownId ?? b.ruleId ?? ''}:${b.fixSummary ?? ''}`);
+    // Total order: groups sharing severity/kind/title differ by assessment
+    // mode, then strategy/id — the FULL grouping identity is the tie-breaker
+    // so identical inputs sort identically regardless of insertion order.
+    return `${a.mode}:${a.teardownId ?? a.ruleId ?? ''}:${a.fixSummary ?? ''}`.localeCompare(
+      `${b.mode}:${b.teardownId ?? b.ruleId ?? ''}:${b.fixSummary ?? ''}`,
+    );
   });
 }
 
@@ -160,9 +164,10 @@ function deriveMode(group) {
 
 /**
  * A stable, dedup-safe key for one remediation group — includes the strategy
- * text so incompatible strategies can never share a group (REG-018), and the
- * assessment disposition so confirmed and unsupported observations never
- * share a prompt.
+ * text so incompatible strategies can never share a group (REG-018), AND the
+ * assessment disposition AND mode so findings with different permitted
+ * actions can never share a prompt (C1 punch list: the key must not depend on
+ * an undocumented assumption that disposition determines mode).
  * @param {Finding} finding
  * @returns {string}
  */
@@ -170,10 +175,11 @@ function remediationKey(finding) {
   if (finding.kind === 'dependency') return 'dep:all';
   const strategy = finding.fixSummary?.trim() ?? '';
   const disposition = finding.assessment?.disposition ?? 'confirmed';
+  const mode = finding.assessment?.mode ?? '';
   if (finding.kind === 'teardown') {
-    return `td:${finding.teardownId ?? '?'}:${finding.title}:${disposition}:${strategy}`;
+    return `td:${finding.teardownId ?? '?'}:${finding.title}:${disposition}:${mode}:${strategy}`;
   }
-  return `hy:${finding.source?.ruleId ?? '?'}:${finding.title}:${disposition}:${strategy}`;
+  return `hy:${finding.source?.ruleId ?? '?'}:${finding.title}:${disposition}:${mode}:${strategy}`;
 }
 
 /**
@@ -265,9 +271,8 @@ export function renderFixPrompts(report) {
       lines.push('**Affected packages:**');
       lines.push(bullet);
       lines.push('');
-      lines.push(
-        '**Fix:** Upgrade every package above to a version that resolves the listed',
-        'CVEs — prefer the latest patched release in the same major range, then',
+      lines.push('**Fix:** Upgrade every package above to a version that resolves the listed',
+        'advisories — prefer the latest patched release in the same major range, then',
         're-run the dependency lockfile install. Never pin to a version the',
         'advisory says is still affected.',
       );
@@ -431,12 +436,21 @@ function renderScopeAndVerify(lines, group) {
     case 'investigate':
       lines.push('**Scope:**');
       lines.push('- Examine each location; do not modify code until the question is settled.');
+      // Punch list §4.2: an investigation that CONFIRMS a real defect and
+      // transitions into code changes is a code-modifying action — it gets
+      // the same preservation guardrail and behavioral verification as Fix.
+      lines.push(...preserveControls);
       lines.push('');
       lines.push('**Verify:**');
       lines.push(
         '- Record the conclusion and supporting evidence for every location',
         '(real defect → remediated with evidence; fixture/placeholder → documented).',
         'A finding may remain if it was intentionally left.',
+      );
+      lines.push(
+        '- If you confirmed a genuine defect and changed code, run the project\'s',
+        'own test suite and any behavioral or security-specific verification —',
+        'a re-scan confirms only that the detection condition no longer triggers.',
       );
       break;
     case 'harden':

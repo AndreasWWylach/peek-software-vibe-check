@@ -211,10 +211,7 @@ export function renderMarkdown(report) {
       'Paste each section into any AI coding agent that can edit files — Claude Code, Cursor, Codex, aider, OpenCode with DeepSeek — or use the bundled `skills/vibe-check` Claude Code skill.',
     );
     lines.push(
-      'Every prompt ends with verification: re-run the scan and confirm the',
-      'detection condition no longer triggers — a re-scan does not by itself',
-      'prove the vulnerability is corrected; behavioral verification remains',
-      'the team\'s responsibility.',
+      'Each prompt closes by its mode\'s completion criterion: Fix prompts re-run the scan (detection-condition check) PLUS the project\'s tests; Investigate prompts close with recorded evidence; Harden and Review prompts close with a documented decision — the finding may remain. A re-scan does not by itself prove a vulnerability is corrected; behavioral verification remains the team\'s responsibility.',
     );
   }
 

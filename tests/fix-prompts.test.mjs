@@ -423,3 +423,44 @@ test('C4: checksum parser-compatibility review preserves digest verification, ne
   assert.ok(!markdown.includes('Fix every location'), 'no mandatory scope');
   assert.ok(markdown.includes('re-scan disappearance is NOT required'), 'finding may remain');
 });
+
+test('C1 punch list: identical rule/title/strategy with DIFFERENT modes never share a group, in any order', () => {
+  const confirmedFix = finding({
+    kind: 'teardown', teardownId: 'TD-008', title: 'Query without tenant scope',
+    file: 'a.go', line: 1, severity: 'critical', fixSummary: 'Scope the query.',
+    assessment: { disposition: 'confirmed', mode: 'fix', confidence: 'high', artifactRole: 'production', rationale: 'x' },
+  });
+  const confirmedReview = finding({
+    kind: 'teardown', teardownId: 'TD-008', title: 'Query without tenant scope',
+    file: 'b.go', line: 2, severity: 'critical', fixSummary: 'Scope the query.',
+    assessment: { disposition: 'confirmed', mode: 'review', confidence: 'medium', artifactRole: 'production', rationale: 'y' },
+  });
+  const forward = groupRemediationFindings([confirmedFix, confirmedReview]);
+  const reverse = groupRemediationFindings([confirmedReview, confirmedFix]);
+  assert.equal(forward.length, 2, 'mode splits the group');
+  assert.equal(reverse.length, 2);
+  assert.deepEqual(
+    new Set(forward.map((g) => g.mode)),
+    new Set(['fix', 'review']),
+  );
+  // Permutation invariance with identical members: rendering is order-stable.
+  assert.equal(
+    renderFixPrompts({ ...BASE_REPORT, findings: [confirmedFix, confirmedReview] }).markdown,
+    renderFixPrompts({ ...BASE_REPORT, findings: [confirmedReview, confirmedFix] }).markdown,
+  );
+});
+
+test('C1 punch list: persisted-JSON round-trip renders identical prompts', () => {
+  const findings = [
+    finding({
+      kind: 'teardown', teardownId: 'TD-016', title: 'Hardcoded secret',
+      file: 'e2e/a.spec.ts', line: 1, severity: 'critical', inTests: true,
+      fixSummary: 'Rotate and move to the secret store.',
+      assessment: { disposition: 'suspected', mode: 'investigate', confidence: 'medium', artifactRole: 'test', rationale: 'Validity unverified.' },
+    }),
+  ];
+  const direct = renderFixPrompts({ ...BASE_REPORT, findings }).markdown;
+  const persisted = JSON.parse(JSON.stringify({ ...BASE_REPORT, findings }));
+  const reloaded = renderFixPrompts(persisted).markdown;
+  assert.equal(reloaded, direct, 'fix-prompts --report must not bypass the assessment contract');
+});
