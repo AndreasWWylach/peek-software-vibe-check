@@ -16,7 +16,7 @@ import { getRiskTier, computeScores, MAX_TOTAL_SCORE, PILLAR_MAX_SCORES, summari
 
 /**
  * Build a minimal teardown finding for tests.
- * @param {{ pillar?: Pillar; severity?: Severity; kind?: FindingKind }} [overrides]
+ * @param {{ pillar?: Pillar; severity?: Severity; kind?: FindingKind; teardownId?: string | null; file?: string; source?: { provider: string; ruleId?: string | null } }} [overrides]
  * @returns {Finding}
  */
 function finding(overrides = {}) {
@@ -47,17 +47,42 @@ test('getRiskTier respects green ≤17 / amber ≤46 / red >46 boundaries', () =
   assert.equal(getRiskTier(100), 'red');
 });
 
-test('computeScores caps per-pillar and total', () => {
+test('computeScores caps per-pillar and total (distinct risk groups)', () => {
   const findings = [
-    ...Array.from({ length: 50 }, () => finding({ pillar: 'security', severity: 'critical' })),
-    ...Array.from({ length: 50 }, () => finding({ pillar: 'runtime', severity: 'critical' })),
-    ...Array.from({ length: 50 }, () => finding({ pillar: 'architecture', severity: 'critical' })),
-    ...Array.from({ length: 50 }, () => finding({ pillar: 'qa', severity: 'critical' })),
+    ...Array.from({ length: 50 }, (_, i) => finding({ pillar: 'security', severity: 'critical', teardownId: `TD-1${100 + i}` })),
+    ...Array.from({ length: 50 }, (_, i) => finding({ pillar: 'runtime', severity: 'critical', teardownId: `TD-2${100 + i}` })),
+    ...Array.from({ length: 50 }, (_, i) => finding({ pillar: 'architecture', severity: 'critical', teardownId: `TD-3${100 + i}` })),
+    ...Array.from({ length: 50 }, (_, i) => finding({ pillar: 'qa', severity: 'critical', teardownId: `TD-4${100 + i}` })),
   ];
   const result = computeScores(findings);
   assert.equal(result.pillars[0].score, PILLAR_MAX_SCORES.security);
   assert.equal(result.total, MAX_TOTAL_SCORE);
   assert.equal(result.tier, 'red');
+});
+
+test('REG-005: repeated manifestations of the same risk do not accumulate', () => {
+  // Thirteen missing-RLS findings (same teardown) = one architectural risk
+  // scored once at its worst severity + one point per additional location.
+  const thirteen = Array.from({ length: 13 }, (_, i) =>
+    finding({ pillar: 'security', severity: 'high', teardownId: 'TD-008', file: `m${i}.sql` }),
+  );
+  const result = computeScores(thirteen);
+  assert.equal(result.pillars[0].score, 10 + 12, 'max severity + one point per extra location');
+  assert.ok(result.total < 130, 'repetition must not dominate the pillar');
+});
+
+test('REG-005: distinct defects still sum independently; hygiene groups by rule', () => {
+  const findings = [
+    finding({ pillar: 'security', severity: 'high', teardownId: 'TD-008' }),
+    finding({ pillar: 'security', severity: 'high', teardownId: 'TD-008' }),
+    finding({ pillar: 'security', severity: 'high', teardownId: 'TD-016' }),
+    finding({ pillar: 'qa', severity: 'medium', kind: 'hygiene', teardownId: null, source: { provider: 'eslint', ruleId: 'no-unused-vars' } }),
+    finding({ pillar: 'qa', severity: 'medium', kind: 'hygiene', teardownId: null, source: { provider: 'eslint', ruleId: 'no-unused-vars' } }),
+  ];
+  const result = computeScores(findings);
+  // security: TD-008 group 10+1 + TD-016 group 10 = 21; qa: rule group 5+1 = 6.
+  assert.equal(result.pillars[0].score, 21);
+  assert.equal(result.pillars[3].score, 6);
 });
 
 test('a critical finding forces the tier above green', () => {

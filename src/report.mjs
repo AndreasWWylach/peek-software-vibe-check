@@ -119,7 +119,7 @@ export function renderMarkdown(report) {
     lines.push(`| ${pillar.label} | ${pillar.score} | ${pillar.max} |`);
   }
   lines.push('');
-  lines.push('_How this is scored: each finding adds points by severity — critical 20, high 10, medium 5, low 2 — to its pillar (capped at the pillar max). Dependency CVEs are not part of this score; they are reported separately below._');
+  lines.push('_How this is scored: each risk group (a teardown or rule) scores once at its worst severity — critical 20, high 10, medium 5, low 2 — plus one point per additional affected location, per pillar (capped at the pillar max). Repeated manifestations of the same underlying risk do not accumulate (REG-005). Dependency CVEs are not part of this score; they are reported separately below._');
   lines.push('');
 
   if (report.calibration) {

@@ -133,8 +133,36 @@ export function summarizeDependencies(findings) {
   };
 }
 
+/** Severity rank → points (inverse of SEVERITY_POINTS, keyed by rank). */
+const POINTS_BY_RANK = Object.freeze({
+  4: SEVERITY_POINTS.critical,
+  3: SEVERITY_POINTS.high,
+  2: SEVERITY_POINTS.medium,
+  1: SEVERITY_POINTS.low,
+});
+
+/**
+ * REG-005 risk-group key: repeated manifestations of the SAME underlying risk
+ * (same teardown, or same provider rule, or same title) form one group.
+ * Whether different teardowns share one architectural risk (ownership-based
+ * grouping) is deferred — first iteration keys on the defect identity.
+ * @param {Finding} finding
+ * @returns {string}
+ */
+export function riskGroupKey(finding) {
+  if (finding.teardownId) return `td:${finding.teardownId}`;
+  if (finding.source?.ruleId) return `rule:${finding.source.ruleId}`;
+  return `title:${finding.title}`;
+}
+
 /**
  * Compute per-pillar + total risk scores from findings.
+ *
+ * REG-005: the score reflects the ASSESSED ARCHITECTURAL RISK, not the number
+ * of affected locations. Within a pillar, a risk group scores once at its
+ * worst severity; each additional affected location adds ONE point — thirteen
+ * repeated missing-RLS findings are one database-isolation gap (22 points),
+ * not thirteen independent defects (130 points).
  *
  * Pillar scores are capped at their maxima; the total is capped at
  * MAX_TOTAL_SCORE. Any critical finding forces the tier above "green".
@@ -144,8 +172,27 @@ export function summarizeDependencies(findings) {
 export function computeScores(findings) {
   /** @type {Record<Pillar, number>} */
   const raw = { security: 0, runtime: 0, architecture: 0, qa: 0 };
+  /** @type {Record<Pillar, Map<string, { maxRank: number; count: number }>>} */
+  const groups = {
+    security: new Map(),
+    runtime: new Map(),
+    architecture: new Map(),
+    qa: new Map(),
+  };
   for (const finding of findings) {
-    raw[finding.pillar] += severityPoints(finding.severity);
+    const pillarGroups = groups[finding.pillar];
+    if (!pillarGroups) continue;
+    const key = riskGroupKey(finding);
+    const group = pillarGroups.get(key) ?? { maxRank: 0, count: 0 };
+    const rank = severityRank(finding.severity);
+    if (rank > group.maxRank) group.maxRank = rank;
+    group.count += 1;
+    pillarGroups.set(key, group);
+  }
+  for (const pillar of PILLAR_ORDER) {
+    for (const group of groups[pillar].values()) {
+      raw[pillar] += /** @type {Record<number, number>} */ (POINTS_BY_RANK)[group.maxRank] + Math.max(0, group.count - 1);
+    }
   }
 
   let total = 0;
