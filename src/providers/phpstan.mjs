@@ -190,6 +190,18 @@ function writeNeon(ctx, includes) {
 
 /**
  * Parse `phpstan --error-format=json` into QA advisory findings.
+ *
+ * Two output shapes are accepted (phpstan 2.4 changed the JSON contract for
+ * failed runs — a repo that pins its own phpstan version delegates the run to
+ * its local phar, so BOTH may appear in one campaign):
+ *
+ *   2.3 classic: `{"totals":{...},"files":{"<abs>":{"messages":[...]}},"errors":[]}`
+ *   2.4 failed:  `{"tool":"phpstan","result":"failed","errors":N,
+ *                 "error_details":{"<abs>":[{line,message,identifier,...}]}}`
+ *
+ * A parser that only knew the 2.3 shape would silently return ZERO findings
+ * on 2.4-failed runs — the exact silent-zero class the execution telemetry
+ * contract forbids.
  * @param {string} stdout
  * @param {string} repoRoot
  * @returns {Finding[]}
@@ -201,8 +213,27 @@ export function parsePhpstanJson(stdout, repoRoot) {
   } catch {
     return [];
   }
-  const files = /** @type {Record<string, Record<string, any>> | undefined} */ (parsed?.files);
-  if (!files || typeof files !== 'object') return [];
+  /** @type {Record<string, Record<string, any>> | undefined} */
+  let files = parsed?.files;
+  if (!files || typeof files !== 'object') {
+    // phpstan 2.4 failed-run shape: convert error_details entries to the
+    // classic `files.<path>.messages` structure.
+    const details = parsed?.error_details;
+    if (!details || typeof details !== 'object') return [];
+    files = {};
+    for (const [absPath, entries] of Object.entries(details)) {
+      if (!Array.isArray(entries)) continue;
+      files[absPath] = {
+        errors: entries.length,
+        messages: entries.map((entry) => ({
+          message: String(entry?.message ?? ''),
+          line: Number.isFinite(entry?.line) ? entry.line : null,
+          identifier: String(entry?.identifier ?? ''),
+          ignorable: Boolean(entry?.ignorable),
+        })),
+      };
+    }
+  }
 
   /** @type {Finding[]} */
   const findings = [];

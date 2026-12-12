@@ -48,6 +48,34 @@ test('parsePhpstanJson keeps the hallucination class and drops style/type noise'
   assert.equal(findings[0].line, 8);
 });
 
+test('parsePhpstanJson accepts the phpstan 2.4 failed-run shape (error_details)', () => {
+  // SolidInvoice pins phpstan 2.4.0; the phar launcher delegates to it and
+  // 2.4 emits this agent-style JSON when errors exist. The parser must not
+  // silently drop it (silent-zero class, REG-006/022).
+  const stdout = JSON.stringify({
+    tool: 'phpstan',
+    result: 'failed',
+    errors: 2,
+    error_details: {
+      '/repo/src/Listener/SessionRequestListener.php': [
+        { line: 34, message: 'No error to ignore is reported on line 34.', identifier: 'ignore.unmatchedLine', ignorable: false },
+        { line: 38, message: 'Instantiated class MissingDependency not found.', identifier: 'class.notFound', tip: 'x' },
+      ],
+      '/repo/src/InvoiceBundle/Entity/RecurringInvoice.php': [
+        { line: 347, message: 'No error to ignore is reported on line 347.', identifier: 'ignore.unmatchedLine' },
+      ],
+    },
+    instructions: '…',
+  });
+
+  const findings = parsePhpstanJson(stdout, '/repo');
+  const ids = findings.map((f) => f.source.ruleId);
+  assert.deepEqual(ids, ['class.notFound'], 'only the hallucination class survives, style noise drops');
+  assert.equal(findings[0].file, 'src/Listener/SessionRequestListener.php');
+  assert.equal(findings[0].line, 38);
+  assert.equal(findings[0].advisory, true);
+});
+
 test('phpstan applicable gates on the php language', () => {
   /** @type {import('../src/types.mjs').ScanConfig} */
   const phpConfig = { version: 1, engine: '>=0.1.0', targets: ['src/'], exclude: [], languages: ['php'], enabledRules: [], ruleParams: {}, scoring: { weights: { security: 1, runtime: 1, architecture: 1, qa: 1 } }, quiz: undefined };
