@@ -112,8 +112,10 @@ export function isSyntheticCredential(lineText) {
   if (candidates.length === 0) return false;
   return candidates.some((value) => {
     if (/(.)\1{7,}/.test(value)) return true; // aaaaaaaa
-    if (/^(?:0123456789abcdef|abcdef0123456789|1234567890)+$/i.test(value)) return true; // sequential hex
+    if (/^(?:0123456789abcdef|abcdef0123456789|1234567890|fedcba9876543210|9876543210)+$/i.test(value)) return true; // sequential hex (forward/reverse)
     if (/^(?:foobar|foobarbaz|foobaz|barbaz|fizz|buzz|lorem|ipsum|dummy|fake|example|changeme|qwerty|asdfgh|zxcvbn)[0-9._-]*$/i.test(value)) return true; // word-list fixtures
+    if (/^Zm9vYmFyYmF6/.test(value)) return true; // base64("foobarbaz") fixture marker
+    if (/^(?:[a-z]{2,6}[-_]?)?test[-_]?(?:api)?[-_]?(?:key|secret|token|password|credential)[0-9._-]*$/i.test(value)) return true; // lsk_testapikey…
     if (/^(?:abcd){2,}$/i.test(value)) return true;
     if (/^(?:test|dev|local|staging|example|fake|dummy)[._-]?(?:key|secret|token|value|pass)$/i.test(value)) return true;
     return false;

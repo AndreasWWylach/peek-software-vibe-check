@@ -67,8 +67,12 @@ test('A3: synthetic credential shapes are classified, not skipped and not scored
   assert.equal(isSyntheticCredential(`secret = "aaaaaaaaaaaaaaaa"`), true);
   assert.equal(isSyntheticCredential(`token = 'foobarbaz'`), true);
   assert.equal(isSyntheticCredential(`pw = 'qwerty123'`), true);
+  assert.equal(isSyntheticCredential(`secret_key = 'fedcba9876543210fedcba9876543210'`), true, 'reversed sequential hex (PlatformKit)');
+  assert.equal(isSyntheticCredential(`rawKey := "lsk_testapikey1234567890"`), true, 'test-api-key marker (LastSaaS)');
+  assert.equal(isSyntheticCredential(`token = "Zm9vYmFyYmF6AQT3yZ0pQ0d0dGhlIHF1aWNrIGJyb3duIGZveA"`), true, 'base64 of foobarbaz (PlatformKit)');
   assert.equal(isSyntheticCredential(`key = 'sk_test_51Hq7abcdefghijklmnop'`), false, 'real-looking keys stay scored');
   assert.equal(isSyntheticCredential(`value = 'H8j2KpQx9m'`), false, 'high-entropy values stay scored');
+  assert.equal(isSyntheticCredential(`password = 'the-frame-floor-chooses-this-1'`), false, 'passphrase-like values stay scored (human triage)');
 });
 
 test('A3: classifySecretValue separates the four dispositions', () => {
