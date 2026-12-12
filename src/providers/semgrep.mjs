@@ -344,7 +344,12 @@ export const semgrepProvider = {
         }
       }
     }
-    return enrichTeardowns(findings);
+    const enriched = await enrichTeardowns(findings);
+    // A5: execution telemetry from semgrep's own paths report. The registry
+    // accepts the record shape; the Provider typedef stays Finding[] so every
+    // consumer keeps its narrow typing.
+    const paths = parseSemgrepPaths(stdout);
+    return /** @type {any} */ ({ findings: enriched, counts: { ...paths, executedRules: ruleFiles.length + hygieneFiles.length + vendoredFiles.length } });
   },
 };
 
@@ -401,6 +406,25 @@ export function parseSemgrepJson(stdout, repoRoot) {
   const parsed = JSON.parse(stdout);
   const results = /** @type {Array<Record<string, any>>} */ (Array.isArray(parsed.results) ? parsed.results : []);
   return results.map((result) => toFinding(result, repoRoot));
+}
+
+/**
+ * A5 execution telemetry from semgrep's own paths report: how many files were
+ * actually analyzed vs skipped (ignore patterns, parse failures). Unknown
+ * when the report omits them — never invented as zero.
+ * @param {string} stdout
+ * @returns {{ analyzedFiles: number | null; skippedFiles: number | null }}
+ */
+export function parseSemgrepPaths(stdout) {
+  try {
+    const parsed = JSON.parse(stdout);
+    const paths = parsed?.paths ?? {};
+    const scanned = Array.isArray(paths.scanned) ? paths.scanned.length : null;
+    const skipped = Array.isArray(paths.skipped) ? paths.skipped.length : null;
+    return { analyzedFiles: scanned, skippedFiles: skipped };
+  } catch {
+    return { analyzedFiles: null, skippedFiles: null };
+  }
 }
 
 /**

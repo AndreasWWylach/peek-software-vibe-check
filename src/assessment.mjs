@@ -132,7 +132,7 @@ export function assessFindings(findings) {
  * Build a provider execution record.
  * @param {string} provider
  * @param {ExecutionStatus} status
- * @param {{ matches?: number; limitations?: string[] }} [options]
+ * @param {{ matches?: number; limitations?: string[]; counts?: { eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null } }} [options]
  * @returns {ProviderExecution}
  */
 export function executionRecord(provider, status, options = {}) {
@@ -140,10 +140,10 @@ export function executionRecord(provider, status, options = {}) {
     provider,
     status,
     matches: options.matches ?? 0,
-    eligibleFiles: null,
-    analyzedFiles: null,
-    skippedFiles: null,
-    executedRules: null,
+    eligibleFiles: options.counts?.eligibleFiles ?? null,
+    analyzedFiles: options.counts?.analyzedFiles ?? null,
+    skippedFiles: options.counts?.skippedFiles ?? null,
+    executedRules: options.counts?.executedRules ?? null,
     limitations: options.limitations ?? [],
   };
 }

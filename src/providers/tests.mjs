@@ -124,25 +124,35 @@ export const testsProvider = {
     const findings = [];
     let withoutAssertions = 0;
     let skippedHarness = 0;
+    let skippedArtifact = 0;
+    let judged = 0;
     for (const repoFile of testFiles) {
       let content = '';
       try {
         content = readFileSync(join(ctx.repoRoot, repoFile), 'utf8');
       } catch {
+        skippedArtifact += 1;
         continue;
       }
       // Only judge files that actually declare tests — helpers/fakes/mocks
       // under a test/ dir are fixtures, not test cases.
-      if (!TEST_DECL_RE.test(content) && !GO_TEST_DECL_RE.test(content)) continue;
+      if (!TEST_DECL_RE.test(content) && !GO_TEST_DECL_RE.test(content)) {
+        skippedArtifact += 1;
+        continue;
+      }
       // Shell test scripts use `test`/`[ ]` shell builtins, not code-style
       // assertion calls — judging them would be a false positive; skip and
       // disclose the limitation in the message wording.
-      if (repoFile.endsWith('.sh')) continue;
+      if (repoFile.endsWith('.sh')) {
+        skippedArtifact += 1;
+        continue;
+      }
       // A package harness (TestMain-only) is not an assertion-bearing case.
       if (isTestMainOnly(content)) {
         skippedHarness += 1;
         continue;
       }
+      judged += 1;
       if (!hasAssertions(content)) {
         withoutAssertions += 1;
         findings.push(noAssertionFinding(repoFile));
@@ -152,7 +162,18 @@ export const testsProvider = {
       `  ${testFiles.length} test file(s), ${withoutAssertions} without assertions` +
         (skippedHarness > 0 ? `, ${skippedHarness} harness-only` : ''),
     );
-    return findings;
+    // A5: execution telemetry — eligible = recognized test files, analyzed =
+    // judged test cases, skipped = helpers/fixtures/harnesses/shell scripts.
+    // The registry accepts the record shape; the Provider typedef stays
+    // Finding[] so consumers keep narrow typing.
+    return /** @type {any} */ ({
+      findings,
+      counts: {
+        eligibleFiles: testFiles.length,
+        analyzedFiles: judged,
+        skippedFiles: skippedHarness + skippedArtifact,
+      },
+    });
   },
 };
 

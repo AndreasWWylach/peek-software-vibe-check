@@ -103,7 +103,16 @@ export const gosecProvider = {
       return [];
     }
     const { stdout } = runCommandCapture('gosec', ['-fmt', 'json', '-quiet', './...'], { cwd: ctx.repoRoot });
-    return enrichTeardowns(parseGosecJson(stdout, ctx.repoRoot));
+    const enriched = await enrichTeardowns(parseGosecJson(stdout, ctx.repoRoot));
+    // A5: gosec reports the number of analyzed files in its own Stats block.
+    let analyzedFiles = /** @type {number | null} */ (null);
+    try {
+      const stats = /** @type {{ Stats?: { files?: number } }} */ (JSON.parse(stdout));
+      analyzedFiles = typeof stats.Stats?.files === 'number' ? stats.Stats.files : null;
+    } catch {
+      analyzedFiles = null;
+    }
+    return /** @type {any} */ ({ findings: enriched, counts: { analyzedFiles } });
   },
 };
 

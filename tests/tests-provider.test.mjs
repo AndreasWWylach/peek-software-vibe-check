@@ -54,10 +54,11 @@ test('A2: @test.com emails and @testing-library imports are not test declaration
     );
     // A Vitest setup artifact is NOT a test case (LastSaaS setup.ts defect).
     writeFileSync(join(root, 'src', 'setup.ts'), "import '@testing-library/jest-dom/vitest'\n");
-    const findings = await testsProvider.run(
+    const result = await testsProvider.run(
       /** @type {any} */ ({}),
       /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src')], log: () => {} }),
     );
+    const findings = Array.isArray(result) ? result : /** @type {{ findings: import('../src/types.mjs').Finding[] }} */ (/** @type {unknown} */ (result)).findings;
     assert.equal(findings.length, 1);
     assert.equal(findings[0].file, 'src/mail_test.go');
     assert.equal(findings[0].teardownId, 'TD-017');
@@ -74,10 +75,11 @@ test('A2: Go test files with native verification are not flagged', async () => {
       join(root, 'src', 'calc_test.go'),
       'package src\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) {\n\tif add(1, 2) != 3 {\n\t\tt.Fatal("add broken")\n\t}\n}\n',
     );
-    const findings = await testsProvider.run(
+    const result = await testsProvider.run(
       /** @type {any} */ ({}),
       /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src')], log: () => {} }),
     );
+    const findings = Array.isArray(result) ? result : /** @type {{ findings: import('../src/types.mjs').Finding[] }} */ (/** @type {unknown} */ (result)).findings;
     assert.deepEqual(findings, []);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -89,10 +91,11 @@ test('tests provider: reports "no tests" when the repo has none', async () => {
   try {
     mkdirSync(join(root, 'src'), { recursive: true });
     writeFileSync(join(root, 'src', 'app.js'), 'export const add = (a, b) => a + b;\n');
-    const findings = await testsProvider.run(
+    const result = await testsProvider.run(
       /** @type {any} */ ({}),
       /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src')], log: () => {} }),
     );
+    const findings = Array.isArray(result) ? result : /** @type {{ findings: import('../src/types.mjs').Finding[] }} */ (/** @type {unknown} */ (result)).findings;
     assert.equal(findings.length, 1);
     assert.equal(findings[0].source.ruleId, 'no-tests');
     assert.equal(findings[0].kind, 'hygiene');
@@ -110,10 +113,11 @@ test('tests provider: flags assertion-less test files as TD-017, ignores real as
     writeFileSync(join(root, 'src', '__tests__', 'stub.test.js'), 'test("x", () => { doThing(); });\n');
     // A helper/fake under a test/ dir is NOT a test case — must not be flagged.
     writeFileSync(join(root, 'src', '__tests__', 'helpers.js'), 'export const fake = () => ({ get: () => 1 });\n');
-    const findings = await testsProvider.run(
+    const result = await testsProvider.run(
       /** @type {any} */ ({}),
       /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src')], log: () => {} }),
     );
+    const findings = Array.isArray(result) ? result : /** @type {{ findings: import('../src/types.mjs').Finding[] }} */ (/** @type {unknown} */ (result)).findings;
     assert.equal(findings.length, 1);
     assert.equal(findings[0].teardownId, 'TD-017');
     assert.equal(findings[0].file, 'src/__tests__/stub.test.js');

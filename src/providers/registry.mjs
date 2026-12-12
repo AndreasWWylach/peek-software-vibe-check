@@ -61,11 +61,16 @@ export async function runProviders(providers, config, ctx) {
     }
 
     try {
-      const found = await provider.run(config, ctx);
+      const result = await provider.run(config, ctx);
+      // Providers may return a bare findings array (legacy) or a record with
+      // counts for the A5 execution telemetry.
+      const found = Array.isArray(result) ? result : (/** @type {{ findings?: Finding[] }} */ (/** @type {unknown} */ (result))).findings ?? [];
+      const counts = Array.isArray(result) ? null : (/** @type {{ counts?: { eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null } }} */ (/** @type {unknown} */ (result))).counts ?? null;
       findings.push(...found);
       executions.push(
         executionRecord(provider.id, found.length > 0 ? 'completed-with-findings' : 'completed-without-findings', {
           matches: found.length,
+          counts: counts ?? undefined,
         }),
       );
       // Positive counts stand out (yellow); zero is calm (dim).

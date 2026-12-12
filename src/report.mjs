@@ -190,15 +190,16 @@ export function renderMarkdown(report) {
   if (providerExecution && providerExecution.length > 0) {
     lines.push('');
     lines.push('## Provider Execution');
-    lines.push('| Provider | Status | Findings |');
-    lines.push('| --- | --- | ---: |');
+    lines.push('| Provider | Status | Files analyzed | Findings |');
+    lines.push('| --- | --- | ---: | ---: |');
     for (const run of providerExecution) {
       const status = run.status.replace(/-/g, ' ');
       const count = run.status === 'completed-with-findings' || run.status === 'completed-without-findings' ? String(run.matches) : '—';
-      lines.push(`| ${run.provider} | ${status} | ${count} |`);
+      const files = run.analyzedFiles != null ? String(run.analyzedFiles) : '—';
+      lines.push(`| ${run.provider} | ${status} | ${files} | ${count} |`);
     }
     lines.push('');
-    lines.push('_Zero-match executions are genuine negative results; `—` means the provider never ran (missing prerequisite, not applicable, or failed)._');
+    lines.push('_Zero-match executions are genuine negative results; `—` means the measurement is unavailable (not counted, not zero) or the provider never ran._');
   }
 
   if ((disabledChecks ?? []).length > 0) {
