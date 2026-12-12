@@ -104,8 +104,11 @@ export function renderMarkdown(report) {
     const identifierNote = identifiers != null && identifiers !== vulnerabilities
       ? ` from ${identifiers} advisory identifier(s)`
       : '';
+    const unresolvedNote = dependencies.unresolved && dependencies.unresolved > 0
+      ? `; ${dependencies.unresolved} identifier(s) lack alias-relationship evidence and count as provisionally distinct (REG-015)`
+      : '';
     lines.push(
-      `- **Dependencies:** ${components} affected package(s), ${vulnerabilities} canonical vulnerabilit${vulnerabilities === 1 ? 'y' : 'ies'}${identifierNote} — ${severitySpread(dependencies)} (reported separately below)`,
+      `- **Dependencies:** ${components} affected package(s), ${vulnerabilities} canonical vulnerabilit${vulnerabilities === 1 ? 'y' : 'ies'}${identifierNote}${unresolvedNote} — ${severitySpread(dependencies)} (reported separately below)`,
     );
   } else {
     lines.push('- **Dependencies:** none found.');

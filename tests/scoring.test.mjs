@@ -179,3 +179,24 @@ test('REG-015: unrelated advisories on one package never merge', () => {
   const summary = summarizeDependencies([/** @type {any} */ (finding)]);
   assert.equal(summary.vulnerabilities, 2, 'two unrelated advisories stay separate');
 });
+
+test('REG-015: identifiers missing from group metadata count provisionally — never silently excluded', () => {
+  const f = /** @type {any} */ ({
+    kind: 'dependency',
+    severity: 'high',
+    pillar: 'security',
+    dependency: {
+      package: 'minimatch', version: '3.1.2', ecosystem: 'npm',
+      cveIds: ['GHSA-1', 'GHSA-2', 'CVE-1', 'CVE-2'],
+      primaryIds: ['GHSA-1', 'GHSA-2'],
+      groups: [
+        { primary: 'GHSA-1', identifiers: ['GHSA-1'] },
+        { primary: 'GHSA-2', identifiers: ['GHSA-2'] },
+      ],
+    },
+  });
+  const summary = summarizeDependencies([f]);
+  assert.equal(summary.identifiers, 4, 'all four identifiers reported');
+  assert.equal(summary.vulnerabilities, 4, '2 grouped + 2 provisionally distinct');
+  assert.equal(summary.unresolved, 2, 'the ungrouped identifiers are disclosed');
+});

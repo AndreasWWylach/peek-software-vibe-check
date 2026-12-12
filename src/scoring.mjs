@@ -118,7 +118,7 @@ export function severityPoints(severity) {
  * different remediation ("upgrade this package") than a code flaw ("rewrite
  * this logic"), and the quiz's self-report score has no dependency axis.
  * @param {Finding[]} findings — any findings; only `kind === 'dependency'` count.
- * @returns {{ total: number; components: number; vulnerabilities: number; identifiers: number; critical: number; high: number; medium: number; low: number }}
+ * @returns {{ total: number; components: number; vulnerabilities: number; identifiers: number; unresolved: number; critical: number; high: number; medium: number; low: number }}
  */
 export function summarizeDependencies(findings) {
   /** @type {Record<Severity, number>} */
@@ -133,11 +133,13 @@ export function summarizeDependencies(findings) {
     for (const cve of finding.dependency?.cveIds ?? []) identifiers.add(cve);
   }
   const components = counts.critical + counts.high + counts.medium + counts.low;
+  const canonical = countCanonicalVulnerabilities(dependencies);
   return {
     total: components,
     components,
-    vulnerabilities: countCanonicalVulnerabilities(dependencies),
+    vulnerabilities: canonical.canonical,
     identifiers: identifiers.size,
+    unresolved: canonical.unresolved,
     critical: counts.critical,
     high: counts.high,
     medium: counts.medium,
@@ -149,8 +151,14 @@ export function summarizeDependencies(findings) {
  * Count canonical vulnerabilities with alias-aware union-find: identifiers
  * that co-occur in one advisory group are linked; groups that share any
  * identifier merge into a single canonical vulnerability.
+ *
+ * REG-015 invariant: EVERY reported advisory identifier must be accounted
+ * for. Identifiers with no group-relationship evidence (e.g. added by a
+ * provider that does not expose alias groups) are retained as PROVISIONALLY
+ * DISTINCT canonical roots — reported via `unresolved` — never silently
+ * excluded.
  * @param {Finding[]} dependencies — dependency findings only.
- * @returns {number}
+ * @returns {{ canonical: number; unresolved: number }}
  */
 function countCanonicalVulnerabilities(dependencies) {
   /** @type {Map<string, string>} */
@@ -188,9 +196,14 @@ function countCanonicalVulnerabilities(dependencies) {
 
   /** @type {string[]} */
   const primaries = [];
+  /** @type {Set<string>} */
+  const covered = new Set();
+  /** @type {Set<string>} */
+  const allIdentifiers = new Set();
   for (const finding of dependencies) {
     const dep = finding.dependency;
     if (!dep) continue;
+    for (const id of dep.cveIds ?? []) allIdentifiers.add(id);
     const groups = dep.groups?.length
       ? dep.groups
       : dep.primaryIds?.length
@@ -200,11 +213,22 @@ function countCanonicalVulnerabilities(dependencies) {
       primaries.push(group.primary);
       // Link the advisory id with ITS OWN identifiers only — identifiers from
       // a different advisory group must never merge through this one.
-      for (const id of group.identifiers) union(group.primary, id);
+      for (const id of group.identifiers) {
+        covered.add(id);
+        union(group.primary, id);
+      }
     }
   }
+  // Identifiers without relationship evidence stay visible: provisionally
+  // distinct roots, disclosed to the caller via `unresolved`.
+  let unresolved = 0;
+  for (const id of allIdentifiers) {
+    if (covered.has(id)) continue;
+    primaries.push(id);
+    unresolved += 1;
+  }
   const roots = new Set(primaries.map((id) => find(id)));
-  return roots.size;
+  return { canonical: roots.size, unresolved };
 }
 
 /** Severity rank → points (inverse of SEVERITY_POINTS, keyed by rank). */

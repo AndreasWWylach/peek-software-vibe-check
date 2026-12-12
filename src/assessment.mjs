@@ -99,14 +99,19 @@ export function assessFinding(finding) {
   // advisory-database backed.
   const confidence = finding.kind === 'teardown' ? 'high' : finding.kind === 'dependency' ? 'high' : 'medium';
 
+  // Dependency deployment roles are NOT established (REG-021 deferral): an
+  // advisory match confirms the component is affected, not that it is
+  // production-deployed or reachable — the role stays UNKNOWN, never assumed.
+  const dependencyRole = finding.kind === 'dependency' ? 'unknown' : artifactRole;
+
   return {
     disposition: 'confirmed',
     mode: DEFAULT_MODE_FOR_DISPOSITION.confirmed,
     confidence,
-    artifactRole,
+    artifactRole: dependencyRole,
     rationale:
       finding.kind === 'dependency'
-        ? 'Advisory-database match for an installed component.'
+        ? 'Advisory-database match for an installed component. Deployment role (production/build/test/tooling) and reachability are NOT established — recorded as unknown.'
         : finding.kind === 'teardown'
           ? 'Curated teardown rule matched the pattern at the reported location.'
           : 'Provider rule matched the pattern at the reported location.',

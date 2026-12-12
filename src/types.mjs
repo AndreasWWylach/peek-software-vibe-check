@@ -95,6 +95,8 @@
  * @property {number} [components] - distinct affected package identities.
  * @property {number} [vulnerabilities] - canonical vulnerabilities (alias-aware).
  * @property {number} [identifiers] - distinct advisory identifiers (CVE/GHSA/GO/…).
+ * @property {number} [unresolved] - identifiers without alias-relationship
+ *   evidence, counted as provisionally distinct (REG-015 disclosure).
  * @property {number} critical
  * @property {number} high
  * @property {number} medium

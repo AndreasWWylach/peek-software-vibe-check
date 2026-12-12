@@ -309,7 +309,10 @@ export async function run(configPath, options) {
       promptsFile: 'FIX-PROMPTS.md',
       promptCount: rendered.count,
       generatedAt: new Date().toISOString(),
-      note: 'One copy-paste remediation prompt per finding group, grounded in each teardown\'s fixSummary. Fix, re-run the scan, confirm the finding is gone.',
+      // Single-assessment-contract: the persisted note uses the SAME
+      // mode-specific completion semantics as the rendered prompts — a
+      // re-scan alone never proves a vulnerability is corrected.
+      note: 'One copy-paste remediation prompt per finding group, grounded in each finding\'s assessment. Completion criteria follow the assessment mode: fix = project tests + re-scan; investigate = recorded evidence; harden/review = documented decision (findings may remain).',
     };
   }
 

@@ -31,6 +31,7 @@ import { severityRank } from './scoring.mjs';
  * @property {RemediationMode} mode — fix / investigate / harden / review / none (REG-008, B-03).
  * @property {RemediationMode | null} assessmentMode — the members' assessed mode (authoritative; null when findings carry no assessment).
  * @property {boolean} unsupported — members carry an unsupported-abstraction disposition.
+ * @property {string} key — the complete grouping identity (kind, id, title, disposition, mode, strategy) used as the deterministic sort tie-breaker.
  * @property {Array<{ file: string; line: number | null; note: string }>} locations
  * @property {Array<{ package: string; ecosystem: string | null; cveIds: string[] }>} packages
  * @property {'critical' | 'high' | 'medium' | 'low'} severity — the group's highest severity.
@@ -119,12 +120,11 @@ export function groupRemediationFindings(findings) {
     if (kind !== 0) return kind;
     const title = a.title.localeCompare(b.title);
     if (title !== 0) return title;
-    // Total order: groups sharing severity/kind/title differ by assessment
-    // mode, then strategy/id — the FULL grouping identity is the tie-breaker
-    // so identical inputs sort identically regardless of insertion order.
-    return `${a.mode}:${a.teardownId ?? a.ruleId ?? ''}:${a.fixSummary ?? ''}`.localeCompare(
-      `${b.mode}:${b.teardownId ?? b.ruleId ?? ''}:${b.fixSummary ?? ''}`,
-    );
+    // Total order: the COMPLETE grouping identity (kind, id, title,
+    // disposition, mode, strategy) is the final tie-breaker — identical
+    // inputs sort identically regardless of insertion order, and groups that
+    // differ only in disposition/mode never compare as equal.
+    return a.key.localeCompare(b.key);
   });
 }
 
@@ -194,7 +194,7 @@ function emptyGroup(finding, key) {
     kind: finding.kind,
     // One group holds EVERY dependency CVE — title it by the remediation, not
     // by whichever CVE happened to sort first.
-    title: isDependency ? 'Upgrade dependencies with known CVEs' : finding.title,
+    title: isDependency ? 'Upgrade dependencies with known advisories' : finding.title,
     teardownId: finding.kind === 'teardown' ? finding.teardownId : null,
     ruleId: finding.kind === 'hygiene' ? (finding.source?.ruleId ?? key) : null,
     message: isDependency ? null : finding.message,
@@ -203,6 +203,7 @@ function emptyGroup(finding, key) {
     mode: isDependency ? 'fix' : 'investigate', // re-derived after the loop
     assessmentMode: finding.assessment?.mode ?? null,
     unsupported: finding.assessment?.disposition === 'unsupported',
+    key,
     locations: [],
     packages: [],
     severity: finding.severity,

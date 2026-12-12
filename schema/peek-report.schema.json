@@ -197,6 +197,10 @@
           "description": "Distinct advisory identifiers (CVE/GHSA/GO/…), never a vulnerability count.",
           "type": "integer", "minimum": 0
         },
+        "unresolved": {
+          "description": "Identifiers without alias-relationship evidence, counted as provisionally distinct (REG-015 disclosure).",
+          "type": "integer", "minimum": 0
+        },
         "critical": { "type": "integer", "minimum": 0 },
         "high": { "type": "integer", "minimum": 0 },
         "medium": { "type": "integer", "minimum": 0 },

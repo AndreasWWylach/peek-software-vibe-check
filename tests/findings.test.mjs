@@ -69,3 +69,33 @@ test('sortFindings orders by pillar then severity', () => {
   assert.equal(out[0].pillar, 'security');
   assert.equal(out[1].pillar, 'qa');
 });
+
+test('dedupe merges advisory-group metadata — canonicalization evidence is never dropped', () => {
+  const a = /** @type {Finding} */ ({
+    ...base(),
+    kind: 'dependency',
+    teardownId: null,
+    dependency: {
+      package: 'brace-expansion', version: '4.0.0', ecosystem: 'npm',
+      cveIds: ['GHSA-jxxr-4gwj-5jf2', 'CVE-1'],
+      primaryIds: ['GHSA-jxxr-4gwj-5jf2'],
+      groups: [{ primary: 'GHSA-jxxr-4gwj-5jf2', identifiers: ['GHSA-jxxr-4gwj-5jf2', 'CVE-1'] }],
+    },
+  });
+  const b = /** @type {Finding} */ ({
+    ...base(),
+    id: '2',
+    kind: 'dependency',
+    teardownId: null,
+    dependency: {
+      package: 'brace-expansion', version: '4.0.0', ecosystem: 'npm',
+      cveIds: ['CVE-45149'],
+      primaryIds: ['CVE-45149'],
+      groups: [{ primary: 'CVE-45149', identifiers: ['CVE-45149'] }],
+    },
+  });
+  const out = dedupeFindings([a, b]);
+  assert.equal(out.length, 1);
+  assert.deepEqual(out[0].dependency?.cveIds, ['CVE-1', 'CVE-45149', 'GHSA-jxxr-4gwj-5jf2']);
+  assert.equal(out[0].dependency?.groups?.length, 2, 'both groups survive the merge');
+});

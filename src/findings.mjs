@@ -56,6 +56,24 @@ function mergeInto(existing, incoming) {
   if (existing.dependency && incoming.dependency) {
     const union = new Set([...existing.dependency.cveIds, ...incoming.dependency.cveIds]);
     existing.dependency.cveIds = [...union].sort();
+    // Preserve alias-relationship evidence across providers: when BOTH
+    // records carry advisory-group metadata, merge groups by primary id and
+    // union their identifiers (REG-015 — a merge must never silently drop
+    // canonicalization evidence).
+    if (incoming.dependency.groups?.length) {
+      const byPrimary = new Map((existing.dependency.groups ?? []).map((g) => [g.primary, new Set(g.identifiers)]));
+      for (const group of incoming.dependency.groups) {
+        const set = byPrimary.get(group.primary);
+        if (set) {
+          for (const id of group.identifiers) set.add(id);
+        } else {
+          byPrimary.set(group.primary, new Set(group.identifiers));
+        }
+      }
+      existing.dependency.groups = [...byPrimary].map(([primary, identifiers]) => ({ primary, identifiers: [...identifiers] }));
+      const primaries = new Set([...(existing.dependency.primaryIds ?? []), ...(incoming.dependency.primaryIds ?? [])]);
+      existing.dependency.primaryIds = [...primaries].sort();
+    }
   }
 }
 

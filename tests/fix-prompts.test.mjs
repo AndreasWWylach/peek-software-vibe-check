@@ -464,3 +464,22 @@ test('C1 punch list: persisted-JSON round-trip renders identical prompts', () =>
   const reloaded = renderFixPrompts(persisted).markdown;
   assert.equal(reloaded, direct, 'fix-prompts --report must not bypass the assessment contract');
 });
+
+test('C1 punch list: identical severity/title/strategy/mode with different dispositions keep stable order', () => {
+  /** @param {import('../src/assessment.mjs').Disposition} disposition @param {string} rationale @param {string} file */
+  const mk = (disposition, rationale, file) => finding({
+    kind: 'hygiene',
+    title: 'Same title',
+    file,
+    line: 1,
+    severity: 'high',
+    advisory: true,
+    source: { provider: 'x', ruleId: 'rule-x' },
+    assessment: { disposition, mode: 'review', confidence: 'high', artifactRole: 'build', rationale },
+  });
+  const informational = mk('informational', 'a', 'a.txt');
+  const unsupported = mk('unsupported', 'b', 'b.txt');
+  const forward = renderFixPrompts({ ...BASE_REPORT, findings: [informational, unsupported] }).markdown;
+  const reverse = renderFixPrompts({ ...BASE_REPORT, findings: [unsupported, informational] }).markdown;
+  assert.equal(forward, reverse, 'same-mode different-disposition order is deterministic');
+});
