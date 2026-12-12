@@ -170,10 +170,13 @@ export const rlsProvider = {
  */
 function unprotectedTableFinding(table, clientDirect) {
   const hasPolicies = table.policies > 0;
-  // A team that wrote policies but never ran ENABLE believes the table is
-  // protected while it is fully open — the highest-risk state. Same for a
-  // browser SDK pointed at the database with no server boundary in between.
-  const severity = hasPolicies || clientDirect ? 'critical' : 'high';
+  // REG-004 severity ladder:
+  //  - inert policies or a browser SDK pointed at the table = the exposure is
+  //    DEMONSTRATED (critical).
+  //  - plain missing RLS without a demonstrated client-direct path = a
+  //    defense-in-depth OPPORTUNITY, not a proven tenant vulnerability —
+  //    medium, disposition 'hardening'.
+  const severity = hasPolicies || clientDirect ? 'critical' : 'medium';
   const policyWord = `${table.policies} \`CREATE POLICY\` statement${table.policies === 1 ? '' : 's'}`;
 
   const title = hasPolicies
@@ -184,7 +187,7 @@ function unprotectedTableFinding(table, clientDirect) {
     ? `${policyWord} ${table.policies === 1 ? 'references' : 'reference'} \`${table.table}\`, but \`ALTER TABLE ${table.table} ENABLE ROW LEVEL SECURITY\` never runs — Postgres ignores policies on RLS-disabled tables, so every row is readable and writable.`
     : clientDirect
       ? `The Supabase JS client is a dependency (browser access to the database), but \`${table.table}\` has row-level security disabled — the client SDK can read and write every row in it.`
-      : `\`${table.table}\` never has row-level security enabled. Any query path that reaches it without an ownership filter lets any user read and write every row.`;
+      : `\`${table.table}\` never has row-level security enabled. Whether that matters depends on how the application accesses the table — a server-only query path with an ownership filter can be equivalent protection. Treat this as a defense-in-depth gap: verify the access paths, and enable RLS if the table is tenant-scoped.`;
 
   const fixSummary = hasPolicies
     ? `Add a migration that runs \`ALTER TABLE ${table.table} ENABLE ROW LEVEL SECURITY;\` so the existing policies take effect.`
@@ -207,6 +210,18 @@ function unprotectedTableFinding(table, clientDirect) {
     fixSummary,
     source: { provider: 'rls', ruleId: hasPolicies ? 'policies-not-enabled' : 'missing-rls' },
     dependency: null,
+    // REG-004: plain missing RLS is a hardening signal, not a confirmed defect.
+    ...(hasPolicies || clientDirect
+      ? {}
+      : {
+          assessment: {
+            disposition: 'hardening',
+            mode: 'harden',
+            confidence: 'medium',
+            artifactRole: 'production',
+            rationale: 'RLS missing on a table without a demonstrated client-direct access path (REG-004) — defense-in-depth opportunity, not a demonstrated tenant vulnerability.',
+          },
+        }),
   };
 }
 

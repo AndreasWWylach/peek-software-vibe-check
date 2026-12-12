@@ -173,7 +173,7 @@ CREATE POLICY "tenant read access" ON posts USING (true);
   assert.match(findings[0].message ?? '', /never runs/);
 });
 
-test('rlsProvider: no client SDK and no policies is high, not critical', async () => {
+test('REG-004: missing RLS without a demonstrated path is a hardening signal, not high', async () => {
   const findings = await runProvider(
     `
 CREATE TABLE logs (id BIGINT PRIMARY KEY);
@@ -181,7 +181,12 @@ CREATE TABLE logs (id BIGINT PRIMARY KEY);
     { sql: true, postgres: true },
   );
   assert.equal(findings.length, 1);
-  assert.equal(findings[0].severity, 'high');
+  const [finding] = findings;
+  assert.equal(finding.severity, 'medium');
+  assert.equal(finding.assessment?.disposition, 'hardening');
+  assert.equal(finding.assessment?.mode, 'harden');
+  assert.match(finding.assessment?.rationale ?? '', /defense-in-depth/i);
+  assert.match(finding.message ?? '', /depends on how the application accesses/i);
 });
 
 test('REG-001/014: remediation never invents an ownership column', async () => {
