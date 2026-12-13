@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { discoverComposerApps, planPhpstanRun, phpstanProvider, phpstanIdentifier, parsePhpstanJson, resolveExtensions } from '../src/providers/phpstan.mjs';
+import { analysisPathsFor, buildNeonLines, discoverComposerApps, parsePhpstanRun, planPhpstanRun, phpstanProvider, phpstanIdentifier, parsePhpstanJson, resolveExtensions } from '../src/providers/phpstan.mjs';
 
 test('phpstanIdentifier passes through the identifier field, else derives it', () => {
   assert.equal(phpstanIdentifier({ identifier: 'method.notFound', message: 'x' }), 'method.notFound');
@@ -135,17 +135,18 @@ function makeRepo(files) {
   return root;
 }
 
-test('discoverComposerApps: root app, nested apps, vendor junk never counts', () => {
+test('discoverComposerApps: root app, nested apps, vendor junk and test fixtures never count', () => {
   const root = makeRepo({
     'composer.json': '{}',
     'api/composer.json': '{}',
     'client/composer.json': '{}',
     'api/vendor/some/pkg/composer.json': '{}', // inside vendor → ignored
     'api/vendor/autoload.php': '<?php',
+    'tests/fixtures/php-app/composer.json': '{}', // fixture dir → ignored
   });
   try {
-    const apps = discoverComposerApps(root, [join(root, 'api'), join(root, 'client')]);
-    assert.deepEqual(apps, [root, join(root, 'api'), join(root, 'client')], 'root first (shallowest), then targets, vendor excluded');
+    const apps = discoverComposerApps(root);
+    assert.deepEqual(apps, [root, join(root, 'api'), join(root, 'client')], 'root first (shallowest), then targets, vendor and fixtures excluded');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -268,4 +269,144 @@ test('parsePhpstanJson: nested-application absolute paths normalize to repositor
   assert.equal(findings.length, 1);
   assert.equal(findings[0].file, 'api/app/Http/Controllers/DashboardController.php');
   assert.equal(findings[0].line, 42);
+});
+
+// --- I-01: effective analysis scope ---
+
+test('analysisPathsFor: app-scoped intersection, never broadens ownership', () => {
+  const app = '/repo/api';
+  // Inside-app target kept; app-containing target narrowed to the app; disjoint target dropped.
+  assert.deepEqual(
+    analysisPathsFor(['/repo/api/app', '/repo', '/repo/client'], app),
+    ['/repo/api', '/repo/api/app'],
+  );
+  assert.deepEqual(analysisPathsFor(['/repo', '/repo/client'], app), ['/repo/api'], 'containing target narrows to the app root');
+  assert.deepEqual(analysisPathsFor(['/repo/client'], app), []);
+});
+
+test('planPhpstanRun: target scope disjoint from the app → excluded-by-scope skip', () => {
+  const root = makeRepo({
+    'api/composer.json': '{}',
+    'api/vendor/autoload.php': '<?php',
+    'client/package.json': '{}',
+  });
+  try {
+    const plan = planPhpstanRun(root, [join(root, 'client')]);
+    assert.equal(plan.action, 'skip');
+    if (plan.action === 'skip') {
+      assert.equal(plan.status, 'excluded-by-scope');
+      assert.match(plan.reason, /outside the configured scan targets/);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('planPhpstanRun: mixed apps exclude the uninstalled application from analysis paths', () => {
+  const root = makeRepo({
+    'a/composer.json': '{}',
+    'a/vendor/autoload.php': '<?php',
+    'a/src/x.php': '<?php',
+    'b/composer.json': '{}',
+    'b/src/y.php': '<?php',
+  });
+  try {
+    const plan = planPhpstanRun(root, [join(root, 'a/src'), join(root, 'b/src')]);
+    assert.equal(plan.action, 'run');
+    if (plan.action === 'run') {
+      assert.equal(plan.appRoot, join(root, 'a'));
+      assert.deepEqual(plan.analysisPaths, [join(root, 'a/src')], 'uninstalled app b is NOT in the analysis paths');
+      assert.equal(plan.limitations.length, 1);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildNeonLines: analysis paths and configured exclusions reach the neon', () => {
+  const lines = buildNeonLines({
+    targets: ['/repo/api/src'],
+    includes: [],
+    appRoot: '/repo/api',
+    excludes: ['vendor'],
+    stack: {},
+    tmpDir: '/tmp/cache',
+  });
+  assert.ok(lines.includes('        - /repo/api/src'), 'analysis path present');
+  assert.ok(lines.includes('    excludePaths:'), 'excludePaths emitted');
+  assert.ok(lines.includes('        - */vendor/*'), 'segment wildcard covers nested vendor');
+  assert.ok(lines.includes('        - /repo/api/vendor/*'), 'absolute app-vendor pattern emitted');
+  assert.ok(lines.includes('    tmpDir: /tmp/cache'), 'tmpDir inside the parameters section');
+  assert.ok(!lines.includes('includes:'), 'no includes section when nothing to include');
+  assert.ok(!lines.some((l) => l.includes('/repo/client')), 'disjoint target never appears');
+  const withIncludes = buildNeonLines({ targets: ['/repo/api/src'], includes: ['/vendored/extension.neon'], appRoot: '/repo/api', excludes: [], stack: {}, tmpDir: '/tmp/cache' });
+  assert.ok(withIncludes.indexOf('    tmpDir: /tmp/cache') < withIncludes.indexOf('includes:'), 'tmpDir precedes includes');
+  const noExcludes = buildNeonLines({ targets: ['/repo/api'], includes: [], appRoot: '/repo/api', excludes: [], stack: {}, tmpDir: '/tmp/cache' });
+  assert.ok(!noExcludes.includes('    excludePaths:'), 'no excludePaths when nothing configured');
+});
+
+// --- I-02: output integrity ---
+
+test('parsePhpstanRun: valid zero-finding classic output is a recognized completed analysis', () => {
+  const out = parsePhpstanRun(JSON.stringify({ totals: { errors: 0, file_errors: 0 }, files: {}, errors: [] }), '/repo');
+  assert.equal(out.ok, true);
+  assert.equal(out.findings.length, 0);
+});
+
+test('parsePhpstanRun: filtered style-only diagnostics remain a successful zero-retained analysis', () => {
+  const out = parsePhpstanRun(
+    JSON.stringify({
+      totals: { errors: 1, file_errors: 1 },
+      files: {
+        '/repo/a.php': {
+          errors: 1,
+          messages: [{ message: 'Class Foo is neither abstract nor final.', line: 1, identifier: 'ergebnis.final' }],
+        },
+      },
+    }),
+    '/repo',
+  );
+  assert.equal(out.ok, true);
+  assert.equal(out.findings.length, 0, 'selection policy unchanged: style noise still dropped');
+});
+
+test('parsePhpstanRun: valid nonzero diagnostic output keeps its findings', () => {
+  const out = parsePhpstanRun(
+    JSON.stringify({
+      totals: { errors: 1, file_errors: 1 },
+      files: {
+        '/repo/a.php': {
+          errors: 1,
+          messages: [{ message: 'Call to an undefined method A::b().', line: 3, identifier: 'method.notFound' }],
+        },
+      },
+    }),
+    '/repo',
+  );
+  assert.equal(out.ok, true);
+  assert.equal(out.findings.length, 1);
+});
+
+test('parsePhpstanRun: phpstan 2.4 ok shape is a recognized completed analysis', () => {
+  const out = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'ok' }), '/repo');
+  assert.equal(out.ok, true);
+  assert.equal(out.findings.length, 0);
+});
+
+test('parsePhpstanRun: malformed JSON is NOT a completed analysis', () => {
+  const out = parsePhpstanRun('<html>fatal error</html>', '/repo');
+  assert.equal(out.ok, false);
+  assert.match(out.reason, /not valid JSON/);
+});
+
+test('parsePhpstanRun: valid JSON with an unrecognized structure is NOT a completed analysis', () => {
+  const out = parsePhpstanRun(JSON.stringify({ foo: 'bar' }), '/repo');
+  assert.equal(out.ok, false);
+  assert.match(out.reason, /unrecognized phpstan output structure/);
+});
+
+test('parsePhpstanRun: empty output is NOT a completed analysis', () => {
+  const out = parsePhpstanRun('', '/repo');
+  assert.equal(out.ok, false);
+  assert.match(out.reason, /empty phpstan output/);
 });

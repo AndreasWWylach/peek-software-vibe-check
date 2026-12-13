@@ -145,6 +145,9 @@ function collectComposerApps(dir, out) {
     const abs = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (IGNORED_DIRS.has(entry.name)) continue;
+      // Test/fixture directories never define the app's stack — a fixture
+      // composer app must not masquerade as a real application.
+      if (/^(tests?|__tests__|fixtures?|spec|mocks?)$/i.test(entry.name)) continue;
       collectComposerApps(abs, out);
     } else if (entry.isFile() && entry.name === 'composer.json') {
       out.add(dir);
@@ -153,23 +156,22 @@ function collectComposerApps(dir, out) {
 }
 
 /**
- * Discover Composer application roots within the effective scan scope.
+ * Discover Composer application roots in the repository.
  *
  * The repository root (when it holds a `composer.json`) plus every directory
- * under a scan target that holds one. Deterministic order: shallowest first,
- * then lexicographic — the root app is always the first candidate.
+ * below it that holds one — vendor/node_modules/test-fixture directories are
+ * never counted. Deterministic order: shallowest first, then lexicographic.
+ * Discovery is repository-wide so applications OUTSIDE the configured targets
+ * can be explicitly disclosed (excluded-by-scope) rather than silently
+ * invisible.
  *
  * @param {string} repoRoot
- * @param {string[]} targets — absolute target paths.
  * @returns {string[]} absolute application roots.
  */
-export function discoverComposerApps(repoRoot, targets) {
+export function discoverComposerApps(repoRoot) {
   /** @type {Set<string>} */
   const roots = new Set();
-  if (existsSync(join(repoRoot, 'composer.json'))) roots.add(repoRoot);
-  for (const target of targets) {
-    collectComposerApps(target, roots);
-  }
+  collectComposerApps(repoRoot, roots);
   return [...roots].sort(
     (a, b) => a.length - b.length || a.localeCompare(b),
   );
@@ -181,15 +183,16 @@ export function discoverComposerApps(repoRoot, targets) {
  * REG-006/023 execution-integrity contract: a provider that does not run
  * must never be recorded as completing with zero findings. This planner
  * returns an explicit skip status + reason, or an executable application
- * root (+ optional limitations for apps it could not cover).
+ * root (+ optional limitations for apps it could not cover) AND the
+ * app-scoped analysis paths (I-01: the declared scope is the executed scope).
  *
  * @param {string} repoRoot
  * @param {string[]} targets — absolute target paths.
- * @returns {{ action: 'run'; appRoot: string; limitations: string[] }
- *   | { action: 'skip'; status: 'not-applicable' | 'missing-prerequisite' | 'unsupported'; reason: string }}
+ * @returns {{ action: 'run'; appRoot: string; analysisPaths: string[]; limitations: string[] }
+ *   | { action: 'skip'; status: 'not-applicable' | 'missing-prerequisite' | 'unsupported' | 'excluded-by-scope'; reason: string }}
  */
 export function planPhpstanRun(repoRoot, targets) {
-  const apps = discoverComposerApps(repoRoot, targets);
+  const apps = discoverComposerApps(repoRoot);
   if (apps.length === 0) {
     return {
       action: 'skip',
@@ -222,6 +225,16 @@ export function planPhpstanRun(repoRoot, targets) {
     };
   }
 
+  const appRoot = withAutoload[0];
+  const analysisPaths = analysisPathsFor(targets, appRoot);
+  if (analysisPaths.length === 0) {
+    return {
+      action: 'skip',
+      status: 'excluded-by-scope',
+      reason: `The Composer application at ${appRoot} lies outside the configured scan targets — no PHP analysis scope to execute.`,
+    };
+  }
+
   /** @type {string[]} */
   const limitations = [];
   if (withoutAutoload.length > 0) {
@@ -229,7 +242,7 @@ export function planPhpstanRun(repoRoot, targets) {
       `Composer application(s) without installed dependencies were not analyzed: ${withoutAutoload.join(', ')}.`,
     );
   }
-  return { action: 'run', appRoot: withAutoload[0], limitations };
+  return { action: 'run', appRoot, analysisPaths, limitations };
 }
 
 /** @type {Provider} */
@@ -264,21 +277,35 @@ export const phpstanProvider = {
       ctx.log(`  using vendored phpstan extension(s): ${vendored.join(', ')}`);
     }
 
-    const neon = writeNeon(ctx, includes, appRoot);
+    const excludes = (config.exclude ?? []).map((entry) => String(entry));
+    const neon = writeNeon(ctx, includes, appRoot, plan.analysisPaths, excludes);
     /** @type {string[]} */
     const args = ['analyse', '-c', neon, '--no-progress', '--no-ansi', '--error-format=json'];
     if (autoloadFile) args.push('--autoload-file', autoloadFile);
     try {
-      const { stdout } = runCommandCapture('phpstan', args, { cwd: appRoot });
-      const findings = parsePhpstanJson(stdout, ctx.repoRoot);
+      const { status, stdout } = runCommandCapture('phpstan', args, { cwd: appRoot });
+      // I-02: recognized output is what establishes a completed analysis. A
+      // nonzero exit code with RECOGNIZED output is a valid diagnostic run
+      // (phpstan exits 1 when it reports errors); malformed or unrecognized
+      // output is NOT a successful zero-finding analysis and must be declared.
+      const parsed = parsePhpstanRun(stdout, ctx.repoRoot);
+      if (!parsed.ok) {
+        const reason = `${parsed.reason} (exit ${status})`;
+        ctx.log(`  ${reason}`);
+        return {
+          findings: [],
+          status: 'failed',
+          reason,
+        };
+      }
       if (plan.limitations.length > 0) {
         return {
-          findings,
+          findings: parsed.findings,
           status: 'partially-completed',
           limitations: plan.limitations,
         };
       }
-      return findings;
+      return parsed.findings;
     } finally {
       rmSync(dirname(neon), { recursive: true, force: true });
     }
@@ -286,24 +313,68 @@ export const phpstanProvider = {
 };
 
 /**
- * Generate a minimal phpstan neon in the OS temp dir (absolute paths only).
- * @param {RunContext} ctx
- * @param {string[]} includes — absolute `extension.neon`/`rules.neon` paths for vendored extensions.
- * @param {string} appRoot — resolved Composer application root (vendor context).
- * @returns {string} absolute path to the generated `.neon` file.
+ * Compute the analysis paths PHPStan may actually scan for a resolved app.
+ *
+ * The configured targets define the requested source scope; the resolved
+ * `appRoot` defines the dependency/ownership context. Analysis is the
+ * INTERSECTION of the two (I-01):
+ *   - a target inside the app is kept as-is (narrower scope honored);
+ *   - a target that CONTAINS the app is narrowed to the app root (never
+ *     broaden ownership);
+ *   - a target outside the app (another application, e.g. `client/` next to
+ *     a Laravel `api/`) is DROPPED — the planner declared it not analyzed.
+ *
+ * @param {string[]} targets — absolute existing target paths.
+ * @param {string} appRoot — absolute resolved Composer application root.
+ * @returns {string[]} absolute analysis paths (deterministic order).
  */
-function writeNeon(ctx, includes, appRoot) {
-  const existing = ctx.targets.filter((target) => existsSync(target));
-  const scanDir = mkdtempSync(join(tmpdir(), 'vibe-check-phpstan-'));
-
+export function analysisPathsFor(targets, appRoot) {
+  const sep = appRoot.endsWith('/') ? '' : '/';
   /** @type {string[]} */
+  const paths = [];
+  for (const target of targets) {
+    const normalized = target.replace(/[/\\]+$/, '');
+    if (normalized === appRoot || normalized.startsWith(`${appRoot}${sep}`)) {
+      paths.push(target);
+    } else if (appRoot.startsWith(`${normalized}/`)) {
+      paths.push(appRoot);
+    }
+  }
+  return [...new Set(paths)].sort();
+}
+
+/**
+ * Pure neon-line builder (I-01 regression evidence): the exact lines written
+ * into the generated PHPStan configuration, including `paths` (analysis
+ * scope) and `excludePaths` (configured exclusions reaching PHPStan).
+ *
+ * @param {{ targets: string[]; includes: string[]; appRoot: string; excludes: string[]; stack: Record<string, boolean> | undefined; tmpDir: string }} input
+ * @returns {string[]}
+ */
+export function buildNeonLines({ targets, includes, appRoot, excludes, stack, tmpDir }) {
   const lines = ['parameters:', '    level: 5', '    paths:'];
-  for (const target of existing) lines.push(`        - ${target}`);
-  lines.push(`    tmpDir: ${join(scanDir, 'cache')}`);
+  for (const target of targets) lines.push(`        - ${target}`);
+
+  // Configured exclusions must reach the actual PHPStan execution. Config
+  // `exclude` entries are repo-relative path prefixes (e.g. `vendor`); emit
+  // the classic segment wildcard (matches at any depth, including nested
+  // Composer apps) plus the absolute repo-root prefix. PHPStan matches
+  // excludePaths with fnmatch against the analysed file paths.
+  if (excludes.length > 0) {
+    lines.push('    excludePaths:');
+    for (const entry of excludes) {
+      const normalized = entry.replace(/^[/\\]+|[/\\]+$/g, '');
+      if (normalized) {
+        lines.push(`        - */${normalized}/*`);
+        lines.push(`        - ${join(appRoot, normalized)}/*`);
+      }
+    }
+  }
+  lines.push(`    tmpDir: ${tmpDir}`);
   lines.push('    reportUnmatchedIgnoredErrors: false');
 
   // Pimcore ships a stub for its dynamic constants — required for precision.
-  if (ctx.stack?.pimcore) {
+  if (stack?.pimcore) {
     const stub = join(appRoot, 'vendor', 'pimcore', 'pimcore', 'stubs', 'dynamic-constants.php');
     if (existsSync(stub)) {
       lines.splice(lines.indexOf('    reportUnmatchedIgnoredErrors: false'), 0, '    scanFiles:', `        - ${stub}`);
@@ -316,7 +387,28 @@ function writeNeon(ctx, includes, appRoot) {
     lines.push('', 'includes:');
     for (const file of includes) lines.push(`    - ${file}`);
   }
+  return lines;
+}
 
+/**
+ * Generate a minimal phpstan neon in the OS temp dir (absolute paths only).
+ * @param {RunContext} ctx
+ * @param {string[]} includes — absolute `extension.neon`/`rules.neon` paths for vendored extensions.
+ * @param {string} appRoot — resolved Composer application root (vendor context).
+ * @param {string[]} analysisPaths — app-scoped analysis paths (I-01).
+ * @param {string[]} excludes — config `exclude` entries (repo-relative prefixes).
+ * @returns {string} absolute path to the generated `.neon` file.
+ */
+function writeNeon(ctx, includes, appRoot, analysisPaths, excludes) {
+  const scanDir = mkdtempSync(join(tmpdir(), 'vibe-check-phpstan-'));
+  const lines = buildNeonLines({
+    targets: analysisPaths,
+    includes,
+    appRoot,
+    excludes,
+    stack: ctx.stack,
+    tmpDir: join(scanDir, 'cache'),
+  });
   const neon = join(scanDir, 'phpstan.neon');
   writeFileSync(neon, `${lines.join('\n')}\n`, 'utf8');
   return neon;
@@ -338,37 +430,84 @@ function writeNeon(ctx, includes, appRoot) {
  * contract forbids.
  * @param {string} stdout
  * @param {string} repoRoot
- * @returns {Finding[]}
+ * @returns {{ ok: boolean; findings: Finding[]; reason: string }}
  */
-export function parsePhpstanJson(stdout, repoRoot) {
+export function parsePhpstanRun(stdout, repoRoot) {
+  const text = String(stdout ?? '');
+  if (text.trim().length === 0) {
+    return {
+      ok: false,
+      findings: [],
+      reason: 'empty phpstan output',
+    };
+  }
   let parsed;
   try {
-    parsed = JSON.parse(stdout);
+    parsed = JSON.parse(text);
   } catch {
-    return [];
+    return {
+      ok: false,
+      findings: [],
+      reason: 'unrecognized phpstan output (not valid JSON)',
+    };
   }
+
   /** @type {Record<string, Record<string, any>> | undefined} */
   let files = parsed?.files;
   if (!files || typeof files !== 'object') {
     // phpstan 2.4 failed-run shape: convert error_details entries to the
     // classic `files.<path>.messages` structure.
     const details = parsed?.error_details;
-    if (!details || typeof details !== 'object') return [];
-    files = {};
-    for (const [absPath, entries] of Object.entries(details)) {
-      if (!Array.isArray(entries)) continue;
-      files[absPath] = {
-        errors: entries.length,
-        messages: entries.map((entry) => ({
-          message: String(entry?.message ?? ''),
-          line: Number.isFinite(entry?.line) ? entry.line : null,
-          identifier: String(entry?.identifier ?? ''),
-          ignorable: Boolean(entry?.ignorable),
-        })),
+    if (details && typeof details === 'object') {
+      files = {};
+      for (const [absPath, entries] of Object.entries(details)) {
+        if (!Array.isArray(entries)) continue;
+        files[absPath] = {
+          errors: entries.length,
+          messages: entries.map((entry) => ({
+            message: String(entry?.message ?? ''),
+            line: Number.isFinite(entry?.line) ? entry.line : null,
+            identifier: String(entry?.identifier ?? ''),
+            ignorable: Boolean(entry?.ignorable),
+          })),
+        };
+      }
+    } else if (parsed && typeof parsed === 'object' && 'result' in parsed) {
+      // phpstan 2.4 successful output carries a `result` field and no file
+      // maps — a completed analysis with no diagnostics.
+      return { ok: true, findings: [], reason: '' };
+    } else {
+      return {
+        ok: false,
+        findings: [],
+        reason: 'unrecognized phpstan output structure',
       };
     }
   }
 
+  return { ok: true, findings: findingsFromFiles(files, repoRoot), reason: '' };
+}
+
+/**
+ * The classic JSON shape parser (backward-compatible wrapper): returns only
+ * the findings, empty when the output is malformed. Execution integrity
+ * decisions belong to `parsePhpstanRun`.
+ * @param {string} stdout
+ * @param {string} repoRoot
+ * @returns {Finding[]}
+ */
+export function parsePhpstanJson(stdout, repoRoot) {
+  return parsePhpstanRun(stdout, repoRoot).findings;
+}
+
+/**
+ * Convert the `files.<path>.messages` map into QA advisory findings
+ * (hallucination class only — unchanged selection policy).
+ * @param {Record<string, Record<string, any>>} files
+ * @param {string} repoRoot
+ * @returns {Finding[]}
+ */
+function findingsFromFiles(files, repoRoot) {
   /** @type {Finding[]} */
   const findings = [];
   for (const [absPath, file] of Object.entries(files)) {
