@@ -387,10 +387,60 @@ test('parsePhpstanRun: valid nonzero diagnostic output keeps its findings', () =
   assert.equal(out.findings.length, 1);
 });
 
-test('parsePhpstanRun: phpstan 2.4 ok shape is a recognized completed analysis', () => {
-  const out = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'ok' }), '/repo');
+test('parsePhpstanRun: phpstan 2.4 success shape (result: passed) is a recognized completed analysis', () => {
+  // Empirically captured from the pinned 2.4.0 phar (SolidInvoice vendor):
+  // {"tool":"phpstan","result":"passed","errors":0} on a clean run, exit 0.
+  const out = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'passed', errors: 0 }), '/repo');
   assert.equal(out.ok, true);
   assert.equal(out.findings.length, 0);
+});
+
+test('parsePhpstanRun: phpstan 2.4 failed WITHOUT error_details is a tool-level failure, not a completion', () => {
+  const out = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'failed', errors: 0 }), '/repo');
+  assert.equal(out.ok, false);
+  assert.equal(out.toolError, true);
+  assert.match(out.reason, /failed run without per-file diagnostics/);
+});
+
+test('parsePhpstanRun: unknown phpstan 2.4 result values are not recognized as success', () => {
+  const out = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'ok' }), '/repo');
+  assert.equal(out.ok, false);
+  assert.match(out.reason, /unrecognized phpstan result value/);
+});
+
+test('parsePhpstanRun: classic non-empty top-level errors array is a tool error, not a completion', () => {
+  // Principal-review counterexample: recognized `files` object but internal
+  // analysis errors at the top level.
+  const out = parsePhpstanRun(
+    JSON.stringify({
+      totals: { errors: 1, file_errors: 0 },
+      files: {},
+      errors: ['Internal analysis error'],
+    }),
+    '/repo',
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.toolError, true);
+  assert.match(out.reason, /non-file errors/);
+});
+
+test('parsePhpstanRun: tool errors preserve per-file diagnostic evidence', () => {
+  const out = parsePhpstanRun(
+    JSON.stringify({
+      totals: { errors: 2, file_errors: 1 },
+      files: {
+        '/repo/a.php': {
+          errors: 1,
+          messages: [{ message: 'Call to an undefined method A::b().', line: 3, identifier: 'method.notFound' }],
+        },
+      },
+      errors: ['Internal analysis error', 'Second internal error'],
+    }),
+    '/repo',
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.toolError, true);
+  assert.equal(out.findings.length, 1, 'valid per-file evidence preserved for a partial status');
 });
 
 test('parsePhpstanRun: malformed JSON is NOT a completed analysis', () => {

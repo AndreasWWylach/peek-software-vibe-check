@@ -284,12 +284,22 @@ export const phpstanProvider = {
     if (autoloadFile) args.push('--autoload-file', autoloadFile);
     try {
       const { status, stdout } = runCommandCapture('phpstan', args, { cwd: appRoot });
-      // I-02: recognized output is what establishes a completed analysis. A
-      // nonzero exit code with RECOGNIZED output is a valid diagnostic run
-      // (phpstan exits 1 when it reports errors); malformed or unrecognized
-      // output is NOT a successful zero-finding analysis and must be declared.
+      // I-02a: recognized output structure is NOT equivalent to a completed
+      // analysis. Tool-level errors (non-file errors in the classic shape,
+      // `result: failed` without diagnostics in 2.4) keep their per-file
+      // evidence but must not be recorded as a clean zero-finding success.
       const parsed = parsePhpstanRun(stdout, ctx.repoRoot);
       if (!parsed.ok) {
+        if (parsed.toolError && parsed.findings.length > 0) {
+          return {
+            findings: parsed.findings,
+            status: 'partially-completed',
+            limitations: [
+              ...plan.limitations,
+              `${parsed.reason} (exit ${status})`,
+            ],
+          };
+        }
         const reason = `${parsed.reason} (exit ${status})`;
         ctx.log(`  ${reason}`);
         return {
@@ -430,13 +440,14 @@ function writeNeon(ctx, includes, appRoot, analysisPaths, excludes) {
  * contract forbids.
  * @param {string} stdout
  * @param {string} repoRoot
- * @returns {{ ok: boolean; findings: Finding[]; reason: string }}
+ * @returns {{ ok: boolean; toolError: boolean; findings: Finding[]; reason: string }}
  */
 export function parsePhpstanRun(stdout, repoRoot) {
   const text = String(stdout ?? '');
   if (text.trim().length === 0) {
     return {
       ok: false,
+      toolError: false,
       findings: [],
       reason: 'empty phpstan output',
     };
@@ -447,6 +458,7 @@ export function parsePhpstanRun(stdout, repoRoot) {
   } catch {
     return {
       ok: false,
+      toolError: false,
       findings: [],
       reason: 'unrecognized phpstan output (not valid JSON)',
     };
@@ -454,38 +466,72 @@ export function parsePhpstanRun(stdout, repoRoot) {
 
   /** @type {Record<string, Record<string, any>> | undefined} */
   let files = parsed?.files;
-  if (!files || typeof files !== 'object') {
-    // phpstan 2.4 failed-run shape: convert error_details entries to the
-    // classic `files.<path>.messages` structure.
-    const details = parsed?.error_details;
-    if (details && typeof details === 'object') {
-      files = {};
-      for (const [absPath, entries] of Object.entries(details)) {
-        if (!Array.isArray(entries)) continue;
-        files[absPath] = {
-          errors: entries.length,
-          messages: entries.map((entry) => ({
-            message: String(entry?.message ?? ''),
-            line: Number.isFinite(entry?.line) ? entry.line : null,
-            identifier: String(entry?.identifier ?? ''),
-            ignorable: Boolean(entry?.ignorable),
-          })),
-        };
-      }
-    } else if (parsed && typeof parsed === 'object' && 'result' in parsed) {
-      // phpstan 2.4 successful output carries a `result` field and no file
-      // maps — a completed analysis with no diagnostics.
-      return { ok: true, findings: [], reason: '' };
-    } else {
+  if (files && typeof files === 'object') {
+    // Classic shape (phpstan 2.3, empirically verified): success is
+    // `{"totals":{"errors":0,"file_errors":0},"files":{},"errors":[]}`
+    // (exit 0); diagnostic runs carry the file map and EXIT 1 — the top-level
+    // `errors` array stays empty. A NON-EMPTY top-level `errors` array is a
+    // tool-level/internal error (config, internal analysis error) — per-file
+    // evidence is preserved but the run is NOT a clean completion.
+    const topErrors = Array.isArray(parsed?.errors) ? parsed.errors : [];
+    if (topErrors.length > 0) {
       return {
         ok: false,
-        findings: [],
-        reason: 'unrecognized phpstan output structure',
+        toolError: true,
+        findings: findingsFromFiles(files, repoRoot),
+        reason: `phpstan reported non-file errors: ${String(topErrors[0]).slice(0, 160)}`,
       };
     }
+    return { ok: true, toolError: false, findings: findingsFromFiles(files, repoRoot), reason: '' };
   }
 
-  return { ok: true, findings: findingsFromFiles(files, repoRoot), reason: '' };
+  // phpstan 2.4 shape (empirically verified with the pinned 2.4.0 phar):
+  // success = `{"tool":"phpstan","result":"passed","errors":0}` (exit 0);
+  // diagnostic runs = `result: "failed"` WITH `error_details` (exit 1);
+  // `result: "failed"` WITHOUT `error_details` = tool-level failure.
+  const details = parsed?.error_details;
+  if (details && typeof details === 'object') {
+    files = {};
+    for (const [absPath, entries] of Object.entries(details)) {
+      if (!Array.isArray(entries)) continue;
+      files[absPath] = {
+        errors: entries.length,
+        messages: entries.map((entry) => ({
+          message: String(entry?.message ?? ''),
+          line: Number.isFinite(entry?.line) ? entry.line : null,
+          identifier: String(entry?.identifier ?? ''),
+          ignorable: Boolean(entry?.ignorable),
+        })),
+      };
+    }
+    return { ok: true, toolError: false, findings: findingsFromFiles(files, repoRoot), reason: '' };
+  }
+  if (parsed && typeof parsed === 'object' && 'result' in parsed) {
+    if (parsed.result === 'passed') {
+      return { ok: true, toolError: false, findings: [], reason: '' };
+    }
+    if (parsed.result === 'failed') {
+      return {
+        ok: false,
+        toolError: true,
+        findings: [],
+        reason: 'phpstan reported a failed run without per-file diagnostics',
+      };
+    }
+    return {
+      ok: false,
+      toolError: false,
+      findings: [],
+      reason: `unrecognized phpstan result value: ${String(parsed.result).slice(0, 80)}`,
+    };
+  }
+
+  return {
+    ok: false,
+    toolError: false,
+    findings: [],
+    reason: 'unrecognized phpstan output structure',
+  };
 }
 
 /**
