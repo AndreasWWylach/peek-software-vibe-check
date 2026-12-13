@@ -7,10 +7,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { phpstanProvider, phpstanIdentifier, parsePhpstanJson, resolveExtensions } from '../src/providers/phpstan.mjs';
+import { discoverComposerApps, planPhpstanRun, phpstanProvider, phpstanIdentifier, parsePhpstanJson, resolveExtensions } from '../src/providers/phpstan.mjs';
 
 test('phpstanIdentifier passes through the identifier field, else derives it', () => {
   assert.equal(phpstanIdentifier({ identifier: 'method.notFound', message: 'x' }), 'method.notFound');
@@ -119,4 +119,153 @@ test('resolveExtensions: app copy wins, vendored fallback, larastan stays missin
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+/** Build a temp repo layout from a spec: { 'composer.json': '', 'vendor/autoload.php': '' } etc.
+ * @param {Record<string, string>} files
+ * @returns {string} root path
+ */
+function makeRepo(files) {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-phpstan-app-'));
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(root, rel);
+    mkdirSync(join(abs, '..'), { recursive: true });
+    writeFileSync(abs, content, 'utf8');
+  }
+  return root;
+}
+
+test('discoverComposerApps: root app, nested apps, vendor junk never counts', () => {
+  const root = makeRepo({
+    'composer.json': '{}',
+    'api/composer.json': '{}',
+    'client/composer.json': '{}',
+    'api/vendor/some/pkg/composer.json': '{}', // inside vendor → ignored
+    'api/vendor/autoload.php': '<?php',
+  });
+  try {
+    const apps = discoverComposerApps(root, [join(root, 'api'), join(root, 'client')]);
+    assert.deepEqual(apps, [root, join(root, 'api'), join(root, 'client')], 'root first (shallowest), then targets, vendor excluded');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('planPhpstanRun: root-level Composer app resolves to the repository root', () => {
+  const root = makeRepo({
+    'composer.json': '{}',
+    'vendor/autoload.php': '<?php',
+    'src/a.php': '<?php',
+  });
+  try {
+    const plan = planPhpstanRun(root, [join(root, 'src')]);
+    assert.equal(plan.action, 'run');
+    if (plan.action === 'run') {
+      assert.equal(plan.appRoot, root);
+      assert.deepEqual(plan.limitations, []);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('planPhpstanRun: nested Composer app (mixed-stack monorepo) resolves inside the target', () => {
+  const root = makeRepo({
+    'client/package.json': '{}',
+    'api/composer.json': '{}',
+    'api/vendor/autoload.php': '<?php',
+    'api/app/a.php': '<?php',
+  });
+  try {
+    const plan = planPhpstanRun(root, [join(root, 'api'), join(root, 'client')]);
+    assert.equal(plan.action, 'run');
+    if (plan.action === 'run') assert.equal(plan.appRoot, join(root, 'api'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('planPhpstanRun: nested app without installed dependencies → missing-prerequisite', () => {
+  const root = makeRepo({
+    'api/composer.json': '{}',
+    'api/app/a.php': '<?php',
+  });
+  try {
+    const plan = planPhpstanRun(root, [join(root, 'api')]);
+    assert.deepEqual(plan, {
+      action: 'skip',
+      status: 'missing-prerequisite',
+      reason: `Composer application(s) without installed dependencies: ${join(root, 'api')} — vendor/autoload.php missing. Run composer install to enable PHPStan.`,
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('planPhpstanRun: no Composer application → not-applicable', () => {
+  const root = makeRepo({ 'client/package.json': '{}', 'src/a.php': '<?php' });
+  try {
+    const plan = planPhpstanRun(root, [join(root, 'src'), join(root, 'client')]);
+    assert.equal(plan.action, 'skip');
+    if (plan.action === 'skip') assert.equal(plan.status, 'not-applicable');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('planPhpstanRun: multiple installable Composer apps → unsupported, never silent first-pick', () => {
+  const root = makeRepo({
+    'a/composer.json': '{}',
+    'a/vendor/autoload.php': '<?php',
+    'b/composer.json': '{}',
+    'b/vendor/autoload.php': '<?php',
+  });
+  try {
+    const plan = planPhpstanRun(root, [join(root, 'a'), join(root, 'b')]);
+    assert.equal(plan.action, 'skip');
+    if (plan.action === 'skip') {
+      assert.equal(plan.status, 'unsupported');
+      assert.match(plan.reason, /Multiple Composer applications/);
+      assert.match(plan.reason, /separately/);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('planPhpstanRun: one installable app + uninstalled siblings → run with partial-analysis limitation', () => {
+  const root = makeRepo({
+    'a/composer.json': '{}',
+    'a/vendor/autoload.php': '<?php',
+    'b/composer.json': '{}',
+  });
+  try {
+    const plan = planPhpstanRun(root, [join(root, 'a'), join(root, 'b')]);
+    assert.equal(plan.action, 'run');
+    if (plan.action === 'run') {
+      assert.equal(plan.appRoot, join(root, 'a'));
+      assert.equal(plan.limitations.length, 1);
+      assert.match(plan.limitations[0] ?? '', new RegExp(join(root, 'b').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parsePhpstanJson: nested-application absolute paths normalize to repository-relative paths', () => {
+  const stdout = JSON.stringify({
+    totals: { errors: 1, file_errors: 1 },
+    files: {
+      '/repo/api/app/Http/Controllers/DashboardController.php': {
+        errors: 1,
+        messages: [
+          { message: 'Call to an undefined method Order::totl().', line: 42, identifier: 'method.notFound' },
+        ],
+      },
+    },
+  });
+  const findings = parsePhpstanJson(stdout, '/repo');
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].file, 'api/app/Http/Controllers/DashboardController.php');
+  assert.equal(findings[0].line, 42);
 });

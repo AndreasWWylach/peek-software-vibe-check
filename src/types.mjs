@@ -107,7 +107,7 @@
  * A provider that was skipped, with the reason.
  * @typedef {Object} SkipRecord
  * @property {string} id — provider id.
- * @property {'not-installed' | 'not-applicable' | 'error'} reason
+ * @property {'not-installed' | 'not-applicable' | 'error' | 'missing-prerequisite' | 'unsupported'} reason
  * @property {string | null} detail — human-readable explanation.
  */
 
@@ -153,12 +153,24 @@
 
 /**
  * Provider contract — see `src/providers/registry.mjs`.
+ * @typedef {Object} ProviderResult
+ * @property {Finding[]} [findings] - findings emitted (default []).
+ * @property {import('./assessment.mjs').ProviderExecution['status']} [status] -
+ *   declared non-completed execution state (missing prerequisite, unsupported
+ *   context, partial analysis, …). Providers that did NOT execute must declare
+ *   one — the registry never records them as completing with zero findings.
+ * @property {string} [reason] - human-readable reason for a non-completed status.
+ * @property {string[]} [limitations] - machine-readable limitation notes.
+ * @property {{ eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null }} [counts] - A5 execution telemetry.
+ */
+
+/**
  * @typedef {Object} Provider
  * @property {string} id
  * @property {string} name — human-readable name.
  * @property {() => Promise<boolean> | boolean} available — is the binary installed?
  * @property {(config: ScanConfig, ctx?: RunContext) => boolean} applicable — does it fit this app?
- * @property {(config: ScanConfig, ctx: RunContext) => Promise<Finding[]>} run
+ * @property {(config: ScanConfig, ctx: RunContext) => Promise<Finding[] | ProviderResult>} run
  */
 
 /**

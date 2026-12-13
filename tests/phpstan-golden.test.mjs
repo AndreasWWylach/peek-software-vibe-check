@@ -58,8 +58,10 @@ test('phpstan golden: undefined method/class/function fire as QA advisories', { 
 test('phpstan golden: vendored extension loads for a framework app without its own extension', { skip: skipReason }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-phpstan-vendored-'));
   try {
-    // A minimal composer app: real `vendor/autoload.php` gate, no framework
-    // extension installed — the engine must load the vendored copy.
+    // A minimal composer app: real `composer.json` + `vendor/autoload.php`
+    // gate (the application-resolution contract), no framework extension
+    // installed — the engine must load the vendored copy.
+    writeFileSync(join(root, 'composer.json'), '{}\n', 'utf8');
     mkdirSync(join(root, 'vendor'), { recursive: true });
     mkdirSync(join(root, 'src'), { recursive: true });
     writeFileSync(join(root, 'vendor', 'autoload.php'), '<?php // minimal app autoload\n', 'utf8');
@@ -74,7 +76,9 @@ test('phpstan golden: vendored extension loads for a framework app without its o
       noteDisabled: () => {},
       noteNotVerifiable: () => {},
     };
-    const findings = await phpstanProvider.run(/** @type {any} */ ({}), /** @type {any} */ (ctx));
+    const findings = /** @type {import('../src/types.mjs').Finding[]} */ (
+      await phpstanProvider.run(/** @type {any} */ ({}), /** @type {any} */ (ctx))
+    );
     const ids = findings.map((f) => f.source.ruleId);
     assert.ok(ids.includes('class.notFound'), `expected class.notFound via vendored extension, got ${ids.join(', ')}`);
     for (const f of findings) {

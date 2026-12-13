@@ -131,9 +131,11 @@ async function runProvider(ddl, stack) {
   const dir = mkdtempSync(join(tmpdir(), 'vibe-check-rls-'));
   writeFileSync(join(dir, '001_init.sql'), ddl, 'utf8');
   try {
-    return await rlsProvider.run(
-      /** @type {any} */ ({}),
-      /** @type {any} */ ({ repoRoot: dir, targets: [dir], stack, log: () => {} }),
+    return /** @type {import('../src/types.mjs').Finding[]} */ (
+      await rlsProvider.run(
+        /** @type {any} */ ({}),
+        /** @type {any} */ ({ repoRoot: dir, targets: [dir], stack, log: () => {} }),
+      )
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

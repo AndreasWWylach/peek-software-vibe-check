@@ -21,9 +21,11 @@ async function runFixture(setup) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-check-firebase-'));
   try {
     await setup(root);
-    return await firebaseProvider.run(
-      /** @type {any} */ ({}),
-      /** @type {any} */ ({ repoRoot: root, targets: [root], log: () => {} }),
+    return /** @type {import('../src/types.mjs').Finding[]} */ (
+      await firebaseProvider.run(
+        /** @type {any} */ ({}),
+        /** @type {any} */ ({ repoRoot: root, targets: [root], log: () => {} }),
+      )
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

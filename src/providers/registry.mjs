@@ -63,10 +63,44 @@ export async function runProviders(providers, config, ctx) {
     try {
       const result = await provider.run(config, ctx);
       // Providers may return a bare findings array (legacy) or a record with
-      // counts for the A5 execution telemetry.
-      const found = Array.isArray(result) ? result : (/** @type {{ findings?: Finding[] }} */ (/** @type {unknown} */ (result))).findings ?? [];
-      const counts = Array.isArray(result) ? null : (/** @type {{ counts?: { eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null } }} */ (/** @type {unknown} */ (result))).counts ?? null;
+      // counts for the A5 execution telemetry. A record may also DECLARE a
+      // non-completed execution status (missing prerequisite, unsupported
+      // context, partial analysis): the registry must honor it — a provider
+      // that did not execute must never be recorded as completing with zero
+      // findings (REG-006/023).
+      const record = Array.isArray(result) ? null : /** @type {{ findings?: Finding[]; status?: import('../assessment.mjs').ProviderExecution['status']; reason?: string; limitations?: string[]; counts?: { eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null } }} */ (/** @type {unknown} */ (result));
+      const found = Array.isArray(result) ? result : (record?.findings ?? []);
+      const counts = record?.counts ?? null;
       findings.push(...found);
+
+      const declared = record?.status;
+      if (declared && declared !== 'completed-with-findings' && declared !== 'completed-without-findings') {
+        /** @type {string[]} */
+        const limitations = [];
+        if (typeof record?.reason === 'string' && record.reason.length > 0) {
+          limitations.push(record.reason);
+        }
+        for (const item of record?.limitations ?? []) {
+          if (typeof item === 'string' && item.length > 0) limitations.push(item);
+        }
+        if (declared === 'not-applicable' || declared === 'missing-prerequisite' || declared === 'unsupported') {
+          skipped.push({
+            id: provider.id,
+            reason: declared,
+            detail: record?.reason ?? `${provider.name} did not execute (${declared}).`,
+          });
+        }
+        executions.push(
+          executionRecord(provider.id, declared, {
+            matches: found.length,
+            counts: counts ?? undefined,
+            limitations,
+          }),
+        );
+        ctx.log(paint('90', `  ${declared}${limitations.length > 0 ? ` — ${limitations[0]}` : ''}`));
+        continue;
+      }
+
       executions.push(
         executionRecord(provider.id, found.length > 0 ? 'completed-with-findings' : 'completed-without-findings', {
           matches: found.length,

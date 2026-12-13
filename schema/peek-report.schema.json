@@ -213,7 +213,7 @@
       "required": ["id", "reason"],
       "properties": {
         "id": { "type": "string" },
-        "reason": { "enum": ["not-installed", "not-applicable", "error"] },
+        "reason": { "enum": ["not-installed", "not-applicable", "error", "missing-prerequisite", "unsupported"] },
         "detail": { "type": ["string", "null"] }
       }
     },

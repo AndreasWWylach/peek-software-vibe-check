@@ -20,9 +20,11 @@ async function runFixture(setup) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-check-ratelimit-'));
   try {
     await setup(root);
-    return await rateLimitProvider.run(
-      /** @type {any} */ ({}),
-      /** @type {any} */ ({ repoRoot: root, targets: [root], log: () => {} }),
+    return /** @type {import('../src/types.mjs').Finding[]} */ (
+      await rateLimitProvider.run(
+        /** @type {any} */ ({}),
+        /** @type {any} */ ({ repoRoot: root, targets: [root], log: () => {} }),
+      )
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
