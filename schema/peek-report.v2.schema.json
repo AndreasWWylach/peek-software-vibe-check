@@ -1,0 +1,435 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://peek.software/schemas/peek-report.v2.schema.json",
+  "title": "peek-report.json (schema v2)",
+  "description": "Machine-readable audit report emitted by the vibe-check engine, schema version 2 (WP0 foundation contracts: finding identities, structured evidence, authoritative execution dimensions). Historical v1 reports validate against the preserved v1 schema — v2 output is NOT claimed to validate against strict v1 consumers; consumers should be version-aware.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "engine", "generatedAt", "riskScore", "pillars", "findings", "dependencies", "skippedProviders"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 2 },
+    "engine": { "$ref": "#/definitions/engineInfo" },
+    "generatedAt": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "riskScore": { "$ref": "#/definitions/riskScore" },
+    "pillars": { "type": "array", "items": { "$ref": "#/definitions/pillarScore" } },
+    "findings": { "type": "array", "items": { "$ref": "#/definitions/finding" } },
+    "dependencies": {
+      "description": "Dependency (CVE) rollup — reported separately from the code risk score.",
+      "$ref": "#/definitions/dependencySummary"
+    },
+    "skippedProviders": { "type": "array", "items": { "$ref": "#/definitions/skippedProvider" } },
+    "providerExecution": {
+      "type": "array",
+      "description": "A0 telemetry: one execution record per provider. `status` is the AUTHORITATIVE effective execution state; `declaredStatus` preserves the provider's original declaration; completeness and semanticContext are independent dimensions. Unknown measurements are null/'unknown', never invented zeros or 'complete'.",
+      "items": { "$ref": "#/definitions/providerExecution" }
+    },
+    "disabledChecks": { "type": "array", "items": { "$ref": "#/definitions/disabledCheck" } },
+    "stack": {
+      "type": "object",
+      "description": "Scan-time stack markers (Firebase, Firestore, Prisma, React, …) — each value is boolean true when detected.",
+      "additionalProperties": { "type": "boolean" }
+    },
+    "notStaticallyVerifiable": {
+      "type": "array",
+      "description": "Behavioral/architectural TDs that cannot be scored statically; reported as guidance, never scored.",
+      "items": { "$ref": "#/definitions/notVerifiable" }
+    },
+    "calibration": { "$ref": "#/definitions/calibration" },
+    "readiness": { "$ref": "#/definitions/readiness" },
+    "agentProvenance": { "$ref": "#/definitions/agentProvenance" },
+    "claimCrossCheck": {
+      "description": "Agent-log remediation claims re-verified against this scan.",
+      "$ref": "#/definitions/claimCrossCheck"
+    },
+    "remediation": {
+      "type": "object",
+      "description": "AI remediation companion — FIX-PROMPTS.md written next to this report.",
+      "$ref": "#/definitions/remediation"
+    }
+  },
+  "definitions": {
+    "claimCrossCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "contradicted", "claims"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "contradicted": { "type": "integer", "minimum": 0 },
+        "claims": { "type": "array", "items": { "$ref": "#/definitions/agentClaim" } }
+      }
+    },
+    "agentClaim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["teardownId", "status"],
+      "properties": {
+        "teardownId": { "type": "string", "pattern": "^TD-\\d+$" },
+        "file": { "type": ["string", "null"] },
+        "status": { "enum": ["holds", "contradicted", "acknowledged", "not-checkable"] },
+        "detail": { "type": "string" }
+      }
+    },
+    "remediation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["promptsFile", "promptCount"],
+      "properties": {
+        "promptsFile": { "type": "string" },
+        "promptCount": { "type": "integer", "minimum": 0 },
+        "generatedAt": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    },
+    "engineInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "commit"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "commit": { "type": ["string", "null"] }
+      }
+    },
+    "riskScore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "max", "tier", "riskPercentage"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0, "maximum": 350 },
+        "max": { "type": "integer", "const": 350 },
+        "tier": { "$ref": "#/definitions/tier" },
+        "riskPercentage": { "type": "integer", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "pillarScore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pillar", "label", "score", "max"],
+      "properties": {
+        "pillar": { "$ref": "#/definitions/pillar" },
+        "label": { "type": "string" },
+        "score": { "type": "integer", "minimum": 0 },
+        "max": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "file", "severity", "pillar", "title", "source", "observationId", "observationIds", "fingerprint", "findingIdentity"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "LEGACY public finding id (D-WP0-1): retained for compatibility. Provider-generated ids may collide — NOT the authoritative unique finding identity. New consumers must use findingIdentity."
+        },
+        "kind": { "enum": ["teardown", "dependency", "hygiene"] },
+        "file": { "type": "string" },
+        "line": { "type": ["integer", "null"], "minimum": 1 },
+        "column": { "type": ["integer", "null"], "minimum": 1 },
+        "severity": { "$ref": "#/definitions/severity" },
+        "pillar": { "$ref": "#/definitions/pillar" },
+        "teardownId": { "type": ["string", "null"], "pattern": "^TD-\\d+$" },
+        "title": { "type": "string" },
+        "message": { "type": ["string", "null"] },
+        "fixSummary": { "type": ["string", "null"] },
+        "source": { "$ref": "#/definitions/findingSource" },
+        "dependency": { "anyOf": [{ "$ref": "#/definitions/dependencyInfo" }, { "type": "null" }] },
+        "inTests": { "type": "boolean" },
+        "advisory": { "type": "boolean" },
+        "assessment": {
+          "description": "A0 shared contract: disposition, remediation mode, confidence, artifact role, recorded rationale and (v2) the structured evidence record.",
+          "$ref": "#/definitions/assessment"
+        },
+        "corroboratedBy": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "observationId": {
+          "type": "string",
+          "description": "WP0 provider observation identity (pre-dedupe SHA-256 over the canonical observation tuple)."
+        },
+        "observationIds": {
+          "type": "array",
+          "description": "WP0 contributing observation identities — the full provenance set after legitimate merges (never dropped).",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "WP0 best-effort cross-revision fingerprint. LOCATION-DEPENDENT (file:line:column + canonical title): not stable across incidental source movement, and explicitly NOT an authoritative dedupe key."
+        },
+        "findingIdentity": {
+          "type": "string",
+          "description": "WP0 AUTHORITATIVE normalized finding identity (the dedupe key). Unique within the report; the identity new consumers must use."
+        }
+      }
+    },
+    "findingSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider"],
+      "properties": {
+        "provider": { "type": "string" },
+        "ruleId": { "type": ["string", "null"] }
+      }
+    },
+    "dependencyInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package", "cveIds"],
+      "properties": {
+        "package": { "type": "string" },
+        "version": { "type": ["string", "null"] },
+        "ecosystem": { "type": ["string", "null"] },
+        "cveIds": { "type": "array", "items": { "type": "string" } },
+        "primaryIds": {
+          "description": "Canonical advisory ids, one per OSV advisory group (REG-015).",
+          "type": "array", "items": { "type": "string" }
+        },
+        "groups": {
+          "description": "Per-advisory-group identifier sets — shared aliases across groups are the evidence of one canonical vulnerability.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["primary", "identifiers"],
+            "properties": {
+              "primary": { "type": "string" },
+              "identifiers": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "dependencySummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "critical", "high", "medium", "low"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "components": {
+          "description": "Distinct affected package identities (REG-002).",
+          "type": "integer", "minimum": 0
+        },
+        "vulnerabilities": {
+          "description": "Canonical vulnerabilities after alias-aware collapsing (REG-002/REG-015).",
+          "type": "integer", "minimum": 0
+        },
+        "identifiers": {
+          "description": "Distinct advisory identifiers (CVE/GHSA/GO/…), never a vulnerability count.",
+          "type": "integer", "minimum": 0
+        },
+        "unresolved": {
+          "description": "Identifiers without alias-relationship evidence, counted as provisionally distinct (REG-015 disclosure).",
+          "type": "integer", "minimum": 0
+        },
+        "critical": { "type": "integer", "minimum": 0 },
+        "high": { "type": "integer", "minimum": 0 },
+        "medium": { "type": "integer", "minimum": 0 },
+        "low": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "skippedProvider": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "reason"],
+      "properties": {
+        "id": { "type": "string" },
+        "reason": { "enum": ["not-installed", "not-applicable", "error", "missing-prerequisite", "unsupported"] },
+        "detail": { "type": ["string", "null"] }
+      }
+    },
+    "assessment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["disposition", "mode", "confidence", "artifactRole", "rationale", "evidence"],
+      "properties": {
+        "disposition": { "enum": ["confirmed", "suspected", "hardening", "informational", "unsupported", "suppressed"] },
+        "mode": { "enum": ["fix", "investigate", "harden", "review", "none"] },
+        "confidence": { "enum": ["high", "medium", "low", "unknown"] },
+        "artifactRole": { "enum": ["production", "test", "build", "tooling", "unknown"] },
+        "rationale": { "type": "string" },
+        "evidence": {
+          "description": "WP0-R04 structured evidence: origin, supported proposition, three-value trust-boundary state and limitations. Confidence derives from evidence — never from diagnostic wording.",
+          "$ref": "#/definitions/evidence"
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["origin", "proposition", "trustBoundary", "limitations"],
+      "properties": {
+        "origin": {
+          "enum": ["pattern-match", "catalog", "advisory-database", "heuristic", "corroboration", "unknown"],
+          "description": "Where the evidence came from. 'unknown' marks records that predate the evidence contract — never fabricated. Heuristic/catalog/corroboration alone cannot justify 'confirmed' (WP0-A03)."
+        },
+        "proposition": {
+          "type": "string",
+          "description": "The specific claim the evidence supports (e.g. 'pattern-matched', 'component-affected') — never a stronger claim than the observations establish."
+        },
+        "trustBoundary": {
+          "enum": ["established", "inferred", "unknown"],
+          "description": "Three-value trust-boundary state — no ambiguous booleans conflating unknown, inferred and established boundaries."
+        },
+        "limitations": {
+          "type": "array",
+          "description": "What this evidence cannot establish.",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "providerExecution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "status", "declaredStatus", "matches", "completeness", "semanticContext", "effectiveIdentity", "normalizationNote"],
+      "properties": {
+        "provider": { "type": "string" },
+        "status": {
+          "description": "AUTHORITATIVE effective execution status after contradiction normalization (WP0-A02).",
+          "enum": [
+            "completed-with-findings",
+            "completed-without-findings",
+            "partially-completed",
+            "excluded-by-scope",
+            "not-applicable",
+            "missing-prerequisite",
+            "failed",
+            "unsupported"
+          ]
+        },
+        "declaredStatus": {
+          "description": "The provider's ORIGINAL execution declaration, preserved for provenance (WP0-A02).",
+          "enum": [
+            "completed-with-findings",
+            "completed-without-findings",
+            "partially-completed",
+            "excluded-by-scope",
+            "not-applicable",
+            "missing-prerequisite",
+            "failed",
+            "unsupported"
+          ]
+        },
+        "matches": { "type": "integer", "minimum": 0 },
+        "eligibleFiles": { "type": ["integer", "null"], "minimum": 0 },
+        "analyzedFiles": { "type": ["integer", "null"], "minimum": 0 },
+        "skippedFiles": { "type": ["integer", "null"], "minimum": 0 },
+        "executedRules": { "type": ["integer", "null"], "minimum": 0 },
+        "limitations": { "type": "array", "items": { "type": "string" } },
+        "completeness": {
+          "description": "Output completeness — independent from semantic context. 'unsupported-context' is deliberately NOT a completeness value (WP0-A02). Unknown stays unknown; never inferred from successful execution.",
+          "enum": ["complete", "partial", "truncated", "unknown"]
+        },
+        "semanticContext": {
+          "description": "Semantic-context adequacy — independent from output completeness. A complete diagnostic population does NOT establish adequate semantic context.",
+          "enum": ["adequate", "incomplete", "unknown"]
+        },
+        "effectiveIdentity": {
+          "description": "Effective analyzer identity and provenance.",
+          "$ref": "#/definitions/effectiveIdentity"
+        },
+        "normalizationNote": {
+          "type": ["string", "null"],
+          "description": "Recorded when a contradictory provider declaration was normalized into the authoritative effective state."
+        }
+      }
+    },
+    "effectiveIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["binary", "version", "provenance"],
+      "properties": {
+        "binary": { "type": ["string", "null"], "description": "Resolved binary path (null when unknown)." },
+        "version": { "type": ["string", "null"], "description": "Effective analyzer version (null when unknown)." },
+        "provenance": {
+          "enum": ["path", "project-local", "declared", "unknown"],
+          "description": "How the identity was established: resolved from PATH, a project-local binary, the analyzer's own declaration, or not established."
+        }
+      }
+    },
+    "disabledCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "detail"],
+      "properties": {
+        "id": { "type": "string" },
+        "detail": { "type": "string" }
+      }
+    },
+    "notVerifiable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["teardownId", "title", "guidance"],
+      "properties": {
+        "teardownId": { "type": "string", "pattern": "^TD-\\d+$" },
+        "title": { "type": "string" },
+        "guidance": { "type": "string" }
+      }
+    },
+    "calibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["selfReport", "scan", "pillars", "moments"],
+      "properties": {
+        "selfReport": { "type": "integer", "minimum": 0, "maximum": 350 },
+        "scan": { "type": "integer", "minimum": 0, "maximum": 350 },
+        "pillars": { "type": "array", "items": { "$ref": "#/definitions/calibrationPillar" } },
+        "moments": { "type": "array", "items": { "$ref": "#/definitions/calibrationMoment" } }
+      }
+    },
+    "calibrationPillar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pillar", "selfReport", "scan"],
+      "properties": {
+        "pillar": { "$ref": "#/definitions/pillar" },
+        "selfReport": { "type": "integer", "minimum": 0 },
+        "scan": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "calibrationMoment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["questionId", "teardownIds", "found"],
+      "properties": {
+        "questionId": { "type": "string" },
+        "teardownIds": { "type": "array", "items": { "type": "string", "pattern": "^TD-\\d+$" } },
+        "found": { "type": "array", "items": { "type": "string", "pattern": "^TD-\\d+$" } }
+      }
+    },
+    "readiness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "conditions"],
+      "properties": {
+        "status": { "enum": ["go", "conditional", "no-go"] },
+        "conditions": { "type": "array", "items": { "type": "string" } },
+        "notes": {
+          "description": "Informational coverage notes — never blockers.",
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "agentProvenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signals", "agentLogFiles"],
+      "properties": {
+        "signals": {
+          "type": "array",
+          "description": "Official AI-coding tool markers (config files + git commit trailers).",
+          "items": { "type": "string" }
+        },
+        "agentLogFiles": {
+          "type": "array",
+          "description": "Repo-relative paths of custom agent-workflow log files named in ruleParams.agentLogPatterns.",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "severity": { "enum": ["critical", "high", "medium", "low"] },
+    "pillar": { "enum": ["security", "runtime", "architecture", "qa"] },
+    "tier": { "enum": ["green", "amber", "red"] }
+  }
+}

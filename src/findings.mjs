@@ -6,42 +6,61 @@
  * @fileoverview Finding dedup + deterministic ordering.
  *
  * Multiple providers can flag the same problem (Semgrep and Bandit both flag
- * `subprocess`). Dedup collapses these into one finding — same teardown id +
- * file + line, or the same dependency — keeping the highest severity and
- * unioning CVE ids, per the design doc's "precision over volume" requirement.
+ * `subprocess`). Dedup collapses these into one finding, keeping the highest
+ * severity and unioning CVE ids, per the design doc's "precision over volume"
+ * requirement.
+ *
+ * WP0 identity contract (WP0-A01): dedup is keyed by the AUTHORITATIVE
+ * normalized finding identity (`src/identity.mjs`), whose canonical tuple
+ * includes the diagnostic message — distinct propositions NEVER collapse,
+ * even when kind, rule, file, line, column and title coincide. Legitimate
+ * merges preserve the contributing `observationIds` and provider attribution
+ * (`corroboratedBy`). The provisional fingerprint is NOT used as a dedupe
+ * key. Digest collisions are detected and keep BOTH records — evidence is
+ * never silently lost.
  */
 import { severityRank } from './scoring.mjs';
+import {
+  IDENTITY_SEPARATOR,
+  assignFindingIdentity,
+  canonicalFindingTuple,
+  deriveObservationIdentity,
+  sha256,
+} from './identity.mjs';
 
 /** @typedef {import('./types.mjs').Finding} Finding */
 /** @typedef {import('./types.mjs').Pillar} Pillar */
 
 /**
- * Build a stable dedup key for a finding.
- * - teardown: collapse the same TD on the same file:line.
- * - dependency: collapse the same package+ecosystem (CVEs merge).
- * - hygiene: collapse the same title on the same file:line.
+ * The contributing observation id(s) of a finding — its own when unmerged,
+ * the full provenance set after legitimate merges (never derived from a
+ * fingerprint, never dropped on merge).
  * @param {Finding} finding
- * @returns {string}
+ * @returns {string[]}
  */
-export function dedupeKey(finding) {
-  switch (finding.kind) {
-    case 'dependency':
-      return `dep:${finding.dependency?.package ?? finding.title}:${finding.dependency?.ecosystem ?? ''}`;
-    case 'teardown':
-      return `td:${finding.teardownId ?? finding.source.ruleId}:${finding.file}:${finding.line ?? ''}`;
-    case 'hygiene':
-    default:
-      return `hy:${finding.file}:${finding.line ?? ''}:${finding.title}`;
+function observationIdsOf(finding) {
+  const own = finding.observationId ?? deriveObservationIdentity(finding);
+  if (finding.observationIds && finding.observationIds.length > 0) {
+    const set = new Set(finding.observationIds);
+    set.add(own);
+    return [...set].sort();
   }
+  return [own];
 }
 
 /**
  * Merge `incoming` into `existing` (highest severity wins; CVE ids union;
- * cross-provider agreement recorded in `corroboratedBy`).
+ * cross-provider agreement recorded in `corroboratedBy`; contributing
+ * observation identities preserved — WP0-A01).
  * @param {Finding} existing
  * @param {Finding} incoming
  */
 function mergeInto(existing, incoming) {
+  // Preserve contributing observation identities + provider attribution.
+  const ids = new Set(observationIdsOf(existing));
+  for (const id of observationIdsOf(incoming)) ids.add(id);
+  existing.observationIds = [...ids].sort();
+
   if (existing.source?.provider !== incoming.source?.provider) {
     const others = new Set(existing.corroboratedBy ?? []);
     others.add(incoming.source?.provider ?? 'unknown');
@@ -122,24 +141,54 @@ function secretCorrelationKey(finding) {
 }
 
 /**
- * Dedupe findings (stable, first-wins with merging).
+ * Dedupe findings on the AUTHORITATIVE normalized finding identity (WP0-A01).
+ * Stable, first-wins with merging.
+ *
+ * Collision contract: an identical digest with a DIFFERENT canonical tuple
+ * keeps BOTH records — the colliding record receives a deterministic
+ * disambiguated key derived from its own tuple, and `onCollision` is invoked
+ * so the caller can record the normalization note. Evidence is never
+ * silently lost, and a collision is never merely warned away (WP0-A01).
+ *
  * @param {Finding[]} findings
+ * @param {{ hashFn?: (input: string) => string; onCollision?: (primary: Finding, colliding: Finding) => void }} [options] -
+ *   `hashFn` is injectable for the synthetic collision-path fixture;
+ *   `onCollision` reports each detected collision.
  * @returns {Finding[]}
  */
-export function dedupeFindings(findings) {
-  /** @type {Map<string, Finding>} */
+export function dedupeFindings(findings, options = {}) {
+  const hashFn = options.hashFn ?? sha256;
+  /** @type {Map<string, { key: string; tuple: string; finding: Finding }>} */
   const byKey = new Map();
   /** @type {Finding[]} */
   const order = [];
   for (const finding of findings) {
-    const key = dedupeKey(finding);
-    const existing = byKey.get(key);
-    if (existing) {
-      mergeInto(existing, finding);
-    } else {
-      byKey.set(key, finding);
-      order.push(finding);
+    const tuple = canonicalFindingTuple(finding).join(IDENTITY_SEPARATOR);
+    const digest = hashFn(tuple);
+    const entry = byKey.get(digest);
+    let key = digest;
+    if (entry) {
+      if (entry.tuple === tuple) {
+        // Exact duplicate (identical canonical identity inputs) — merge.
+        mergeInto(entry.finding, finding);
+        continue;
+      }
+      // Digest collision on distinct tuples: keep BOTH records. The
+      // disambiguated key is deterministic (derived from the colliding
+      // tuple), so a third duplicate of the colliding record still merges.
+      key = `${digest}${IDENTITY_SEPARATOR}collision${IDENTITY_SEPARATOR}${hashFn(`collision${IDENTITY_SEPARATOR}${tuple}`)}`;
+      options.onCollision?.(entry.finding, finding);
+      const collidingEntry = byKey.get(key);
+      if (collidingEntry && collidingEntry.tuple === tuple) {
+        // Duplicate of the previously colliding record — merge with it.
+        mergeInto(collidingEntry.finding, finding);
+        continue;
+      }
     }
+    assignFindingIdentity(finding, hashFn);
+    finding.findingIdentity = key;
+    byKey.set(key, { key, tuple, finding });
+    order.push(finding);
   }
   return order;
 }

@@ -50,7 +50,9 @@
 /**
  * A single scan finding in the shared `peek-report.json` shape.
  * @typedef {Object} Finding
- * @property {string} id — stable, unique finding id.
+ * @property {string} id — LEGACY public finding id (D-WP0-1: retained for
+ *   compatibility; provider-generated ids may collide — NOT the authoritative
+ *   unique finding identity).
  * @property {FindingKind} kind — teardown | dependency | hygiene.
  * @property {string} file — repo-relative path of the offending file.
  * @property {number | null} line — 1-based line number (null when N/A).
@@ -73,6 +75,18 @@
  * @property {import('./assessment.mjs').Assessment} [assessment] - A0 shared
  *   contract: disposition, remediation mode, confidence, artifact role and the
  *   recorded rationale (additive to the report schema).
+ * @property {string | null} [observationId] - WP0 provider observation identity
+ *   (pre-dedupe SHA-256; assigned by the engine before normalization; null on
+ *   reports that predate the identity contract).
+ * @property {string[] | null} [observationIds] - WP0 contributing observation
+ *   identities; the full provenance set after legitimate merges (null when
+ *   absent from historical reports).
+ * @property {string | null} [fingerprint] - WP0 best-effort cross-revision
+ *   fingerprint; LOCATION-DEPENDENT and explicitly NOT an authoritative dedupe
+ *   key (documented limitation).
+ * @property {string | null} [findingIdentity] - WP0 AUTHORITATIVE normalized
+ *   finding identity (the dedupe key) — the unique identity new consumers must
+ *   use (null on reports that predate the identity contract).
  */
 
 /**

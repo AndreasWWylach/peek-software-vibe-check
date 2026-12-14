@@ -18,7 +18,7 @@
 /** @typedef {import('../types.mjs').ProviderExecution} ProviderExecution */
 
 import { paint } from '../color.mjs';
-import { executionRecord } from '../assessment.mjs';
+import { executionRecord, normalizeExecution } from '../assessment.mjs';
 
 /**
  * Run every registered provider that is both installed and applicable.
@@ -65,10 +65,14 @@ export async function runProviders(providers, config, ctx) {
       // Providers may return a bare findings array (legacy) or a record with
       // counts for the A5 execution telemetry. A record may also DECLARE a
       // non-completed execution status (missing prerequisite, unsupported
-      // context, partial analysis): the registry must honor it — a provider
-      // that did not execute must never be recorded as completing with zero
-      // findings (REG-006/023).
-      const record = Array.isArray(result) ? null : /** @type {{ findings?: Finding[]; status?: import('../assessment.mjs').ProviderExecution['status']; reason?: string; limitations?: string[]; counts?: { eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null } }} */ (/** @type {unknown} */ (result));
+      // context, partial analysis) or execution DIMENSIONS (completeness,
+      // semantic context, effective analyzer identity — WP0-R05): the registry
+      // must honor them — a provider that did not execute must never be
+      // recorded as completing with zero findings (REG-006/023), and a
+      // contradictory declaration (completed-* with truncated output) is
+      // normalized into an unambiguous effective state by `normalizeExecution`
+      // (WP0-A02).
+      const record = Array.isArray(result) ? null : /** @type {{ findings?: Finding[]; status?: import('../assessment.mjs').ProviderExecution['status']; reason?: string; limitations?: string[]; counts?: { eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null }; completeness?: import('../assessment.mjs').OutputCompleteness; semanticContext?: import('../assessment.mjs').SemanticContext; effectiveIdentity?: import('../assessment.mjs').EffectiveIdentity }} */ (/** @type {unknown} */ (result));
       const found = Array.isArray(result) ? result : (record?.findings ?? []);
       const counts = record?.counts ?? null;
       findings.push(...found);
@@ -91,28 +95,38 @@ export async function runProviders(providers, config, ctx) {
           });
         }
         executions.push(
-          executionRecord(provider.id, declared, {
-            matches: found.length,
-            counts: counts ?? undefined,
-            limitations,
-          }),
+          normalizeExecution(
+            executionRecord(provider.id, declared, {
+              matches: found.length,
+              counts: counts ?? undefined,
+              limitations,
+              completeness: record?.completeness,
+              semanticContext: record?.semanticContext,
+              effectiveIdentity: record?.effectiveIdentity,
+            }),
+          ),
         );
         ctx.log(paint('90', `  ${declared}${limitations.length > 0 ? ` — ${limitations[0]}` : ''}`));
         continue;
       }
 
       executions.push(
-        executionRecord(provider.id, found.length > 0 ? 'completed-with-findings' : 'completed-without-findings', {
-          matches: found.length,
-          counts: counts ?? undefined,
-        }),
+        normalizeExecution(
+          executionRecord(provider.id, found.length > 0 ? 'completed-with-findings' : 'completed-without-findings', {
+            matches: found.length,
+            counts: counts ?? undefined,
+            completeness: record?.completeness,
+            semanticContext: record?.semanticContext,
+            effectiveIdentity: record?.effectiveIdentity,
+          }),
+        ),
       );
       // Positive counts stand out (yellow); zero is calm (dim).
       ctx.log(paint(found.length > 0 ? '33' : '90', `  ${found.length} finding(s)`));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       skipped.push({ id: provider.id, reason: 'error', detail: message });
-      executions.push(executionRecord(provider.id, 'failed', { limitations: [message] }));
+      executions.push(normalizeExecution(executionRecord(provider.id, 'failed', { limitations: [message] })));
       ctx.log(paint('31', `  error: ${message}`));
     }
   }

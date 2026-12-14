@@ -12,7 +12,6 @@
 import { resolve } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.mjs';
 import { runProviders } from './providers/registry.mjs';
 import { paint } from './color.mjs';
@@ -44,12 +43,14 @@ import { detectAgentProvenance } from './agent-provenance.mjs';
 import { renderFixPrompts } from './fix-prompts.mjs';
 import { parseFixClaims, verifyFixClaims } from './claim-check.mjs';
 import { corroborateFindings, dedupeFindings, sortFindings } from './findings.mjs';
+import { assignFindingIdentities, assignObservationIdentities } from './identity.mjs';
 import { assessFindings, applyDockerContext, applySourceContext } from './assessment.mjs';
 import { computeScores, MAX_TOTAL_SCORE, summarizeDependencies } from './scoring.mjs';
 import { computeCalibration } from './calibration.mjs';
 import { computeReadiness } from './readiness.mjs';
 import { listTeardowns } from './catalog.mjs';
 import { renderMarkdown } from './report.mjs';
+import { REPORT_SCHEMA_V2_PATH } from './report-reader.mjs';
 import { createValidator, loadSchema, validate } from './schema-loader.mjs';
 import { ENGINE_NAME, ENGINE_VERSION, readCommit } from './version.mjs';
 
@@ -57,8 +58,10 @@ import { ENGINE_NAME, ENGINE_VERSION, readCommit } from './version.mjs';
 /** @typedef {import('./types.mjs').RunContext} RunContext */
 /** @typedef {import('./types.mjs').DisabledCheck} DisabledCheck */
 
-/** Absolute path to the published report schema (used for the output self-check). */
-const REPORT_SCHEMA_PATH = fileURLToPath(new URL('../schema/peek-report.schema.json', import.meta.url));
+/** Absolute path to the published report schema (used for the output self-check).
+ *  The engine emits schema v2 (foundation contracts); the v1 schema remains
+ *  preserved for historical archives and version-aware consumers. */
+const REPORT_SCHEMA_PATH = REPORT_SCHEMA_V2_PATH;
 
 /**
  * True when a `ci`-provider advisory with the given ruleId is present.
@@ -147,6 +150,10 @@ export async function run(configPath, options) {
     config,
     ctx,
   );
+  // WP0 identity contract: every provider diagnostic receives its observation
+  // identity BEFORE normalization (dedupe/corroboration), so legitimate merges
+  // can preserve the contributing `observationIds`.
+  for (const finding of findings) assignObservationIdentities(finding);
   // Cross-tool corroboration first (gitleaks ↔ trivy secret overlap), then
   // dedup (dependency CVE merge records corroboration too), then sort.
   const sorted = sortFindings(dedupeFindings(corroborateFindings(findings)));
@@ -187,7 +194,7 @@ export async function run(configPath, options) {
       const verified = verifyFixClaims(sorted, config.enabledRules, claims);
       const contradicted = verified.filter((claim) => claim.status === 'contradicted');
       for (const claim of contradicted) {
-        sorted.push({
+        const synthesized = {
           id: `claims:contradicted:${claim.teardownId}:${claim.file ?? '?'}`,
           kind: 'hygiene',
           file: claim.file ?? agentProvenance.agentLogFiles[0],
@@ -202,7 +209,12 @@ export async function run(configPath, options) {
           source: { provider: 'claims', ruleId: 'contradicted-fix-claim' },
           dependency: null,
           advisory: true,
-        });
+        };
+        // Engine-synthesized findings enter the same identity contract:
+        // identities are assigned here (they bypass provider-level
+        // observation assignment).
+        assignFindingIdentities(/** @type {import('./types.mjs').Finding} */ (synthesized));
+        sorted.push(/** @type {import('./types.mjs').Finding} */ (synthesized));
       }
       claimCrossCheck = {
         total: verified.length,
@@ -277,7 +289,7 @@ export async function run(configPath, options) {
   });
 
   const report = /** @type {Report} */ ({
-    schemaVersion: 1,
+    schemaVersion: 2,
     engine: { name: ENGINE_NAME, version: ENGINE_VERSION, commit: readCommit() },
     generatedAt: new Date().toISOString(),
     riskScore: { total, max, tier, riskPercentage },

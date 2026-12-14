@@ -12,11 +12,12 @@
  *   vibe-check --help
  */
 import { resolve } from 'node:path';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { writeFile, mkdir } from 'node:fs/promises';
 import { run } from '../src/run.mjs';
 import { probeUrl } from '../src/probe.mjs';
 import { doctor, runOnboarding } from '../src/onboarding.mjs';
 import { renderFixPrompts } from '../src/fix-prompts.mjs';
+import { readReportFile } from '../src/report-reader.mjs';
 import { ENGINE_NAME, ENGINE_VERSION } from '../src/version.mjs';
 
 const HELP = `peek.software vibe-check — open-source, local deep-scan engine for peek.software
@@ -207,7 +208,11 @@ async function main() {
 
   if (parsed.command === 'fix-prompts') {
     const reportPath = resolve(process.cwd(), parsed.report);
-    const report = JSON.parse(await readFile(reportPath, 'utf8'));
+    // Version-aware reader (WP0-R03): accepts schema v1 (historical archives)
+    // and v2 (current) reports; v2-only fields on v1 inputs surface as
+    // UNKNOWN, never fabricated. The report must validate against ITS OWN
+    // preserved schema.
+    const report = await readReportFile(reportPath);
     const { markdown, count } = renderFixPrompts(report);
     const outDir = parsed.out ? resolve(process.cwd(), parsed.out) : resolve(reportPath, '..');
     await mkdir(outDir, { recursive: true });
