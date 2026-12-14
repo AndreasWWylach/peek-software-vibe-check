@@ -115,6 +115,7 @@ export async function runProviders(providers, config, ctx) {
           executionRecord(provider.id, found.length > 0 ? 'completed-with-findings' : 'completed-without-findings', {
             matches: found.length,
             counts: counts ?? undefined,
+            limitations: declaredLimitations(record),
             completeness: record?.completeness,
             semanticContext: record?.semanticContext,
             effectiveIdentity: record?.effectiveIdentity,
@@ -132,4 +133,24 @@ export async function runProviders(providers, config, ctx) {
   }
 
   return { findings, skipped, executions };
+}
+
+/**
+ * Declared limitations from a provider result record (WP0-F05): preserved
+ * across BOTH completed and non-completed execution paths — meaningful
+ * semantic-context limitations survive into the persisted execution record.
+ * @param {{ reason?: string; limitations?: string[] } | null} record
+ * @returns {string[] | undefined} normalized limitation notes (undefined when none).
+ */
+function declaredLimitations(record) {
+  if (!record) return undefined;
+  /** @type {string[]} */
+  const limitations = [];
+  if (typeof record.reason === 'string' && record.reason.length > 0) {
+    limitations.push(record.reason);
+  }
+  for (const item of record.limitations ?? []) {
+    if (typeof item === 'string' && item.length > 0) limitations.push(item);
+  }
+  return limitations.length > 0 ? limitations : undefined;
 }

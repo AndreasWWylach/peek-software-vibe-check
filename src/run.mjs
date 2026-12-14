@@ -43,7 +43,7 @@ import { detectAgentProvenance } from './agent-provenance.mjs';
 import { renderFixPrompts } from './fix-prompts.mjs';
 import { parseFixClaims, verifyFixClaims } from './claim-check.mjs';
 import { corroborateFindings, dedupeFindings, sortFindings } from './findings.mjs';
-import { assignFindingIdentities, assignObservationIdentities } from './identity.mjs';
+import { assignFindingIdentities, assignObservationIdentities, verifyDistinctObservationIdentities } from './identity.mjs';
 import { assessFindings, applyDockerContext, applySourceContext } from './assessment.mjs';
 import { computeScores, MAX_TOTAL_SCORE, summarizeDependencies } from './scoring.mjs';
 import { computeCalibration } from './calibration.mjs';
@@ -152,8 +152,11 @@ export async function run(configPath, options) {
   );
   // WP0 identity contract: every provider diagnostic receives its observation
   // identity BEFORE normalization (dedupe/corroboration), so legitimate merges
-  // can preserve the contributing `observationIds`.
+  // can preserve the contributing `observationIds`. Distinct observations must
+  // never share an observationId — a digest collision on distinct tuples FAILS
+  // normalization explicitly (WP0-F02).
   for (const finding of findings) assignObservationIdentities(finding);
+  verifyDistinctObservationIdentities(findings);
   // Cross-tool corroboration first (gitleaks ↔ trivy secret overlap), then
   // dedup (dependency CVE merge records corroboration too), then sort.
   const sorted = sortFindings(dedupeFindings(corroborateFindings(findings)));

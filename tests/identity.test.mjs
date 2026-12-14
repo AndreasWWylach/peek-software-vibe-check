@@ -3,11 +3,13 @@
 
 // @ts-check
 /**
- * @fileoverview WP0 identity-contract fixtures (FND-02, WP0-R01/R02, WP0-A01):
- * distinct diagnostics survive observation AND finding normalization, exact
- * duplicates merge with preserved provenance, the fingerprint is never a
- * dedupe key, digest collisions never silently lose evidence, and identity
- * derivation is deterministic and permutation-invariant.
+ * @fileoverview WP0 identity-contract fixtures (FND-02, WP0-R01/R02, WP0-A01,
+ * WP0-F01, WP0-F02): distinct diagnostics survive observation AND finding
+ * normalization, exact duplicates merge with preserved provenance, the
+ * fingerprint is never a dedupe key, digest collisions between distinct
+ * tuples FAIL normalization explicitly, the canonical tuple serializer is
+ * unambiguous and applied uniformly, and identity derivation is
+ * deterministic and permutation-invariant.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,10 +17,16 @@ import { corroborateFindings, dedupeFindings } from '../src/findings.mjs';
 import {
   IDENTITY_SEPARATOR,
   assignFindingIdentities,
+  assignObservationIdentities,
+  canonicalFingerprintTuple,
+  canonicalFindingTuple,
+  canonicalObservationTuple,
   canonicalPart,
   deriveFindingIdentity,
   deriveFingerprint,
   deriveObservationIdentity,
+  serializeTuple,
+  verifyDistinctObservationIdentities,
 } from '../src/identity.mjs';
 
 /** @typedef {import('../src/types.mjs').Finding} Finding */
@@ -124,7 +132,7 @@ test('corroboration merge (gitleaks + trivy secret) preserves observation proven
       ...overrides,
     });
   const gitleaks = secret({ source: { provider: 'gitleaks', ruleId: 'aws-access-token' } });
-  const trivy = secret({ source: { provider: 'trivy', ruleId: 'secret' } });
+  const trivy = secret({ source: { provider: 'trivy', ruleId: 'aws-access-token' } });
   assignFindingIdentities(gitleaks);
   assignFindingIdentities(trivy);
   const merged = dedupeFindings(corroborateFindings([gitleaks, trivy]));
@@ -175,48 +183,119 @@ test('identity derivation is deterministic and order-independent', () => {
   );
 });
 
-test('synthetic collision path: identical digests on distinct tuples keep BOTH records (never silently lost)', () => {
+test('synthetic collision path: identical digests on distinct tuples FAIL normalization explicitly (no silent loss)', () => {
   /** Constant hasher — forces digest collisions between distinct tuples. */
   const constantHash = () => 'c0ffee'.padEnd(64, '0');
   const a = finding({ file: 'src/a.ts', message: 'diagnostic A' });
   const b = finding({ file: 'src/b.ts', message: 'diagnostic B' });
-  /** @type {Array<[Finding, Finding]>} */
-  const collisions = [];
-  const onCollision = (/** @type {Finding} */ primary, /** @type {Finding} */ colliding) =>
-    collisions.push([primary, colliding]);
+  const c = finding({ file: 'src/c.ts', message: 'diagnostic C' });
 
-  const forward = dedupeFindings([a, b], { hashFn: constantHash, onCollision });
-  assert.equal(forward.length, 2, 'both distinct records survive the collision');
-  assert.equal(collisions.length, 1, 'the collision was detected and reported');
-  assert.equal(
-    deriveFindingIdentity(a, constantHash),
-    deriveFindingIdentity(b, constantHash),
-    'primary digests collide as forced',
-  );
-  const keys = new Set(forward.map((f) => f.findingIdentity));
-  assert.equal(keys.size, 2, 'disambiguated keys keep the records distinct');
-
-  // Permutation invariance of the RECORD SET under collision.
-  const reverse = dedupeFindings([b, a], { hashFn: constantHash });
-  assert.equal(reverse.length, 2);
-  assert.deepEqual(
-    forward.map((f) => f.message).sort(),
-    reverse.map((f) => f.message).sort(),
+  // Two distinct colliding tuples: explicit failure with both tuples named.
+  assert.throws(
+    () => dedupeFindings([a, b], { hashFn: constantHash }),
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /collision between distinct canonical finding tuples/i);
+      assert.match(err.message, /diagnostic A/);
+      assert.match(err.message, /diagnostic B/);
+      return true;
+    },
+    'collision must fail normalization with the colliding evidence in the error',
   );
 
-  // A third duplicate of either record still merges with its twin (exact
-  // duplicate semantics under the disambiguated key).
-  const dup = dedupeFindings([a, b, { ...a, severity: 'critical' }], { hashFn: constantHash });
-  assert.equal(dup.length, 2);
-  const aRecord = dup.find((f) => f.message === 'diagnostic A');
-  assert.equal(aRecord?.severity, 'critical', 'duplicate merged into the disambiguated record (max severity wins)');
+  // Three or more distinct colliding tuples fail identically.
+  assert.throws(() => dedupeFindings([a, b, c], { hashFn: constantHash }), /collision between distinct canonical finding tuples/i);
 
-  // A duplicate of the COLLIDING record (the one stored under the
-  // disambiguated key) must also merge, never replace its twin.
-  const dupB = dedupeFindings([a, b, { ...b, severity: 'critical' }], { hashFn: constantHash });
-  assert.equal(dupB.length, 2, 'the colliding record is not duplicated by its own duplicate');
-  const bRecord = dupB.find((f) => f.message === 'diagnostic B');
-  assert.equal(bRecord?.severity, 'critical', 'colliding duplicate merged into its record');
+  // Permutation invariance of the failure: every order fails, never silently
+  // drops or mis-merges a record.
+  assert.throws(() => dedupeFindings([b, a], { hashFn: constantHash }), /collision/i);
+  assert.throws(() => dedupeFindings([c, a, b], { hashFn: constantHash }), /collision/i);
+});
+
+test('collision path is exercised through the production normalization code (no optional callback)', () => {
+  const constantHash = () => 'c0ffee'.padEnd(64, '0');
+  const a = finding({ file: 'x.ts', message: 'A' });
+  const b = finding({ file: 'y.ts', message: 'B' });
+  // dedupeFindings' DEFAULT path (no options other than the injectable
+  // hasher) is the production code — the collision check lives in the
+  // function body, not in a test-only hook.
+  assert.throws(() => dedupeFindings([a, b], { hashFn: constantHash }));
+  // Duplicates of identical tuples still merge under a constant hasher
+  // (exact-duplicate semantics remain well-defined).
+  const dup = dedupeFindings([a, { ...a, severity: 'critical' }], { hashFn: constantHash });
+  assert.equal(dup.length, 1);
+  assert.equal(dup[0].severity, 'critical');
+});
+
+test('observation identities are verified on distinct tuples sharing a digest (explicit failure)', () => {
+  const constantHash = () => 'c0ffee'.padEnd(64, '0');
+  const a = finding({ file: 'x.ts', message: 'A' });
+  const b = finding({ file: 'y.ts', message: 'B' });
+  assignObservationIdentities(a, constantHash);
+  assignObservationIdentities(b, constantHash);
+  assert.equal(a.observationId, b.observationId, 'constant hasher forces the digest collision');
+  assert.throws(
+    () => verifyDistinctObservationIdentities([a, b], constantHash),
+    /Observation identity collision between distinct canonical tuples/i,
+    'distinct observations sharing an observationId must fail normalization',
+  );
+  // Exact duplicates legitimately share one observation identity — no failure.
+  assert.doesNotThrow(() => verifyDistinctObservationIdentities([a, { ...a }], constantHash));
+});
+
+test('WP0-F01 adversarial serialization: distinct tuples that aliased under delimiter-joining are distinguished by the production serializer', () => {
+  // Two genuinely distinct observations whose raw (unencoded) tuple parts
+  // alias under a naive delimiter join:
+  //   A: provider 'a', ruleId 'b', file 'c<NUL>x'
+  //   B: provider 'a', ruleId 'b<NUL>c', file 'x'
+  // Both naive joins equal 'observation<NUL>a<NUL>b<NUL>c<NUL>x<NUL>"1"<NUL>null<NUL>d'.
+  const a = finding({ source: { provider: 'a', ruleId: 'b' }, file: `c${IDENTITY_SEPARATOR}x`, message: 'd' });
+  const b = finding({ source: { provider: 'a', ruleId: `b${IDENTITY_SEPARATOR}c` }, file: 'x', message: 'd' });
+
+  // Demonstrate the original defect: naive joining of unencoded parts aliases.
+  /** @param {string[]} parts */
+  const naiveJoin = (parts) => parts.join(IDENTITY_SEPARATOR);
+  const naiveA = naiveJoin(['observation', 'a', 'b', `c${IDENTITY_SEPARATOR}x`, 'null', 'null', 'd']);
+  const naiveB = naiveJoin(['observation', 'a', `b${IDENTITY_SEPARATOR}c`, 'x', 'null', 'null', 'd']);
+  assert.equal(naiveA, naiveB, 'fixture precondition: the two tuples alias under the previous delimiter-joining implementation');
+
+  // The production identity derivation must distinguish them (F01 fix).
+  assert.notEqual(
+    deriveObservationIdentity(a),
+    deriveObservationIdentity(b),
+    'production serializer distinguishes tuples that the old joining aliased',
+  );
+  assert.notEqual(
+    deriveFindingIdentity(a),
+    deriveFindingIdentity(b),
+    'finding identity uses the same unambiguous serializer',
+  );
+});
+
+test('the shared canonical tuple serializer is applied to observation, finding and fingerprint tuples', () => {
+  const crafted = finding({
+    source: { provider: `p${IDENTITY_SEPARATOR}q`, ruleId: `r${IDENTITY_SEPARATOR}s` },
+    file: `f${IDENTITY_SEPARATOR}g.ts`,
+    message: `m${IDENTITY_SEPARATOR}n`,
+    title: `t${IDENTITY_SEPARATOR}u`,
+  });
+  for (const [name, parts] of /** @type {Array<[string, Array<string | number | null>]>} */ ([
+    ['observation', canonicalObservationTuple(crafted)],
+    ['finding', canonicalFindingTuple(crafted)],
+    ['fingerprint', canonicalFingerprintTuple(crafted)],
+  ])) {
+    const serialized = serializeTuple(parts);
+    const segments = serialized.split(IDENTITY_SEPARATOR);
+    assert.equal(segments.length, parts.length, `${name}: raw NUL appears only as separator`);
+    for (let i = 0; i < segments.length; i++) {
+      assert.deepEqual(JSON.parse(segments[i]), parts[i] ?? null, `${name}: part ${i} round-trips through JSON encoding`);
+    }
+  }
+  // A crafted finding is identity-stable: identical inputs derive identical ids.
+  const same = JSON.parse(JSON.stringify(crafted));
+  assert.equal(deriveObservationIdentity(crafted), deriveObservationIdentity(same));
+  assert.equal(deriveFindingIdentity(crafted), deriveFindingIdentity(same));
+  assert.equal(deriveFingerprint(crafted), deriveFingerprint(same));
 });
 
 test('fingerprint is location-dependent (documented limitation, not claimed stable across movement)', () => {

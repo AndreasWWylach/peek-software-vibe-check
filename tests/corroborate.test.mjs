@@ -21,7 +21,10 @@ function make(provider, ruleId, file, line, kind = 'hygiene') {
     severity: kind === 'teardown' ? 'critical' : 'medium',
     pillar: 'security',
     teardownId: kind === 'teardown' ? 'TD-016' : null,
-    title: `${provider} secret at ${file}:${line}`,
+    // Production shapes carry the credential class in the title
+    // (gitleaks: `Hardcoded secret (${ruleId})`) — the class is the
+    // distinguishing proposition at the same location.
+    title: `${provider} secret (${ruleId}) at ${file}:${line}`,
     message: null,
     fixSummary: null,
     source: { provider, ruleId },
@@ -30,9 +33,9 @@ function make(provider, ruleId, file, line, kind = 'hygiene') {
   };
 }
 
-test('corroborateFindings collapses gitleaks + trivy secret overlap, recording corroboration', () => {
-  const gitleaks = make('gitleaks', 'generic-api-key', 'src/config.js', 11, 'teardown');
-  const trivy = make('trivy', 'stripe-secret-token', 'src/config.js', 11, 'hygiene');
+test('corroborateFindings collapses gitleaks + trivy secret overlap when the credential class matches, recording corroboration', () => {
+  const gitleaks = make('gitleaks', 'aws-access-token', 'src/config.js', 11, 'teardown');
+  const trivy = make('trivy', 'aws-access-token', 'src/config.js', 11, 'hygiene');
 
   const result = corroborateFindings([gitleaks, trivy]);
   assert.equal(result.length, 1);
@@ -42,9 +45,62 @@ test('corroborateFindings collapses gitleaks + trivy secret overlap, recording c
   assert.equal(result[0].severity, 'critical');
 });
 
+test('WP0-F03: shared file+line alone is NOT sufficient equivalence — distinct credential classes on the same line stay separate', () => {
+  const gitleaks = make('gitleaks', 'aws-access-token', 'src/config.js', 11, 'teardown');
+  const trivy = make('trivy', 'github-pat', 'src/config.js', 11, 'hygiene');
+
+  const result = corroborateFindings([gitleaks, trivy]);
+  assert.equal(result.length, 2, 'distinct credential observations at the same location must not collapse pre-dedupe');
+  assert.equal(result[0].source.provider, 'gitleaks');
+  assert.equal(result[1].source.provider, 'trivy');
+});
+
+test('WP0-F03: a missing credential class provides no equivalence evidence — findings stay separate', () => {
+  const gitleaks = make('gitleaks', 'aws-access-token', 'src/config.js', 11, 'teardown');
+  const trivy = make('trivy', '', 'src/config.js', 11, 'hygiene');
+  const result = corroborateFindings([gitleaks, trivy]);
+  assert.equal(result.length, 2);
+});
+
+test('WP0-F03 pipeline: corroborate + dedupe keep distinct same-line credentials separate and merge matching classes with provenance', () => {
+  const awsGitleaks = make('gitleaks', 'aws-access-token', 'src/config.js', 11, 'teardown');
+  const awsTrivy = make('trivy', 'aws-access-token', 'src/config.js', 11, 'hygiene');
+  const patTrivy = make('trivy', 'github-pat', 'src/config.js', 11, 'hygiene');
+  const patGitleaks = make('gitleaks', 'github-pat', 'src/config.js', 11, 'teardown');
+
+  const pipeline = dedupeFindings(corroborateFindings([awsGitleaks, awsTrivy, patTrivy, patGitleaks]));
+  assert.equal(pipeline.length, 2, 'two credential classes → two normalized findings');
+  const aws = pipeline.find((f) => f.teardownId === 'TD-016' && f.source.ruleId === 'aws-access-token');
+  const pat = pipeline.find((f) => f.source.ruleId === 'github-pat');
+  assert.ok(aws && pat, 'both credential classes survive as separate findings');
+  assert.equal(aws?.observationIds?.length, 2, 'legitimate corroboration preserves both observations');
+  assert.equal(pat?.observationIds?.length, 2);
+  assert.deepEqual(aws?.corroboratedBy, ['trivy']);
+});
+
+test('WP0-F03 pipeline: permutation invariance of authoritative identities and provenance', () => {
+  const awsGitleaks = make('gitleaks', 'aws-access-token', 'src/config.js', 11, 'teardown');
+  const awsTrivy = make('trivy', 'aws-access-token', 'src/config.js', 11, 'hygiene');
+  const patTrivy = make('trivy', 'github-pat', 'src/config.js', 11, 'hygiene');
+  const patGitleaks = make('gitleaks', 'github-pat', 'src/config.js', 11, 'teardown');
+
+  const forward = dedupeFindings(corroborateFindings([awsGitleaks, awsTrivy, patTrivy, patGitleaks]));
+  const reverse = dedupeFindings(corroborateFindings([patGitleaks, patTrivy, awsTrivy, awsGitleaks]));
+  assert.deepEqual(
+    forward.map((f) => f.findingIdentity).sort(),
+    reverse.map((f) => f.findingIdentity).sort(),
+    'authoritative finding identities are permutation-invariant',
+  );
+  assert.deepEqual(
+    forward.map((f) => (f.observationIds ?? []).sort()).sort(),
+    reverse.map((f) => (f.observationIds ?? []).sort()).sort(),
+    'observation provenance is permutation-invariant',
+  );
+});
+
 test('corroborateFindings keeps different-line secrets separate', () => {
   const a = make('gitleaks', 'generic-api-key', 'src/config.js', 11, 'teardown');
-  const b = make('trivy', 'stripe-secret-token', 'src/config.js', 22, 'hygiene');
+  const b = make('trivy', 'generic-api-key', 'src/config.js', 22, 'hygiene');
   assert.equal(corroborateFindings([a, b]).length, 2);
 });
 

@@ -17,6 +17,14 @@
  *   - unknown context stays explicitly unknown (confidence 'unknown').
  *   - every disposition carries a `rationale` — suppression without a
  *     recorded reason is forbidden by contract.
+ *
+ * WP0-F04 legacy-behavior note: `confirmed` on teardown/hygiene/dependency
+ * findings now means confirmation of the BOUNDED proposition the evidence
+ * establishes ('pattern-matched' / 'component-affected') — observation-level
+ * confirmation, NOT defect-level confirmation of exposure, exploitability,
+ * authorization failure or deployment. Semantic refinement of propositions
+ * and historical-cohort dispositions remains with the owning packages
+ * (WP3…); WP0 does not resolve them.
  */
 import { isAbsolute, join } from 'node:path';
 import { readLine } from './secretClassify.mjs';
@@ -84,29 +92,38 @@ export const UNKNOWN_EVIDENCE = Object.freeze({
 });
 
 /**
- * WP0-A03 confirmation contract: does the available evidence justify the
- * `confirmed` disposition?
+ * WP0-A03 / WP0-F04 proposition-aware confirmation contract: does the
+ * available evidence justify the `confirmed` disposition FOR THE PROPOSITION
+ * IT SUPPORTS?
  *
- * - A HEURISTIC alone never confirms a defect.
- * - CATALOG knowledge alone is not evidence that this application exhibits a
- *   defect.
- * - CORROBORATION alone (merge-level agreement) is not an origin: it supports
- *   the proposition actually established by the contributing observations,
- *   never a stronger one (exposure, exploitability, authorization failure,
- *   production relevance).
- * - `pattern-match` and `advisory-database` evidence are application-level
- *   (a provider matched THIS code / THIS installed component) and may confirm
- *   the bounded proposition they establish.
+ * Confirmation is proposition-specific. Distinguish:
+ * - Confirming an OBSERVATION (the pattern/component proposition actually
+ *   established) from confirming the DEFECT asserted by stronger claims
+ *   (exposure, exploitability, authorization failure, deployment,
+ *   reachability, production relevance).
+ * - `pattern-match` evidence confirms the bounded proposition
+ *   `pattern-matched` — it never automatically confirms a stronger one.
+ * - `advisory-database` evidence confirms the bounded proposition
+ *   `component-affected` — it never establishes deployment, reachability or
+ *   exploitability.
+ * - HEURISTIC, CATALOG and CORROBORATION origins never confirm alone;
+ *   corroboration supports the proposition actually established by the
+ *   contributing observations, never a stronger one.
  * - `unknown` (missing historical evidence) never confirms.
  *
+ * Confirming a stronger proposition requires application-level supporting
+ * evidence beyond these origins; establishing such evidence is the owning
+ * packages' work (WP3…), not WP0.
+ *
  * @param {Evidence} evidence
- * @returns {boolean} true when `confirmed` is justified by this evidence alone.
+ * @returns {boolean} true when `confirmed` is justified for this proposition.
  */
 export function canConfirm(evidence) {
   switch (evidence.origin) {
     case 'pattern-match':
+      return evidence.proposition === 'pattern-matched';
     case 'advisory-database':
-      return true;
+      return evidence.proposition === 'component-affected';
     case 'heuristic':
     case 'catalog':
     case 'corroboration':
@@ -125,9 +142,13 @@ export function canConfirm(evidence) {
 export function confirmationRule(evidence) {
   switch (evidence.origin) {
     case 'pattern-match':
-      return 'Application-level pattern match: a provider matched the pattern in this code — confirms the pattern proposition, not exposure or exploitability.';
+      return evidence.proposition === 'pattern-matched'
+        ? 'Application-level pattern match: a provider matched the pattern in this code — confirms the pattern proposition, not exposure or exploitability.'
+        : `Pattern-match evidence supports the proposition '${evidence.proposition}' — pattern matching alone does not justify confirming a proposition stronger than 'pattern-matched'.`;
     case 'advisory-database':
-      return 'Advisory-database match for an installed component — confirms the component is affected, not that it is deployed or reachable.';
+      return evidence.proposition === 'component-affected'
+        ? 'Advisory-database match for an installed component — confirms the component is affected, not that it is deployed or reachable.'
+        : `Advisory evidence supports the proposition '${evidence.proposition}' — advisory data alone does not justify confirming deployment, reachability or exploitability.`;
     case 'heuristic':
       return 'Heuristic inference without application-level supporting evidence — cannot reach confirmed.';
     case 'catalog':
@@ -137,6 +158,39 @@ export function confirmationRule(evidence) {
     default:
       return 'Evidence origin unknown (predates the evidence contract) — cannot reach confirmed.';
   }
+}
+
+/**
+ * The single production disposition decision for evidence-gated findings:
+ * `confirmed` only when `canConfirm(evidence)` holds for the proposition the
+ * evidence actually supports; otherwise `suspected` with `investigate` mode
+ * and a rationale that records the transition rule (WP0-F04: the confirmation
+ * contract is part of the assessment DECISION PATH, not an isolated helper).
+ *
+ * @param {Evidence} evidence
+ * @param {{ artifactRole: ArtifactRole; confidence: Confidence; confirmedRationale: string }} options —
+ *   the assessment fields to use when confirmation is justified.
+ * @returns {Assessment}
+ */
+export function resolveDisposition(evidence, options) {
+  if (canConfirm(evidence)) {
+    return {
+      disposition: 'confirmed',
+      mode: DEFAULT_MODE_FOR_DISPOSITION.confirmed,
+      confidence: options.confidence,
+      artifactRole: options.artifactRole,
+      rationale: options.confirmedRationale,
+      evidence,
+    };
+  }
+  return {
+    disposition: 'suspected',
+    mode: 'investigate',
+    confidence: options.confidence === 'high' ? 'medium' : options.confidence,
+    artifactRole: options.artifactRole,
+    rationale: `Evidence (origin ${evidence.origin}, proposition ${evidence.proposition}) does not justify confirmation — ${confirmationRule(evidence)}`,
+    evidence,
+  };
 }
 
 /**
@@ -227,19 +281,21 @@ export function assessFinding(finding) {
   // production-deployed or reachable — the role stays UNKNOWN, never assumed.
   const dependencyRole = finding.kind === 'dependency' ? 'unknown' : artifactRole;
 
-  return {
-    disposition: 'confirmed',
-    mode: DEFAULT_MODE_FOR_DISPOSITION.confirmed,
-    confidence,
+  // WP0-F04: the proposition-aware confirmation contract governs the general
+  // confirmed fallback through the SAME production decision path. Today's
+  // derived evidence propositions are bounded (`pattern-matched` /
+  // `component-affected`), so they remain confirmable — legacy behavior is
+  // preserved; the contract rejects stronger propositions should any arise.
+  return resolveDisposition(evidence, {
     artifactRole: dependencyRole,
-    rationale:
+    confidence,
+    confirmedRationale:
       finding.kind === 'dependency'
         ? 'Advisory-database match for an installed component. Deployment role (production/build/test/tooling) and reachability are NOT established — recorded as unknown.'
         : finding.kind === 'teardown'
           ? 'Curated teardown rule matched the pattern at the reported location.'
           : 'Provider rule matched the pattern at the reported location.',
-    evidence,
-  };
+  });
 }
 
 /**

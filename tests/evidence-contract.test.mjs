@@ -21,6 +21,7 @@ import {
   canConfirm,
   confirmationRule,
   evidenceFor,
+  resolveDisposition,
 } from '../src/assessment.mjs';
 
 /** @typedef {import('../src/types.mjs').Finding} Finding */
@@ -146,7 +147,7 @@ test('corroboration supports the established proposition — it never strengthen
     id: 'ev:2',
     kind: 'hygiene',
     teardownId: null,
-    source: { provider: 'trivy', ruleId: 'secret' },
+    source: { provider: 'trivy', ruleId: 'aws-access-token' },
   });
   assignFindingIdentities(gitleaks);
   assignFindingIdentities(trivy);
@@ -185,6 +186,69 @@ test('every pipeline assessment carries a structured evidence record', () => {
     assert.ok(['pattern-match', 'advisory-database', 'heuristic', 'catalog', 'corroboration', 'unknown'].includes(assessment.evidence.origin));
     assert.ok(['established', 'inferred', 'unknown'].includes(assessment.evidence.trustBoundary));
   }
+});
+
+test('transition contract: pattern-match evidence does NOT confirm a proposition stronger than pattern-matched', () => {
+  assert.equal(canConfirm(evidence({ origin: 'pattern-match', proposition: 'defect-demonstrated' })), false);
+  assert.equal(canConfirm(evidence({ origin: 'pattern-match', proposition: 'exposure-established' })), false);
+  assert.match(confirmationRule(evidence({ origin: 'pattern-match', proposition: 'defect-demonstrated' })), /stronger than 'pattern-matched'/i);
+});
+
+test('transition contract: advisory evidence does NOT establish deployment, reachability or exploitability', () => {
+  assert.equal(canConfirm(evidence({ origin: 'advisory-database', proposition: 'deployment-affected' })), false);
+  assert.equal(canConfirm(evidence({ origin: 'advisory-database', proposition: 'exploitable' })), false);
+  assert.match(confirmationRule(evidence({ origin: 'advisory-database', proposition: 'deployment-affected' })), /deployment, reachability or exploitability/i);
+});
+
+test('decision path: resolveDisposition confirms ONLY the proposition the evidence supports', () => {
+  const confirmed = resolveDisposition(evidence({ origin: 'pattern-match', proposition: 'pattern-matched' }), {
+    artifactRole: 'production',
+    confidence: 'high',
+    confirmedRationale: 'application-level pattern match',
+  });
+  assert.equal(confirmed.disposition, 'confirmed');
+  assert.equal(confirmed.mode, 'fix');
+
+  const notConfirmed = resolveDisposition(evidence({ origin: 'pattern-match', proposition: 'defect-demonstrated' }), {
+    artifactRole: 'production',
+    confidence: 'high',
+    confirmedRationale: 'x',
+  });
+  assert.equal(notConfirmed.disposition, 'suspected');
+  assert.equal(notConfirmed.mode, 'investigate');
+  assert.match(notConfirmed.rationale, /does not justify confirmation/i);
+  assert.match(notConfirmed.rationale, /defect-demonstrated/, 'the rejected proposition is named in the recorded rationale');
+});
+
+test('decision path: assessFinding routes through the proposition-aware confirmation contract (production integration)', () => {
+  // Sufficient application-level evidence (a provider matched THIS code) with
+  // the bounded proposition 'pattern-matched' justifies confirmation — the
+  // exact assessFinding → resolveDisposition → canConfirm chain.
+  const teardown = assessFinding(finding({ kind: 'teardown', teardownId: 'TD-033' }));
+  assert.equal(teardown.disposition, 'confirmed');
+  assert.equal(teardown.evidence?.proposition, 'pattern-matched');
+
+  const dependency = assessFinding(
+    finding({
+      kind: 'dependency',
+      dependency: { package: 'left-pad', version: '1.0.0', ecosystem: 'npm', cveIds: ['CVE-2020-0001'] },
+    }),
+  );
+  assert.equal(dependency.disposition, 'confirmed');
+  assert.equal(dependency.evidence?.proposition, 'component-affected');
+
+  // The heuristic class is rejected by the SAME decision path.
+  const heuristic = assessFinding(
+    finding({ kind: 'teardown', teardownId: 'TD-017', source: { provider: 'tests', ruleId: 'no-assertions' } }),
+  );
+  assert.equal(heuristic.disposition, 'suspected');
+});
+
+test('legacy behavior boundary: confirmed teardown findings confirm the BOUNDED proposition, not a defect-level claim', () => {
+  const assessment = assessFinding(finding({ kind: 'teardown', teardownId: 'TD-008', severity: 'critical' }));
+  assert.equal(assessment.disposition, 'confirmed');
+  assert.equal(assessment.evidence?.proposition, 'pattern-matched', 'observation-level confirmation only — semantic refinement (exposure/authorization) remains WP3');
+  assert.match(assessment.evidence?.limitations[0] ?? '', /does not by itself establish/i);
 });
 
 test('evidenceFor: the tests-provider heuristic reports its limitation, never claims the tests are fake', () => {

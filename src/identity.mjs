@@ -85,10 +85,24 @@ export function sha256(input) {
 }
 
 /**
+ * Canonicalize one tuple: EVERY part is JSON-encoded via `canonicalPart`
+ * before joining with `IDENTITY_SEPARATOR` (WP0-F01: one unambiguous typed
+ * canonical tuple serializer, applied consistently to observation identities,
+ * finding identities, fingerprints and collision comparisons).
+ * @param {Array<string | number | null>} parts — the canonical (already normalized) tuple parts.
+ * @returns {string} the unambiguous serialized tuple.
+ */
+export function canonicalTuple(parts) {
+  return parts.map(canonicalPart).join(IDENTITY_SEPARATOR);
+}
+
+/**
  * The canonical observation tuple — the exact ordered identity inputs for one
- * provider diagnostic (WP0-R02 §3.1).
+ * provider diagnostic (WP0-R02 §3.1). All parts are JSON-encoded: a raw NUL
+ * can only ever appear as a separator, so distinct tuples can never serialize
+ * to the same input before hashing.
  * @param {Finding} finding
- * @returns {string[]}
+ * @returns {Array<string | number | null>}
  */
 export function canonicalObservationTuple(finding) {
   return [
@@ -96,8 +110,8 @@ export function canonicalObservationTuple(finding) {
     finding.source.provider,
     finding.source.ruleId ?? '',
     normalizePath(finding.file),
-    canonicalPart(finding.line ?? null),
-    canonicalPart(finding.column ?? null),
+    finding.line ?? null,
+    finding.column ?? null,
     normalizeText(finding.message ?? ''),
   ];
 }
@@ -108,7 +122,7 @@ export function canonicalObservationTuple(finding) {
  * addendum WP0-A01: distinct propositions must not collapse even when kind,
  * rule, file, line, column and title coincide.
  * @param {Finding} finding
- * @returns {string[]}
+ * @returns {Array<string | number | null>}
  */
 export function canonicalFindingTuple(finding) {
   if (finding.kind === 'dependency') {
@@ -127,8 +141,8 @@ export function canonicalFindingTuple(finding) {
     finding.kind,
     idKey,
     normalizePath(finding.file),
-    canonicalPart(finding.line ?? null),
-    canonicalPart(finding.column ?? null),
+    finding.line ?? null,
+    finding.column ?? null,
     normalizeText(finding.title),
     normalizeText(finding.message ?? ''),
   ];
@@ -137,16 +151,25 @@ export function canonicalFindingTuple(finding) {
 /**
  * The canonical fingerprint tuple — LOCATION-DEPENDENT by contract.
  * @param {Finding} finding
- * @returns {string[]}
+ * @returns {Array<string | number | null>}
  */
 export function canonicalFingerprintTuple(finding) {
   return [
     'fingerprint',
     normalizePath(finding.file),
-    canonicalPart(finding.line ?? null),
-    canonicalPart(finding.column ?? null),
+    finding.line ?? null,
+    finding.column ?? null,
     normalizeText(finding.title),
   ];
+}
+
+/**
+ * Serialize a canonical tuple for hashing or collision comparison.
+ * @param {Array<string | number | null>} parts
+ * @returns {string}
+ */
+export function serializeTuple(parts) {
+  return canonicalTuple(parts);
 }
 
 /**
@@ -158,7 +181,7 @@ export function canonicalFingerprintTuple(finding) {
  * @returns {string}
  */
 export function deriveObservationIdentity(finding, hashFn = sha256) {
-  return hashFn(canonicalObservationTuple(finding).join(IDENTITY_SEPARATOR));
+  return hashFn(serializeTuple(canonicalObservationTuple(finding)));
 }
 
 /**
@@ -168,7 +191,7 @@ export function deriveObservationIdentity(finding, hashFn = sha256) {
  * @returns {string}
  */
 export function deriveFindingIdentity(finding, hashFn = sha256) {
-  return hashFn(canonicalFindingTuple(finding).join(IDENTITY_SEPARATOR));
+  return hashFn(serializeTuple(canonicalFindingTuple(finding)));
 }
 
 /**
@@ -180,7 +203,7 @@ export function deriveFindingIdentity(finding, hashFn = sha256) {
  * @returns {string}
  */
 export function deriveFingerprint(finding, hashFn = sha256) {
-  return hashFn(canonicalFingerprintTuple(finding).join(IDENTITY_SEPARATOR));
+  return hashFn(serializeTuple(canonicalFingerprintTuple(finding)));
 }
 
 /**
@@ -219,4 +242,33 @@ export function assignFindingIdentities(finding, hashFn = sha256) {
   assignObservationIdentities(finding, hashFn);
   assignFindingIdentity(finding, hashFn);
   return finding;
+}
+/**
+ * WP0-F02 collision verification for OBSERVATION identities: two distinct
+ * canonical observation tuples must never share an observationId. Exact
+ * duplicate observations (identical tuples) legitimately share one id;
+ * anything else sharing a digest is a collision and normalization FAILS
+ * explicitly — evidence is never silently lost (WP0-A01).
+ *
+ * Runs on the actual production path (`src/run.mjs` after observation
+ * identity assignment).
+ * @param {Finding[]} findings
+ * @param {(input: string) => string} [hashFn] - injectable for collision fixtures.
+ * @returns {void}
+ */
+export function verifyDistinctObservationIdentities(findings, hashFn = sha256) {
+  /** @type {Map<string, string>} */
+  const byId = new Map();
+  for (const finding of findings) {
+    const tuple = serializeTuple(canonicalObservationTuple(finding));
+    const id = deriveObservationIdentity(finding, hashFn);
+    const prior = byId.get(id);
+    if (prior !== undefined && prior !== tuple) {
+      throw new Error(
+        `Observation identity collision between distinct canonical tuples — normalization aborted rather than silently losing evidence (WP0-A01).\n` +
+          `  observationId: ${id}\n  tuple A: ${prior}\n  tuple B: ${tuple}`,
+      );
+    }
+    byId.set(id, tuple);
+  }
 }

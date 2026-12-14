@@ -16,15 +16,15 @@
  * even when kind, rule, file, line, column and title coincide. Legitimate
  * merges preserve the contributing `observationIds` and provider attribution
  * (`corroboratedBy`). The provisional fingerprint is NOT used as a dedupe
- * key. Digest collisions are detected and keep BOTH records — evidence is
- * never silently lost.
+ * key. Digest collisions between distinct tuples FAIL normalization
+ * explicitly — evidence is never silently lost (WP0-F02).
  */
 import { severityRank } from './scoring.mjs';
 import {
-  IDENTITY_SEPARATOR,
   assignFindingIdentity,
   canonicalFindingTuple,
   deriveObservationIdentity,
+  serializeTuple,
   sha256,
 } from './identity.mjs';
 
@@ -98,8 +98,19 @@ function mergeInto(existing, incoming) {
 
 /**
  * Correlate overlapping findings across providers BEFORE dedup: when gitleaks
- * and trivy both flag the same secret at the same file:line, collapse them into
- * one finding annotated with `corroboratedBy` (cross-tool confirmation).
+ * and trivy both flag the same credential CLASS at the same file:line,
+ * collapse them into one finding annotated with `corroboratedBy`
+ * (cross-tool confirmation).
+ *
+ * WP0-F03: shared file+line alone is NOT sufficient equivalence — the
+ * correlation key additionally requires the same credential class (provider
+ * rule identity, normalized).
+ *
+ * WP0-F02/F03 permutation invariance: the merged record's PRIMARY (and thus
+ * its authoritative finding identity and provenance) is chosen by a
+ * deterministic canonical rule — curated teardown evidence outranks advisory
+ * hygiene corroboration; ties resolve lexicographically on the canonical
+ * tuple — so the result does not depend on input order.
  *
  * Dependency (CVE) overlap is handled by `dedupeFindings` instead — trivy and
  * osv-scanner findings for the same package+ecosystem already merge there.
@@ -107,7 +118,7 @@ function mergeInto(existing, incoming) {
  * @returns {Finding[]} findings with secret overlaps collapsed.
  */
 export function corroborateFindings(findings) {
-  /** @type {Map<string, Finding>} */
+  /** @type {Map<string, number>} */
   const byKey = new Map();
   /** @type {Finding[]} */
   const out = [];
@@ -117,77 +128,119 @@ export function corroborateFindings(findings) {
       out.push(finding);
       continue;
     }
-    const existing = byKey.get(key);
-    if (existing && existing.source?.provider !== finding.source?.provider) {
+    const existingIndex = byKey.get(key);
+    if (existingIndex === undefined) {
+      byKey.set(key, out.length);
+      out.push(finding);
+      continue;
+    }
+    const existing = out[existingIndex];
+    if (existing.source?.provider === finding.source?.provider) {
+      // Same provider, same class, same location: not a cross-provider
+      // corroboration — dedup handles exact duplicates later.
+      out.push(finding);
+      continue;
+    }
+    const primary = canonicalPrimary(existing, finding);
+    if (primary === existing) {
       mergeInto(existing, finding);
     } else {
-      byKey.set(key, finding);
-      out.push(finding);
+      mergeInto(finding, existing);
+      out[existingIndex] = finding;
     }
   }
   return out;
 }
 
 /**
+ * Deterministic canonical primary for a corroboration merge (permutation
+ * invariance): curated teardown evidence outranks advisory hygiene
+ * corroboration; ties resolve lexicographically on the serialized canonical
+ * finding tuple.
+ * @param {Finding} a
+ * @param {Finding} b
+ * @returns {Finding}
+ */
+function canonicalPrimary(a, b) {
+  /** @param {Finding} f */
+  const rank = (f) => (f.kind === 'teardown' ? 0 : f.kind === 'hygiene' ? 1 : 2);
+  const byKind = rank(a) - rank(b);
+  if (byKind !== 0) return byKind < 0 ? a : b;
+  const tupleA = serializeTuple(canonicalFindingTuple(a));
+  const tupleB = serializeTuple(canonicalFindingTuple(b));
+  return tupleA <= tupleB ? a : b;
+}
+
+/**
  * The cross-provider correlation key for a secret finding (null when N/A).
+ *
+ * WP0-F03 (pre-dedupe equivalence integrity): shared file+line alone is NOT
+ * sufficient equivalence evidence for merging distinct credential
+ * observations. The key additionally requires the same credential CLASS (the
+ * provider rule identity, normalized) — gitleaks and trivy use the same
+ * rule-id vocabulary (e.g. `aws-access-token`), so two providers flagging the
+ * same credential class at the same location corroborate; distinct
+ * credential observations on the same line remain separate findings.
+ *
+ * Without a credential class, no sufficient equivalence evidence exists and
+ * the finding stays uncorrelated (conservative).
+ *
  * @param {Finding} finding
  * @returns {string | null}
  */
 function secretCorrelationKey(finding) {
   const provider = finding.source?.provider;
-  if (provider === 'gitleaks') return `secret:${finding.file}:${finding.line ?? 0}`;
-  if (provider === 'trivy' && finding.kind === 'hygiene') return `secret:${finding.file}:${finding.line ?? 0}`;
-  return null;
+  if (provider !== 'gitleaks' && !(provider === 'trivy' && finding.kind === 'hygiene')) return null;
+  const secretClass = String(finding.source?.ruleId ?? '').trim().toLowerCase();
+  if (!secretClass) return null;
+  return `secret:${finding.file}:${finding.line ?? 0}:${secretClass}`;
 }
 
 /**
  * Dedupe findings on the AUTHORITATIVE normalized finding identity (WP0-A01).
  * Stable, first-wins with merging.
  *
- * Collision contract: an identical digest with a DIFFERENT canonical tuple
- * keeps BOTH records — the colliding record receives a deterministic
- * disambiguated key derived from its own tuple, and `onCollision` is invoked
- * so the caller can record the normalization note. Evidence is never
- * silently lost, and a collision is never merely warned away (WP0-A01).
+ * Collision contract (WP0-F02): an identical digest with a DIFFERENT canonical
+ * tuple FAILS normalization explicitly — no disambiguation, no silent loss,
+ * no duplicate authoritative identities, no incorrect duplicate resolution.
+ * With the real SHA-256 hash this cannot occur in practice; the injectable
+ * `hashFn` lets the contract fixture force the path and assert the failure
+ * (including that three or more distinct colliding tuples fail the same way
+ * under any input permutation). Explicit failure is deterministic and
+ * permutation-invariant by construction. No collision-impossibility claim is
+ * made.
  *
  * @param {Finding[]} findings
- * @param {{ hashFn?: (input: string) => string; onCollision?: (primary: Finding, colliding: Finding) => void }} [options] -
- *   `hashFn` is injectable for the synthetic collision-path fixture;
- *   `onCollision` reports each detected collision.
+ * @param {{ hashFn?: (input: string) => string }} [options] - `hashFn` is
+ *   injectable for the synthetic collision-path fixture.
  * @returns {Finding[]}
  */
 export function dedupeFindings(findings, options = {}) {
   const hashFn = options.hashFn ?? sha256;
-  /** @type {Map<string, { key: string; tuple: string; finding: Finding }>} */
+  /** @type {Map<string, { tuple: string; finding: Finding }>} */
   const byKey = new Map();
   /** @type {Finding[]} */
   const order = [];
   for (const finding of findings) {
-    const tuple = canonicalFindingTuple(finding).join(IDENTITY_SEPARATOR);
+    const tuple = serializeTuple(canonicalFindingTuple(finding));
     const digest = hashFn(tuple);
     const entry = byKey.get(digest);
-    let key = digest;
     if (entry) {
       if (entry.tuple === tuple) {
         // Exact duplicate (identical canonical identity inputs) — merge.
         mergeInto(entry.finding, finding);
         continue;
       }
-      // Digest collision on distinct tuples: keep BOTH records. The
-      // disambiguated key is deterministic (derived from the colliding
-      // tuple), so a third duplicate of the colliding record still merges.
-      key = `${digest}${IDENTITY_SEPARATOR}collision${IDENTITY_SEPARATOR}${hashFn(`collision${IDENTITY_SEPARATOR}${tuple}`)}`;
-      options.onCollision?.(entry.finding, finding);
-      const collidingEntry = byKey.get(key);
-      if (collidingEntry && collidingEntry.tuple === tuple) {
-        // Duplicate of the previously colliding record — merge with it.
-        mergeInto(collidingEntry.finding, finding);
-        continue;
-      }
+      // Digest collision on distinct tuples: FAIL normalization explicitly.
+      // Evidence is never silently lost, and no record is ever assigned an
+      // identity that collides with a distinct record's identity (WP0-A01).
+      throw new Error(
+        `Identity digest collision between distinct canonical finding tuples — normalization aborted rather than silently losing evidence (WP0-A01).\n` +
+          `  digest: ${digest}\n  tuple A: ${entry.tuple}\n  tuple B: ${tuple}`,
+      );
     }
     assignFindingIdentity(finding, hashFn);
-    finding.findingIdentity = key;
-    byKey.set(key, { key, tuple, finding });
+    byKey.set(digest, { tuple, finding });
     order.push(finding);
   }
   return order;

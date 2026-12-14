@@ -172,3 +172,61 @@ test('default execution records carry the unknown-identity placeholder and decla
   assert.deepEqual(record.effectiveIdentity, { binary: null, version: null, provenance: 'unknown' });
   assert.equal(record.normalizationNote, null);
 });
+
+test('WP0-F05 registry fixture: completed execution preserves declared limitations and semantic-context dimensions', async () => {
+  const provider = {
+    id: 'fake',
+    name: 'Fake',
+    available: () => Promise.resolve(true),
+    applicable: () => true,
+    run: async () => ({
+      findings: [{
+        id: 'f:1',
+        kind: /** @type {const} */ ('hygiene'),
+        file: 'a.ts',
+        line: 1,
+        column: null,
+        severity: /** @type {const} */ ('low'),
+        pillar: /** @type {const} */ ('qa'),
+        teardownId: null,
+        title: 'x',
+        message: null,
+        fixSummary: null,
+        source: { provider: 'fake', ruleId: 'x' },
+        dependency: null,
+      }],
+      status: /** @type {const} */ ('completed-with-findings'),
+      limitations: ['framework configuration not resolved — semantic context incomplete'],
+      semanticContext: /** @type {const} */ ('incomplete'),
+      completeness: /** @type {const} */ ('complete'),
+    }),
+  };
+  const config = {
+    version: 1,
+    engine: '>=0.1.0',
+    targets: ['src/'],
+    exclude: [],
+    languages: ['typescript'],
+    enabledRules: [],
+    ruleParams: {},
+    scoring: { weights: { security: 1, runtime: 1, architecture: 1, qa: 1 } },
+    quiz: undefined,
+  };
+  const ctx = {
+    repoRoot: '/repo',
+    targets: ['/repo/src'],
+    stack: {},
+    log: () => {},
+    noteDisabled: () => {},
+    noteNotVerifiable: () => {},
+  };
+  const { executions } = await runProviders([/** @type {any} */ (provider)], /** @type {any} */ (config), /** @type {any} */ (ctx));
+  assert.equal(executions.length, 1);
+  const record = executions[0];
+  assert.equal(record.status, 'completed-with-findings', 'completeness complete → status not downgraded');
+  assert.equal(record.declaredStatus, 'completed-with-findings');
+  assert.equal(record.completeness, 'complete');
+  assert.equal(record.semanticContext, 'incomplete', 'semantic-context inadequacy is visible on a completed run');
+  assert.deepEqual(record.limitations, ['framework configuration not resolved — semantic context incomplete'], 'limitations survive into the persisted execution record (F05)');
+  assert.equal(record.normalizationNote, null);
+});
