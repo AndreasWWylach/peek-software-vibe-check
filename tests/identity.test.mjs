@@ -127,6 +127,7 @@ test('corroboration merge (gitleaks + trivy secret) preserves observation proven
       kind: 'hygiene',
       file: 'src/config.ts',
       line: 7,
+      column: 4, // occurrence-level start-position evidence (WP0-F03)
       title: 'Detected secret',
       message: 'aws_secret_access_key',
       ...overrides,

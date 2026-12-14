@@ -260,8 +260,8 @@
       "required": ["origin", "proposition", "trustBoundary", "limitations"],
       "properties": {
         "origin": {
-          "enum": ["pattern-match", "catalog", "advisory-database", "heuristic", "corroboration", "unknown"],
-          "description": "Where the evidence came from. 'unknown' marks records that predate the evidence contract — never fabricated. Heuristic/catalog/corroboration alone cannot justify 'confirmed' (WP0-A03)."
+          "enum": ["pattern-match", "catalog", "advisory-database", "heuristic", "corroboration", "application-evidence", "unknown"],
+          "description": "Where the evidence came from. 'unknown' marks records that predate the evidence contract — never fabricated. Heuristic/catalog/corroboration alone cannot justify 'confirmed' (WP0-A03); 'application-evidence' (direct application-level supporting evidence) is the only origin that justifies defect-level confirmation of a stronger proposition (WP0-F04)."
         },
         "proposition": {
           "type": "string",

@@ -138,6 +138,7 @@ test('corroboration supports the established proposition — it never strengthen
     teardownId: 'TD-016',
     file: 'src/config.ts',
     line: 7,
+    column: 4, // occurrence-level start-position evidence (WP0-F03)
     title: 'Detected secret',
     message: 'aws_secret_access_key',
     source: { provider: 'gitleaks', ruleId: 'aws-access-token' },
@@ -183,7 +184,7 @@ test('every pipeline assessment carries a structured evidence record', () => {
   ]) {
     const assessment = assessFinding(sample);
     assert.ok(assessment.evidence, 'evidence record present');
-    assert.ok(['pattern-match', 'advisory-database', 'heuristic', 'catalog', 'corroboration', 'unknown'].includes(assessment.evidence.origin));
+    assert.ok(['pattern-match', 'advisory-database', 'heuristic', 'catalog', 'corroboration', 'application-evidence', 'unknown'].includes(assessment.evidence.origin));
     assert.ok(['established', 'inferred', 'unknown'].includes(assessment.evidence.trustBoundary));
   }
 });
@@ -244,11 +245,42 @@ test('decision path: assessFinding routes through the proposition-aware confirma
   assert.equal(heuristic.disposition, 'suspected');
 });
 
-test('legacy behavior boundary: confirmed teardown findings confirm the BOUNDED proposition, not a defect-level claim', () => {
+test('legacy behavior boundary: disposition semantics are preserved; the evidence proposition scopes the confirmed claim', () => {
   const assessment = assessFinding(finding({ kind: 'teardown', teardownId: 'TD-008', severity: 'critical' }));
+  // The disposition contract keeps its established meaning (Phase B):
+  // confirmed + fix for a provider-verified teardown match.
   assert.equal(assessment.disposition, 'confirmed');
-  assert.equal(assessment.evidence?.proposition, 'pattern-matched', 'observation-level confirmation only — semantic refinement (exposure/authorization) remains WP3');
+  assert.equal(assessment.mode, 'fix');
+  // The EVIDENCE scopes exactly which claim was confirmed — the bounded
+  // pattern proposition, never exposure/exploitability/authorization
+  // (semantic refinement of stronger propositions remains WP3 work).
+  assert.equal(assessment.evidence?.proposition, 'pattern-matched');
   assert.match(assessment.evidence?.limitations[0] ?? '', /does not by itself establish/i);
+});
+
+test('WP0-F04 decision path: application-evidence justifies defect-level confirmation; pattern matching alone does not', () => {
+  // Defect-level confirmation requires the application-evidence origin with a
+  // defect-level proposition — sufficient application-level evidence DOES
+  // confirm the defect (contract capability; assignment is WP3 refinement).
+  const defectConfirmed = resolveDisposition(evidence({ origin: 'application-evidence', proposition: 'defect-demonstrated' }), {
+    artifactRole: 'production',
+    confidence: 'high',
+    confirmedRationale: 'direct application-level evidence establishes the defect',
+  });
+  assert.equal(defectConfirmed.disposition, 'confirmed');
+  assert.equal(defectConfirmed.mode, 'fix');
+  assert.equal(canConfirm(evidence({ origin: 'application-evidence', proposition: 'defect-demonstrated' })), true);
+
+  // Pattern-match evidence with the SAME strong proposition cannot confirm it
+  // (unsupported transition from observation confirmation to defect-level).
+  assert.equal(canConfirm(evidence({ origin: 'pattern-match', proposition: 'defect-demonstrated' })), false);
+  const notConfirmed = resolveDisposition(evidence({ origin: 'pattern-match', proposition: 'defect-demonstrated' }), {
+    artifactRole: 'production',
+    confidence: 'high',
+    confirmedRationale: 'x',
+  });
+  assert.equal(notConfirmed.disposition, 'suspected');
+  assert.equal(notConfirmed.mode, 'investigate');
 });
 
 test('evidenceFor: the tests-provider heuristic reports its limitation, never claims the tests are fake', () => {

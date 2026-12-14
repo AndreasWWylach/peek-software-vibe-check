@@ -97,14 +97,21 @@ function mergeInto(existing, incoming) {
 }
 
 /**
- * Correlate overlapping findings across providers BEFORE dedup: when gitleaks
- * and trivy both flag the same credential CLASS at the same file:line,
- * collapse them into one finding annotated with `corroboratedBy`
- * (cross-tool confirmation).
+ * Correlate overlapping findings across providers BEFORE dedup.
  *
- * WP0-F03: shared file+line alone is NOT sufficient equivalence — the
- * correlation key additionally requires the same credential class (provider
- * rule identity, normalized).
+ * WP0-F03 (occurrence-level equivalence): a cross-provider secret merge is a
+ * destructive normalization — it requires OCCURRENCE-level equivalence
+ * evidence. `secretOccurrenceKey` demands the same file, line AND column
+ * (start-position evidence) plus the same credential class. Missing
+ * coordinates NEVER establish equivalence; without them, observations are
+ * conservatively retained as separate findings.
+ *
+ * Reporting implication (documented): current provider observations carry no
+ * column coordinates, so cross-provider secret merges do not occur in
+ * production today — gitleaks and trivy secret observations at the same
+ * location remain separate findings. The contract accepts coordinates when
+ * providers supply them (WP1), enabling legitimate corroboration without
+ * further contract changes.
  *
  * WP0-F02/F03 permutation invariance: the merged record's PRIMARY (and thus
  * its authoritative finding identity and provenance) is chosen by a
@@ -115,7 +122,7 @@ function mergeInto(existing, incoming) {
  * Dependency (CVE) overlap is handled by `dedupeFindings` instead — trivy and
  * osv-scanner findings for the same package+ecosystem already merge there.
  * @param {Finding[]} findings
- * @returns {Finding[]} findings with secret overlaps collapsed.
+ * @returns {Finding[]} findings with occurrence-equivalent secret overlaps collapsed.
  */
 export function corroborateFindings(findings) {
   /** @type {Map<string, number>} */
@@ -123,7 +130,7 @@ export function corroborateFindings(findings) {
   /** @type {Finding[]} */
   const out = [];
   for (const finding of findings) {
-    const key = secretCorrelationKey(finding);
+    const key = secretOccurrenceKey(finding);
     if (!key) {
       out.push(finding);
       continue;
@@ -134,13 +141,11 @@ export function corroborateFindings(findings) {
       out.push(finding);
       continue;
     }
+    // Occurrence-equivalent observation: merge into the deterministic
+    // canonical primary regardless of provider order (identical-provider
+    // duplicates of one occurrence legitimately collapse too — exact
+    // occurrence equivalence evidence exists).
     const existing = out[existingIndex];
-    if (existing.source?.provider === finding.source?.provider) {
-      // Same provider, same class, same location: not a cross-provider
-      // corroboration — dedup handles exact duplicates later.
-      out.push(finding);
-      continue;
-    }
     const primary = canonicalPrimary(existing, finding);
     if (primary === existing) {
       mergeInto(existing, finding);
@@ -172,28 +177,36 @@ function canonicalPrimary(a, b) {
 }
 
 /**
- * The cross-provider correlation key for a secret finding (null when N/A).
+ * The occurrence-level equivalence key for a secret finding (null when no
+ * sufficient equivalence evidence exists).
  *
- * WP0-F03 (pre-dedupe equivalence integrity): shared file+line alone is NOT
- * sufficient equivalence evidence for merging distinct credential
- * observations. The key additionally requires the same credential CLASS (the
- * provider rule identity, normalized) — gitleaks and trivy use the same
- * rule-id vocabulary (e.g. `aws-access-token`), so two providers flagging the
- * same credential class at the same location corroborate; distinct
- * credential observations on the same line remain separate findings.
+ * WP0-F03 (occurrence-level equivalence, principal review of 665d3b2):
+ * credential class and source line alone are INSUFFICIENT — two distinct
+ * credentials of the same class can exist on the same line. Equivalence
+ * requires start-position evidence: the same normalized credential CLASS at
+ * the same file, line AND column. MISSING COORDINATES never establish
+ * equivalence (conservative non-merging).
  *
- * Without a credential class, no sufficient equivalence evidence exists and
- * the finding stays uncorrelated (conservative).
+ * The raw credential value is never read, compared or persisted — only the
+ * provider rule identity (credential class) and source coordinates.
+ *
+ * Current providers emit no column coordinates, so production scans keep
+ * cross-provider secret observations separate today; providers supplying
+ * columns (WP1) enable legitimate corroboration without contract changes.
  *
  * @param {Finding} finding
  * @returns {string | null}
  */
-function secretCorrelationKey(finding) {
+function secretOccurrenceKey(finding) {
   const provider = finding.source?.provider;
   if (provider !== 'gitleaks' && !(provider === 'trivy' && finding.kind === 'hygiene')) return null;
   const secretClass = String(finding.source?.ruleId ?? '').trim().toLowerCase();
   if (!secretClass) return null;
-  return `secret:${finding.file}:${finding.line ?? 0}:${secretClass}`;
+  // Start-position evidence: all coordinates must be present and positive.
+  if (typeof finding.line !== 'number' || finding.line < 1) return null;
+  if (typeof finding.column !== 'number' || finding.column < 1) return null;
+  if (!finding.file) return null;
+  return `secret:${finding.file}:${finding.line}:${finding.column}:${secretClass}`;
 }
 
 /**

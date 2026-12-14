@@ -18,13 +18,23 @@
  *   - every disposition carries a `rationale` — suppression without a
  *     recorded reason is forbidden by contract.
  *
- * WP0-F04 legacy-behavior note: `confirmed` on teardown/hygiene/dependency
- * findings now means confirmation of the BOUNDED proposition the evidence
- * establishes ('pattern-matched' / 'component-affected') — observation-level
- * confirmation, NOT defect-level confirmation of exposure, exploitability,
- * authorization failure or deployment. Semantic refinement of propositions
- * and historical-cohort dispositions remains with the owning packages
- * (WP3…); WP0 does not resolve them.
+ * WP0-F04 confirmation semantics: the disposition contract keeps its
+ * established meaning — `confirmed` means the finding's disposition-class
+ * claim (the defect class the provider verified for THIS code) is confirmed,
+ * and the recorded `evidence.proposition` scopes EXACTLY which claim was
+ * established. The contract distinguishes two levels:
+ *   - proposition-scoped confirmation: `pattern-matched` / `component-affected`
+ *     — establishes the observation's bounded claim, never exposure,
+ *     exploitability, authorization failure, deployment or reachability
+ *     (those limitations are recorded in the evidence);
+ *   - defect-level confirmation: a stronger proposition (e.g.
+ *     `defect-demonstrated`) requires the `application-evidence` origin —
+ *     direct application-level supporting evidence, which pattern matching
+ *     alone cannot supply.
+ * Today's pipeline derives only the bounded propositions, so no disposition,
+ * scoring, readiness or remediation semantics change. Establishing
+ * application-level evidence and refining propositions remains the owning
+ * packages' work (WP3…); WP0 does not resolve historical cohorts.
  */
 import { isAbsolute, join } from 'node:path';
 import { readLine } from './secretClassify.mjs';
@@ -40,8 +50,11 @@ import { severityRank } from './scoring.mjs';
 /**
  * WP0 evidence contract (WP0-R04 / WP0-A03): where the evidence came from.
  * `unknown` is reserved for records that predate the evidence contract — a
- * missing origin must remain unknown, never fabricated.
- * @typedef {'pattern-match' | 'catalog' | 'advisory-database' | 'heuristic' | 'corroboration' | 'unknown'} EvidenceOrigin
+ * missing origin must remain unknown, never fabricated. `application-evidence`
+ * denotes direct application-level supporting evidence (WP0-F04: the only
+ * origin that can justify defect-level confirmation of a stronger
+ * proposition; assigning it is WP3 refinement work, not WP0).
+ * @typedef {'pattern-match' | 'catalog' | 'advisory-database' | 'heuristic' | 'corroboration' | 'application-evidence' | 'unknown'} EvidenceOrigin
  */
 
 /**
@@ -109,6 +122,9 @@ export const UNKNOWN_EVIDENCE = Object.freeze({
  * - HEURISTIC, CATALOG and CORROBORATION origins never confirm alone;
  *   corroboration supports the proposition actually established by the
  *   contributing observations, never a stronger one.
+ * - `application-evidence` — direct application-level supporting evidence —
+ *   may confirm the proposition it actually establishes, including
+ *   defect-level propositions (WP0-F04).
  * - `unknown` (missing historical evidence) never confirms.
  *
  * Confirming a stronger proposition requires application-level supporting
@@ -124,6 +140,8 @@ export function canConfirm(evidence) {
       return evidence.proposition === 'pattern-matched';
     case 'advisory-database':
       return evidence.proposition === 'component-affected';
+    case 'application-evidence':
+      return true;
     case 'heuristic':
     case 'catalog':
     case 'corroboration':
@@ -155,6 +173,8 @@ export function confirmationRule(evidence) {
       return 'Catalog knowledge is not evidence that this application exhibits the defect — cannot reach confirmed.';
     case 'corroboration':
       return 'Cross-tool agreement supports the proposition established by the contributing observations — it does not establish a stronger proposition.';
+    case 'application-evidence':
+      return `Application-level supporting evidence establishes the proposition '${evidence.proposition}' — the defect-level claim is confirmed by direct application evidence.`;
     default:
       return 'Evidence origin unknown (predates the evidence contract) — cannot reach confirmed.';
   }

@@ -30,12 +30,14 @@
  * literal `null`, keeping MISSING coordinates distinguishable from actual
  * values (`0`, `""`, …).
  *
- * Collision contract: SHA-256 collisions are detected, never silently
- * ignored. `dedupeFindings` (src/findings.mjs) keeps BOTH records on a
- * duplicate-digest/different-tuple collision via a deterministic disambiguated
- * key and reports the collision. No mathematical collision-impossibility
- * claim is made — full digests are used to avoid avoidable truncation
- * collisions, not to assert impossibility.
+ * Collision contract: SHA-256 collisions between DISTINCT canonical tuples
+ * FAIL normalization explicitly — `dedupeFindings` (src/findings.mjs) throws
+ * with both tuples named, and observation identities are verified on the
+ * production path (`verifyDistinctObservationIdentities`, run from
+ * src/run.mjs). Exact duplicate observations (identical tuples) legitimately
+ * share one identity; nothing else ever silently collapses or shares an id.
+ * No mathematical collision-impossibility claim is made — full digests are
+ * used to avoid avoidable truncation collisions, not to assert impossibility.
  */
 import { createHash } from 'node:crypto';
 
