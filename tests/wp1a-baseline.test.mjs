@@ -96,7 +96,7 @@ test('a provider timeout surfaces as failed with the timeout limitation, never a
   assert.equal(executions.length, 1);
   assert.equal(executions[0].status, 'failed');
   assert.equal(executions[0].declaredStatus, 'failed');
-  assert.ok(executions[0].limitations.some((limitation) => /timed out after 100 ms/i.test(limitation)));
+  assert.ok(executions[0].limitations.some((limitation) => /exceeded its 100 ms execution budget/i.test(limitation)));
   assert.equal(skipped[0].reason, 'error');
 });
 

@@ -24,6 +24,7 @@ import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { IGNORED_DIRS } from './ignore.mjs';
+import { DEFAULT_PROBE_TIMEOUT_MS, runCommandCapture } from './proc.mjs';
 import { ENGINE_NAME, ENGINE_VERSION } from './version.mjs';
 
 /** @typedef {import('./types.mjs').Severity} Severity */
@@ -426,16 +427,18 @@ export function compareSemver(a, b) {
 
 /**
  * Probe a tool's version via `--version` (best effort; null when missing).
+ * Bounded through the shared execution path (WP1A-F01): a pathological
+ * `--version` that ignores SIGTERM can no longer hang the doctor/setup flow.
  * @param {Tool} tool
- * @returns {Semver | null}
+ * @returns {Promise<Semver | null>}
  */
-export function lookupVersion(tool) {
+export async function lookupVersion(tool) {
   try {
-    const out = execFileSync(tool.id, ['--version'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
+    const { status, stdout } = await runCommandCapture(tool.id, ['--version'], {
+      timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
     });
-    return extractVersionTriple(out);
+    if (status !== 0) return null;
+    return extractVersionTriple(stdout);
   } catch {
     return null;
   }
@@ -466,21 +469,22 @@ export function checkTool(tool, triple) {
 
 /**
  * Probe every tool and classify it.
- * @returns {CheckResult[]}
+ * @returns {Promise<CheckResult[]>}
  */
-export function checkAll() {
-  return TOOLS.map((tool) => checkTool(tool, lookupVersion(tool)));
+export async function checkAll() {
+  return Promise.all(TOOLS.map(async (tool) => checkTool(tool, await lookupVersion(tool))));
 }
 
 /**
  * Detect the system package manager (used to pick the right install command).
- * @returns {string | null} 'brew' | 'apt' | 'dnf' | 'apk' | null.
+ * Bounded through the shared execution path (WP1A-F01).
+ * @returns {Promise<string | null>} 'brew' | 'apt' | 'dnf' | 'apk' | null.
  */
-export function detectPackageManager() {
+export async function detectPackageManager() {
   for (const [id, bin] of /** @type {const} */ ([['brew', 'brew'], ['apt', 'apt-get'], ['dnf', 'dnf'], ['apk', 'apk']])) {
     try {
-      execFileSync(bin, ['--version'], { stdio: 'ignore' });
-      return id;
+      const { status } = await runCommandCapture(bin, ['--version'], { timeoutMs: DEFAULT_PROBE_TIMEOUT_MS });
+      if (status === 0) return id;
     } catch {
       /* keep looking */
     }
@@ -583,15 +587,15 @@ export function runCommandInstall(command, log) {
  * Print the doctor report (read-only). Annotates tools THIS repo's stack
  * does not need (e.g. phpstan on a JS-only repo).
  * @param {{ color?: boolean; repoRoot?: string }} [options]
- * @returns {CheckResult[]}
+ * @returns {Promise<CheckResult[]>}
  */
-export function doctor(options = {}) {
+export async function doctor(options = {}) {
   const color = options.color ?? true;
   const repoRoot = options.repoRoot ?? process.cwd();
   const stack = detectStackNeeds(repoRoot);
   /** @param {string} code @param {string} s @returns {string} */
   const paint = (code, s) => (color ? `\x1b[${code}m${s}\x1b[0m` : s);
-  const results = checkAll();
+  const results = await checkAll();
 
   console.log(`${ENGINE_NAME} ${ENGINE_VERSION} — onboarding check`);
   if (stack.anyStack) {
@@ -653,7 +657,7 @@ export async function runOnboarding(options = {}) {
   const stack = detectStackNeeds(repoRoot);
   /** @param {string} code @param {string} s @returns {string} */
   const paint = (code, s) => (color ? `\x1b[${code}m${s}\x1b[0m` : s);
-  const packageManager = detectPackageManager();
+  const packageManager = await detectPackageManager();
 
   console.log(`${ENGINE_NAME} ${ENGINE_VERSION} — onboarding`);
   console.log('Everything shown here is installed from official sources; commands print before they run.');
@@ -671,7 +675,7 @@ export async function runOnboarding(options = {}) {
   }
   console.log('');
 
-  const results = checkAll();
+  const results = await checkAll();
   const steps = planSteps(results, { skip });
 
   // Stack gate: auto-skip tools the detected stack cannot use.

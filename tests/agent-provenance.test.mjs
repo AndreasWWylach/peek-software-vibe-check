@@ -18,6 +18,8 @@ import { commandAvailable } from '../src/proc.mjs';
 /** @returns {string} a fresh temp dir. */
 const tempDir = () => mkdtempSync(join(tmpdir(), 'vibe-check-provenance-'));
 
+const gitAvailable = await commandAvailable('git');
+
 test('detects official instruction/config markers', async () => {
   const dir = tempDir();
   try {
@@ -70,7 +72,7 @@ test('reports nothing for a plain repo', async () => {
   }
 });
 
-test('detects Claude Code commit trailers in git history', { skip: !commandAvailable('git') }, async () => {
+test('detects Claude Code commit trailers in git history', { skip: !gitAvailable }, async () => {
   const dir = tempDir();
   try {
     execFileSync('git', ['init', '-q'], { cwd: dir });

@@ -16,7 +16,7 @@ import { parseTrivyJson } from '../src/providers/trivy.mjs';
 const FIXTURE = fileURLToPath(new URL('./fixtures/trivy/leak.txt', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url)); // tests/ → repo root
 
-const trivyAvailable = commandAvailable('trivy');
+const trivyAvailable = await commandAvailable('trivy');
 const skipReason = trivyAvailable ? false : 'trivy is not installed — e2e skipped';
 
 test('trivy golden: stripe fixture fires stripe-secret-token as advisory security finding', { skip: skipReason }, async () => {

@@ -26,8 +26,8 @@ import { commandAvailable } from '../src/proc.mjs';
 const FIXTURE = fileURLToPath(new URL('../examples/go-saas', import.meta.url));
 /** Absolute path to the secured reference (negative control). */
 const SECURED_FIXTURE = fileURLToPath(new URL('../examples/go-saas-secured', import.meta.url));
-const semgrepAvailable = commandAvailable('semgrep');
-const gosecAvailable = commandAvailable('gosec');
+const semgrepAvailable = await commandAvailable('semgrep');
+const gosecAvailable = await commandAvailable('gosec');
 
 const skip = semgrepAvailable && gosecAvailable ? false : 'semgrep/gosec not installed — go-saas end-to-end test skipped';
 

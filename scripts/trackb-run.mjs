@@ -38,8 +38,8 @@ const CASE_IDS = ['vulnerable', 'secured', 'idiomatic-vulnerable', 'idiomatic-se
 /** @type {import('node:fs').PathOrFileDescriptor} */
 const manifest = JSON.parse(readFileSync(join(FIXTURES_ROOT, 'manifest.json'), 'utf8'));
 
-const semgrepAvailable = commandAvailable('semgrep');
-const gosecAvailable = commandAvailable('gosec');
+const semgrepAvailable = await commandAvailable('semgrep');
+const gosecAvailable = await commandAvailable('gosec');
 
 /**
  * The fixture file(s) for one case.

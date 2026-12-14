@@ -114,7 +114,7 @@ test('materializeTenantRule writes a readable rule file and returns its path', (
   }
 });
 
-const semgrepAvailable = commandAvailable('semgrep');
+const semgrepAvailable = await commandAvailable('semgrep');
 
 test(
   'materialized tenant rule fires on unscoped queries and stays silent on scoped ones',

@@ -15,7 +15,7 @@ import { parseBanditJson } from '../src/providers/bandit.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/bandit/vuln.py', import.meta.url));
 
-const banditAvailable = commandAvailable('bandit');
+const banditAvailable = await commandAvailable('bandit');
 const skipReason = banditAvailable ? false : 'bandit is not installed — e2e skipped';
 
 test('bandit golden: shell=True + SQL concat fire TD-042/TD-033 as scored findings', { skip: skipReason }, async () => {

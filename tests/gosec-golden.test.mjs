@@ -15,7 +15,7 @@ import { parseGosecJson } from '../src/providers/gosec.mjs';
 
 const FIXTURES_ROOT = fileURLToPath(new URL('./fixtures/gosec', import.meta.url));
 
-const gosecAvailable = commandAvailable('gosec');
+const gosecAvailable = await commandAvailable('gosec');
 const skipReason = gosecAvailable ? false : 'gosec is not installed — e2e skipped';
 
 test('gosec golden: command + SQL concat fire TD-042/TD-033 as scored findings', { skip: skipReason }, async () => {

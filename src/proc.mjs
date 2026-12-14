@@ -6,76 +6,107 @@
  * @fileoverview Bounded, dependency-free wrappers around `node:child_process`
  * for invoking external provider binaries (semgrep, osv-scanner, …).
  *
- * WP1-A — provider execution integrity baseline (D-WP1-2, WP1-R02/R04):
+ * WP1-A corrections (WP1A-F01–F05) — the truthful execution contract:
  *
- *  1. **Timeouts.** Every subprocess runs under an explicit wall-clock budget
- *     (`DEFAULT_TIMEOUT_MS` = 120 s; PHPStan uses `PHPSTAN_TIMEOUT_MS` = 300 s
- *     as its per-invocation ceiling — WP1-B will enforce the 300 s budget
- *     CUMULATIVELY across the truncation-retry attempts). On timeout the child
- *     is terminated with SIGTERM, then SIGKILL after `TERMINATION_GRACE_MS`.
+ * **Execution budget** (`DEFAULT_TIMEOUT_MS` = 120 s, `PHPSTAN_TIMEOUT_MS` =
+ * 300 s per-invocation ceiling, `DEFAULT_PROBE_TIMEOUT_MS` = 15 s for
+ * availability probes). When the budget elapses, the wrapper settles its
+ * promise IMMEDIATELY with `ProviderTimeoutError` — settlement never waits for
+ * the child, because `close` can be delayed indefinitely by descendants
+ * retaining inherited output pipes (F02).
  *
- *  2. **Termination boundaries (truthful).** On POSIX the child is spawned
- *     `detached` (its own process group) so termination targets the whole
- *     group — best effort only: descendants that create their OWN process
- *     groups or sessions are NOT reached, and on Windows termination targets
- *     the direct child process only. The engine does NOT claim complete
- *     process-tree termination. Known trade-off, disclosed: because of the
- *     detached spawn, an engine killed with SIGKILL does not reap its
- *     analyzers on POSIX; normal completion and timeout paths always clean up.
+ * **Termination grace** (`TERMINATION_GRACE_MS` = 5 s). On budget expiry or
+ * capture overflow, SIGTERM is ATTEMPTED, then SIGKILL after the grace period.
+ * On POSIX the child is spawned `detached` (own process group) so the signals
+ * target the whole group — best effort only: descendants that created their
+ * OWN process groups or sessions are NOT reached, and on Windows termination
+ * targets the direct child process only. Termination is ATTEMPTED, never
+ * verified: this module makes no claim that a signaled child actually died
+ * (F05). Because of the detached spawn, an engine killed with SIGKILL does not
+ * reap its analyzers on POSIX.
  *
- *  3. **Environment allow-list.** Analyzer subprocesses receive ONLY the
- *     allow-listed environment below (`PROC_ENV_ALLOWLIST`) plus call-site
- *     overrides — deny-by-default, so credential-shaped variables
- *     (AWS secrets, GitHub tokens, generic `*_SECRET` entries, …) are never
- *     passed to a repository-trusted analyzer. This is HYGIENE, not isolation: the inherited HOME,
- *     COMPOSER_HOME, tool-cache and PHP-ini entries below are exposed
- *     side-channels and are documented as such.
+ * **No signal is ever sent after the leader has exited.** The escalation
+ * timer is cleared the moment the child's `exit` event fires; settlement and
+ * final cleanup happen on `exit`, never on `close` (descendants can retain
+ * inherited output pipes indefinitely). Sending SIGKILL to a process group
+ * after the leader died would target a potentially RECYCLED pid and kill an
+ * unrelated process group — that hazard is eliminated by construction.
  *
- *  4. **Capture limits.** stdout/stderr are capped at 64 MiB each
- *     (`MAX_STDOUT_BYTES`/`MAX_STDERR_BYTES`), documented separately from any
- *     timeout/probe overhead. Overflow terminates the child and raises
- *     `ProviderCaptureLimitError` — bounded capture is never silently truncated
- *     into a plausible-looking result.
+ * **Final settlement boundary** (F02). When `exit` fires, the wrapper
+ * destroys its read ends, removes listeners and `unref()`s the child, so the
+ * engine process is free to exit even when a stray analyzer subtree keeps
+ * output pipes open. A belt-and-braces `finalSettlement` timer covers the
+ * pathological case where `exit` itself never fires — it only detaches, never
+ * signals. A surviving subtree is a DOCUMENTED limitation, not a claim of
+ * isolation.
  *
- *  5. **Launcher resolution ≠ execution evidence (WP1-R03).** `resolveBinary`
- *     resolves the LAUNCHER only (PATH lookup or declared path). It does NOT
- *     establish which analyzer actually executes (project-local phar
- *     delegation, wrapper scripts, …); that evidence is gathered inside the
- *     analysis invocation context in WP1-B.
+ * **Capture budgets** (F03). stdout and stderr each have an independent byte
+ * budget (`MAX_STDOUT_BYTES`/`MAX_STDERR_BYTES` = 64 MiB). Incoming chunks are
+ * counted as BYTES before any text decoding; text is decoded once at the end
+ * from the concatenated buffer, so UTF-8 multibyte characters survive chunk
+ * boundaries. Overflow triggers the termination lifecycle and raises
+ * `ProviderCaptureLimitError` — bounded capture is never silently truncated
+ * into a plausible-looking result, and output retention stops at the failure
+ * point.
  *
- * The sync `commandAvailable` availability probe is intentionally kept simple:
- * its `--version` subprocess is env-filtered and time-limited, but a
- * pathological `--version` that ignores SIGTERM could still block — an
- * availability probe is best-effort by design and never part of evidence.
+ * **Environment allow-list** (`PROC_ENV_ALLOWLIST`). Analyzer subprocesses
+ * receive only allow-listed variables plus call-site overrides — deny by
+ * default, so credential-shaped variables are not inherited. This is
+ * INHERITED-ENVIRONMENT HYGIENE, not credential isolation: HOME,
+ * COMPOSER_HOME, tool caches and PHP-ini entries remain readable side
+ * channels and are documented as such (F05). The only override path is the
+ * call-site `options.env`; an audit of production call sites found none —
+ * every production invocation runs under the plain allow-list.
+ *
+ * **Process outcome evidence** (F04). `runCommandCapture` exposes
+ * `{ status, stdout, stderr, signal }`: a signal-terminated process has
+ * `status: null` + its signal, an ordinary nonzero exit has its numeric code
+ * + `signal: null`. Provider-side interpretation of these fields belongs to
+ * WP1-B/C.
+ *
+ * **Launcher resolution ≠ execution evidence (WP1-R03).** `resolveBinary`
+ * resolves the LAUNCHER only (PATH lookup or declared path). It does not
+ * establish which analyzer actually executes (project-local phar delegation,
+ * wrapper scripts, …); that evidence is gathered inside the analysis
+ * invocation context in WP1-B.
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { accessSync, constants as FS_CONSTANTS } from 'node:fs';
 import { delimiter as PATH_DELIMITER, join } from 'node:path';
 
 // ---------------------------------------------------------------------------
-// Budgets and limits (D-WP1-2 conditional, WP1-R04)
+// Budgets and boundaries (D-WP1-2 conditional, WP1-R02/R04, WP1A-F05)
 // ---------------------------------------------------------------------------
 
-/** Default wall-clock budget for one provider invocation (120 s — D-WP1-2). */
+/** Default wall-clock execution budget for one provider invocation (120 s — D-WP1-2). */
 export const DEFAULT_TIMEOUT_MS = 120_000;
 
 /**
- * PHPStan per-invocation ceiling (300 s — D-WP1-2). WP1-B enforces the 300 s
- * budget CUMULATIVELY across the bounded truncation-retry attempts.
+ * PHPStan per-invocation budget ceiling (300 s — D-WP1-2). WP1-B enforces the
+ * 300 s budget CUMULATIVELY across the bounded truncation-retry attempts.
  */
 export const PHPSTAN_TIMEOUT_MS = 300_000;
 
-/** Grace period between SIGTERM and SIGKILL during timeout termination. */
+/** Default wall-clock budget for a `--version` availability probe. */
+export const DEFAULT_PROBE_TIMEOUT_MS = 15_000;
+
+/** Termination grace: delay between the SIGTERM and SIGKILL attempts. */
 export const TERMINATION_GRACE_MS = 5_000;
 
-/** Per-stream capture ceiling (same bound the pre-WP1 wrapper used). */
+/**
+ * Final settlement boundary: after the SIGKILL attempt, this long before the
+ * wrapper detaches from a child whose `close` never fires.
+ */
+export const FINAL_SETTLEMENT_MS = 5_000;
+
+/** Independent per-stream capture budget in BYTES (counted before decoding). */
 export const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
 
-/** Per-stream capture ceiling for stderr. */
+/** Independent per-stream capture budget in BYTES (counted before decoding). */
 export const MAX_STDERR_BYTES = 64 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
-// Environment allow-list (WP1-R02: documented allow-list, justified exceptions)
+// Environment allow-list (WP1-R02/F05: documented allow-list, justified exceptions)
 // ---------------------------------------------------------------------------
 
 /**
@@ -139,7 +170,9 @@ export const PROC_ENV_ALLOWLIST = Object.freeze([
 /**
  * Build the analyzer subprocess environment: only allow-listed variables pass
  * through (case-insensitive on Windows), plus explicit call-site overrides —
- * any override is a deliberate, call-site-justified exception.
+ * any override is a deliberate, call-site-justified exception. Audit (F05):
+ * no production call site passes overrides; the only current users are
+ * contract fixtures.
  * @param {Record<string, string | undefined>} [overrides]
  * @returns {Record<string, string | undefined>}
  */
@@ -172,7 +205,7 @@ export class ProviderSpawnError extends Error {
   }
 }
 
-/** The subprocess exceeded its wall-clock budget and was terminated. */
+/** The subprocess exceeded its wall-clock execution budget. */
 export class ProviderTimeoutError extends Error {
   /**
    * @param {string} command
@@ -181,15 +214,15 @@ export class ProviderTimeoutError extends Error {
    */
   constructor(command, args, timeoutMs) {
     super(
-      `\`${command} ${args.join(' ')}\` timed out after ${timeoutMs} ms — terminated with SIGTERM, ` +
-        `then SIGKILL after ${TERMINATION_GRACE_MS} ms (POSIX: process group; Windows: direct child only). ` +
-        `Any partial output was discarded.`,
+      `\`${command} ${args.join(' ')}\` exceeded its ${timeoutMs} ms execution budget — SIGTERM and, after a ` +
+        `${TERMINATION_GRACE_MS} ms grace period, SIGKILL termination were ATTEMPTED (POSIX: process group, ` +
+        `best effort; Windows: direct child only). Termination is not independently verified. Partial output was discarded.`,
     );
     this.name = 'ProviderTimeoutError';
   }
 }
 
-/** stdout/stderr capture exceeded the bounded buffer and was aborted. */
+/** stdout/stderr exceeded its independent byte budget and was aborted. */
 export class ProviderCaptureLimitError extends Error {
   /**
    * @param {string} command
@@ -198,34 +231,38 @@ export class ProviderCaptureLimitError extends Error {
    */
   constructor(command, stream, limitBytes) {
     super(
-      `\`${command}\` exceeded the ${stream} capture limit (${limitBytes} bytes) — ` +
-        `the subprocess was terminated and its output discarded rather than truncated silently.`,
+      `\`${command}\` exceeded the ${stream} capture budget (${limitBytes} bytes) — output retention stopped, ` +
+        `SIGTERM and, after a ${TERMINATION_GRACE_MS} ms grace period, SIGKILL termination were ATTEMPTED, and the ` +
+        `output was discarded rather than truncated silently.`,
     );
     this.name = 'ProviderCaptureLimitError';
   }
 }
 
 // ---------------------------------------------------------------------------
-// Availability probe (kept synchronous — best-effort by design)
+// Availability probe (WP1A-F01: bounded, asynchronous, non-throwing)
 // ---------------------------------------------------------------------------
 
 /**
- * Is `command` available on PATH? (non-throwing, fast `--version` probe)
- *
- * The probe subprocess receives the SAME filtered environment as analysis
- * invocations and a 15 s time limit. It is deliberately best-effort: an
- * availability probe is never part of execution evidence.
+ * Is `command` available on PATH? Runs a `--version` probe through the SAME
+ * bounded execution path as analysis invocations (execution budget + SIGTERM
+ * → SIGKILL escalation), so a pathological `--version` that ignores SIGTERM
+ * can no longer hang the engine (WP1A-F01). Non-throwing: any spawn failure,
+ * budget expiry or capture overflow yields `false`.
  * @param {string} command — the binary name, e.g. "semgrep".
- * @returns {boolean} true when the binary exists and exits 0 for `--version`.
+ * @param {{ timeoutMs?: number; env?: Record<string, string | undefined> }} [options]
+ * @returns {Promise<boolean>} true when the binary exists and exits 0 for `--version`.
  */
-export function commandAvailable(command) {
-  const result = spawnSync(command, ['--version'], {
-    stdio: 'ignore',
-    env: buildProviderEnv(),
-    timeout: 15_000,
-    killSignal: 'SIGTERM',
-  });
-  return !result.error && result.status === 0;
+export async function commandAvailable(command, options = {}) {
+  try {
+    const { status } = await runCommandCapture(command, ['--version'], {
+      timeoutMs: options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
+      env: options.env,
+    });
+    return status === 0;
+  } catch {
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -274,26 +311,38 @@ export function resolveBinary(command, options = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded capture core
+// Bounded capture core (WP1A-F02/F03/F04)
 // ---------------------------------------------------------------------------
 
 /** @typedef {{ cwd?: string; env?: Record<string, string | undefined>; timeoutMs?: number; maxStdoutBytes?: number; maxStderrBytes?: number }} CaptureOptions */
 
 /**
- * Spawn, bounded-capture and (on timeout) terminate one subprocess.
+ * One captured subprocess outcome (F04): `status` is the numeric exit code, or
+ * `null` when the process was terminated by `signal`.
+ * @typedef {{ status: number | null; stdout: string; stderr: string; signal: string | null }} CaptureResult
+ */
+
+/**
+ * Spawn, byte-budgeted-capture and terminate one subprocess.
  *
- * Guarantees:
- * - The child NEVER outlives `timeoutMs` (SIGTERM, then SIGKILL after a grace
- *   period — best-effort group termination, see the file header).
- * - Capture overflow NEVER silently truncates: the child is terminated and a
- *   `ProviderCaptureLimitError` is raised.
- * - A child killed by an external signal is reported with exit status 1, never
- *   as a zero-status success.
+ * Lifecycle (WP1A-F02):
+ * - Settlement happens on the child's `exit` event — NEVER on `close`
+ *   (descendants may retain inherited output pipes indefinitely).
+ * - On budget expiry or capture overflow the promise settles IMMEDIATELY with
+ *   the typed failure; output retention stops at the failure point.
+ * - Termination escalation (SIGTERM now, SIGKILL after the grace period) runs
+ *   only while the leader is ALIVE. The moment `exit` fires, every timer is
+ *   cleared and NO further signal is sent — a post-exit signal would target a
+ *   potentially recycled pid and kill an unrelated process group.
+ * - Final settlement (destroy read ends, remove listeners, unref) runs on
+ *   `exit` and via a belt-and-braces timer; it only detaches, never signals.
+ * - Byte budgets are enforced on incoming BUFFERS before text decoding; text
+ *   is decoded once at the end, preserving UTF-8 across chunk boundaries.
  *
  * @param {string} command
  * @param {string[]} args
  * @param {CaptureOptions} options
- * @returns {Promise<{ status: number; stdout: string; stderr: string; signal: string | null }>}
+ * @returns {Promise<CaptureResult>}
  */
 function capture(command, args, options) {
   return new Promise((resolve, reject) => {
@@ -305,42 +354,60 @@ function capture(command, args, options) {
       cwd: options.cwd,
       env: buildProviderEnv(options.env),
       stdio: ['ignore', 'pipe', 'pipe'],
-      // POSIX: own process group so termination can reach the child's tree
-      // (best effort — descendants with their own groups/sessions are NOT
-      // reached; see the file header).
+      // POSIX: own process group so the termination attempts can reach the
+      // child's tree (best effort — descendants with their own groups/sessions
+      // are NOT reached; see the file header).
       detached: process.platform !== 'win32',
       windowsHide: true,
     });
 
-    let stdout = '';
-    let stderr = '';
+    /** @type {Buffer[]} */
+    const stdoutChunks = [];
+    /** @type {Buffer[]} */
+    const stderrChunks = [];
     let settled = false;
-    let timedOut = false;
-    /** @type {NodeJS.Timeout | null} */
-    let timeoutTimer = null;
-    /** @type {NodeJS.Timeout | null} */
-    let forceTimer = null;
+    let overflowed = false;
+    /** True once the leader's `exit` event fired — after this, NO signal may
+     * be sent (the pid can be recycled). */
+    let exited = false;
+    let finalized = false;
 
-    /**
-     * Mark the capture settled exactly once (error, close, or overflow),
-     * clearing BOTH timers — an early settle must never leave the default
-     * budget timer keeping the process alive.
-     * @param {() => void} fn
-     */
+    /** @type {NodeJS.Timeout[]} */
+    const timers = [];
+    const clearTimers = () => {
+      for (const timer of timers) clearTimeout(timer);
+      timers.length = 0;
+    };
+    /** @param {() => void} fn @param {number} ms */
+    const schedule = (fn, ms) => {
+      timers.push(setTimeout(fn, ms));
+    };
+
+    // NOTE (F02): settling the promise does NOT cancel the termination
+    // lifecycle — escalation timers are cleared only by the leader's `exit`
+    // (or a spawn error, where no process exists).
+    /** @param {() => void} fn */
     const settle = (fn) => {
-      if (settled) return;
-      settled = true;
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (forceTimer) clearTimeout(forceTimer);
-      fn();
+      if (!settled) {
+        settled = true;
+        fn();
+      }
     };
 
     /**
-     * Best-effort termination: process group on POSIX, direct child on Windows.
+     * Best-effort termination ATTEMPT: process group on POSIX, direct child on
+     * Windows. Guarded by `exited`: once the leader is gone, no signal is ever
+     * sent again — the pid may already belong to an unrelated process group.
+     * Never claimed as verified termination (F05).
+     *
+     * ALSO guarded against broadcast-capable targets: child.pid must be a real
+     * spawned pid (> 1) — kill(-1) would broadcast to every signalable
+     * process, kill(0) would hit our own group, and 1 is init. Node does not
+     * validate negative pids, so this guard is load-bearing, not paranoia.
      * @param {NodeJS.Signals} signal
      */
     const terminateWith = (signal) => {
-      if (!child.pid) return;
+      if (exited || !child.pid || child.pid <= 1) return;
       if (process.platform !== 'win32') {
         try {
           process.kill(-child.pid, signal);
@@ -357,56 +424,102 @@ function capture(command, args, options) {
     };
 
     /**
-     * Stream collector with a hard byte cap. Overflow = terminate + reject:
-     * bounded capture never silently truncates.
+     * Final settlement (F02): detach everything so the engine process can exit
+     * even if a stray analyzer subtree keeps output pipes open (documented
+     * limitation). Idempotent; NEVER sends signals.
+     */
+    function finalSettlement() {
+      if (finalized) return;
+      finalized = true;
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.removeAllListeners();
+      child.unref();
+    }
+
+    /**
+     * Unified overflow → termination lifecycle (F02): stop retaining output,
+     * destroy read ends, escalate SIGTERM → SIGKILL, then settle the typed
+     * failure immediately.
      * @param {'stdout' | 'stderr'} stream
      * @param {number} limitBytes
      */
-    const collect = (stream, limitBytes) =>
+    function onOverflow(stream, limitBytes) {
+      if (overflowed) return;
+      overflowed = true;
+      child.stdout.removeAllListeners('data');
+      child.stderr.removeAllListeners('data');
+      child.stdout.destroy();
+      child.stderr.destroy();
+      terminateWith('SIGTERM');
+      schedule(() => terminateWith('SIGKILL'), TERMINATION_GRACE_MS);
+      schedule(finalSettlement, TERMINATION_GRACE_MS + FINAL_SETTLEMENT_MS);
+      settle(() => reject(new ProviderCaptureLimitError(command, stream, limitBytes)));
+    }
+
+    /**
+     * Byte-budgeted collector (F03): counts BUFFER bytes before any text
+     * decoding; text is assembled later from the raw buffers.
+     * @param {Buffer[]} chunks
+     * @param {{ value: number }} counter
+     * @param {number} limitBytes
+     * @param {'stdout' | 'stderr'} stream
+     */
+    const collect = (chunks, counter, limitBytes, stream) =>
       /**
        * @param {Buffer | string} chunk
        */
       (chunk) => {
-        const text = String(chunk);
-        const buffer = stream === 'stdout' ? stdout : stderr;
-        if (buffer.length + text.length > limitBytes) {
-          terminateWith('SIGTERM');
-          settle(() => reject(new ProviderCaptureLimitError(command, stream, limitBytes)));
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        counter.value += buf.length;
+        if (counter.value > limitBytes) {
+          onOverflow(stream, limitBytes);
           return;
         }
-        if (stream === 'stdout') stdout += text;
-        else stderr += text;
+        chunks.push(buf);
       };
 
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', collect('stdout', maxStdout));
-    child.stderr.on('data', collect('stderr', maxStderr));
+    child.stdout.on('data', collect(stdoutChunks, { value: 0 }, maxStdout, 'stdout'));
+    child.stderr.on('data', collect(stderrChunks, { value: 0 }, maxStderr, 'stderr'));
 
     child.on('error', (err) => {
+      // No process was created — clear every timer (early-settlement cleanup)
+      // and settle with the typed spawn failure.
+      clearTimers();
       settle(() => reject(new ProviderSpawnError(command, err)));
     });
 
-    // `timeoutTimer` is declared with `let` above (settle() clears it on every
-    // early-settle path, including spawn errors where `close` never fires).
-    timeoutTimer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            terminateWith('SIGTERM');
-            forceTimer = setTimeout(() => terminateWith('SIGKILL'), TERMINATION_GRACE_MS);
-          }, timeoutMs)
-        : null;
+    if (timeoutMs > 0) {
+      schedule(() => {
+        // F02: stop retaining output the moment the failure is delivered —
+        // destroy the read ends (a still-writing child hits EPIPE and usually
+        // dies faster), then run the escalation + final settlement lifecycle.
+        child.stdout.removeAllListeners('data');
+        child.stderr.removeAllListeners('data');
+        child.stdout.destroy();
+        child.stderr.destroy();
+        terminateWith('SIGTERM');
+        // Escalation only while the leader is alive: `exit` clears this timer.
+        schedule(() => terminateWith('SIGKILL'), TERMINATION_GRACE_MS);
+        schedule(finalSettlement, TERMINATION_GRACE_MS + FINAL_SETTLEMENT_MS);
+        settle(() => reject(new ProviderTimeoutError(command, args, timeoutMs)));
+      }, timeoutMs);
+    }
 
-    child.on('close', (code, signal) => {
-      settle(() => {
-        if (timedOut) {
-          reject(new ProviderTimeoutError(command, args, timeoutMs));
-          return;
-        }
-        // A signal-killed child must never look like a zero-status success.
-        resolve({ status: code ?? 1, stdout, stderr, signal });
-      });
+    // The process outcome arrives with `exit` — this is the bounded final
+    // settlement path (F02): `close` may be delayed indefinitely by
+    // descendants retaining inherited output pipes, so settlement and timer
+    // cleanup NEVER wait for it.
+    child.on('exit', (code, signal) => {
+      exited = true;
+      // The leader is gone: no further signals (recycled-pid hazard) and no
+      // further escalation are meaningful.
+      clearTimers();
+      finalSettlement();
+      if (settled) return; // timeout/overflow failure already delivered.
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      resolve({ status: code ?? null, stdout, stderr, signal });
     });
   });
 }
@@ -423,30 +536,31 @@ function capture(command, args, options) {
  * @returns {Promise<string>} captured stdout.
  * @throws {ProviderSpawnError | ProviderTimeoutError | ProviderCaptureLimitError | Error}
  *   when the command cannot be spawned, exceeds its budget/capture limits, or
- *   exits non-zero (stderr included in the message).
+ *   exits non-zero / is signal-terminated (stderr included in the message).
  */
 export async function runCommand(command, args, options = {}) {
-  const { status, stdout, stderr } = await capture(command, args, options);
+  const { status, stdout, stderr, signal } = await capture(command, args, options);
   if (status !== 0) {
-    throw new Error(
-      `\`${command} ${args.join(' ')}\` failed (exit ${status})${stderr.trim() ? `\n${stderr.trim()}` : ''}`,
-    );
+    const how = status === null ? `terminated by signal ${signal ?? 'unknown'}` : `failed (exit ${status})`;
+    throw new Error(`\`${command} ${args.join(' ')}\` ${how}${stderr.trim() ? `\n${stderr.trim()}` : ''}`);
   }
   return stdout;
 }
 
 /**
- * Run an external command and return its stdout + exit status WITHOUT throwing
- * on a non-zero exit (some tools exit non-zero to signal "findings found").
+ * Run an external command and return its full outcome WITHOUT throwing on a
+ * non-zero exit (some tools exit non-zero to signal "findings found").
+ * F04: `stderr` and `signal` are preserved for downstream provider
+ * interpretation; a signal-terminated process has `status: null` and is
+ * thereby distinguishable from an ordinary exit-1 diagnostic result.
  * @param {string} command — binary name.
  * @param {string[]} args — arguments.
  * @param {CaptureOptions} [options]
- * @returns {Promise<{ status: number; stdout: string }>}
+ * @returns {Promise<CaptureResult>}
  * @throws {ProviderSpawnError | ProviderTimeoutError | ProviderCaptureLimitError}
  *   when the binary cannot be spawned at all, exceeds its time budget, or
- *   exceeds a capture limit.
+ *   exceeds a capture budget.
  */
 export async function runCommandCapture(command, args, options = {}) {
-  const { status, stdout } = await capture(command, args, options);
-  return { status, stdout };
+  return capture(command, args, options);
 }

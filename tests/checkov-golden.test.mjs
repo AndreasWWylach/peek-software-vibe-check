@@ -21,7 +21,7 @@ import { parseCheckovJson } from '../src/providers/checkov.mjs';
 /** Absolute path to the checkov fixtures. */
 const FIXTURES_ROOT = fileURLToPath(new URL('./fixtures/checkov', import.meta.url));
 
-const checkovAvailable = commandAvailable('checkov');
+const checkovAvailable = await commandAvailable('checkov');
 const skipReason = checkovAvailable ? false : 'checkov is not installed — e2e skipped';
 
 /**

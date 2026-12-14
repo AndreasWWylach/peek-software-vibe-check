@@ -18,7 +18,7 @@ import { parsePhpstanJson, phpstanProvider } from '../src/providers/phpstan.mjs'
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/phpstan/bad.php', import.meta.url));
 
-const phpstanAvailable = commandAvailable('phpstan');
+const phpstanAvailable = await commandAvailable('phpstan');
 const skipReason = phpstanAvailable ? false : 'phpstan is not installed — e2e skipped';
 
 test('phpstan golden: undefined method/class/function fire as QA advisories', { skip: skipReason }, async () => {

@@ -22,7 +22,7 @@ const RULES_ROOT = fileURLToPath(new URL('../rules/peek', import.meta.url));
 /** Absolute path to the golden fixtures root. */
 const FIXTURES_ROOT = fileURLToPath(new URL('./golden/fixtures', import.meta.url));
 
-const semgrepAvailable = commandAvailable('semgrep');
+const semgrepAvailable = await commandAvailable('semgrep');
 const skipReason = semgrepAvailable ? false : 'semgrep is not installed — golden tests skipped';
 
 /**

@@ -17,7 +17,7 @@ import { parseHadolintJson } from '../src/providers/hadolint.mjs';
 const FIXTURE = fileURLToPath(new URL('./fixtures/hadolint/Dockerfile', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url)); // tests/ → repo root
 
-const hadolintAvailable = commandAvailable('hadolint');
+const hadolintAvailable = await commandAvailable('hadolint');
 const skipReason = hadolintAvailable ? false : 'hadolint is not installed — e2e skipped';
 
 test('hadolint golden: bad Dockerfile fires DL rules as advisory runtime findings', { skip: skipReason }, async () => {

@@ -26,12 +26,12 @@ import { commandAvailable } from '../src/proc.mjs';
 /** Absolute path to the checked-in sample app fixture. */
 const SAMPLE_APP = fileURLToPath(new URL('../examples/sample-app', import.meta.url));
 
-const semgrepAvailable = commandAvailable('semgrep');
-const madgeAvailable = commandAvailable('madge');
-const sccAvailable = commandAvailable('scc');
-const gitleaksAvailable = commandAvailable('gitleaks');
-const eslintAvailable = commandAvailable('eslint');
-const gosecAvailable = commandAvailable('gosec');
+const semgrepAvailable = await commandAvailable('semgrep');
+const madgeAvailable = await commandAvailable('madge');
+const sccAvailable = await commandAvailable('scc');
+const gitleaksAvailable = await commandAvailable('gitleaks');
+const eslintAvailable = await commandAvailable('eslint');
+const gosecAvailable = await commandAvailable('gosec');
 
 /** Absolute path to the checked-in monolithic-file fixture. */
 const MONOLITH_FIXTURE = fileURLToPath(new URL('../examples/monolith-fixture', import.meta.url));

@@ -173,7 +173,7 @@ async function main() {
     return;
   }
   if (parsed.command === 'doctor') {
-    doctor({ color: parsed.color, repoRoot: process.cwd() });
+    await doctor({ color: parsed.color, repoRoot: process.cwd() });
     return;
   }
   if (parsed.command === 'setup') {

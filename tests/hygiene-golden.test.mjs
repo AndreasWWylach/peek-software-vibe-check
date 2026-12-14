@@ -22,7 +22,7 @@ const HYGIENE_ROOT = fileURLToPath(new URL('../rules/hygiene', import.meta.url))
 /** Absolute path to the hygiene golden fixtures root. */
 const FIXTURES_ROOT = fileURLToPath(new URL('./golden/fixtures/hygiene', import.meta.url));
 
-const semgrepAvailable = commandAvailable('semgrep');
+const semgrepAvailable = await commandAvailable('semgrep');
 const skipReason = semgrepAvailable ? false : 'semgrep is not installed — hygiene golden tests skipped';
 
 /**
