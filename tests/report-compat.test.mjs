@@ -98,6 +98,7 @@ function v2Report() {
       trustBoundary: 'unknown',
       limitations: ['bounded proposition'],
     };
+    finding.assessment.confirmation = 'transitional';
   }
   const execution = /** @type {import('../src/assessment.mjs').ProviderExecution} */ (report.providerExecution?.[0]);
   execution.declaredStatus = 'completed-with-findings';
@@ -141,6 +142,11 @@ test('updated consumers read v1 reports: missing v2 fields surface as UNKNOWN, n
   assert.equal(finding.fingerprint, null);
   assert.equal(finding.findingIdentity, null);
   assert.deepEqual(finding.assessment?.evidence, { ...UNKNOWN_EVIDENCE });
+  assert.equal(
+    finding.assessment?.confirmation,
+    'unknown',
+    'pre-contract assessments are unknown — never fabricated as defect confirmation (WP0-F04)',
+  );
   const execution = normalized.providerExecution?.[0];
   assert.equal(execution?.declaredStatus, 'completed-with-findings');
   assert.equal(execution?.completeness, 'unknown');
@@ -157,6 +163,7 @@ test('updated consumers read v2 reports: v2 fields are preserved, never re-deriv
   assert.equal(finding.fingerprint, 'b'.repeat(64));
   assert.equal(finding.findingIdentity, 'c'.repeat(64));
   assert.equal(finding.assessment?.evidence?.origin, 'pattern-match');
+  assert.equal(finding.assessment?.confirmation, 'transitional', 'confirmation level survives the reader');
   assert.equal(normalized.providerExecution?.[0]?.completeness, 'complete');
 });
 

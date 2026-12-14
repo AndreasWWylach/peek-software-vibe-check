@@ -66,6 +66,11 @@ function normalizeFindingForConsumers(finding) {
   if (finding.assessment && !finding.assessment.evidence) {
     finding.assessment.evidence = /** @type {Evidence} */ ({ ...UNKNOWN_EVIDENCE });
   }
+  // WP0-F04: pre-contract assessments carry no confirmation level — surface
+  // as UNKNOWN, never fabricated as defect confirmation.
+  if (finding.assessment && !finding.assessment.confirmation) {
+    finding.assessment.confirmation = 'unknown';
+  }
   return finding;
 }
 

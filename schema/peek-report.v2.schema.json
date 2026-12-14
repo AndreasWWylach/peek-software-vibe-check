@@ -241,7 +241,7 @@
     "assessment": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["disposition", "mode", "confidence", "artifactRole", "rationale", "evidence"],
+      "required": ["disposition", "mode", "confidence", "artifactRole", "rationale", "evidence", "confirmation"],
       "properties": {
         "disposition": { "enum": ["confirmed", "suspected", "hardening", "informational", "unsupported", "suppressed"] },
         "mode": { "enum": ["fix", "investigate", "harden", "review", "none"] },
@@ -251,6 +251,10 @@
         "evidence": {
           "description": "WP0-R04 structured evidence: origin, supported proposition, three-value trust-boundary state and limitations. Confidence derives from evidence — never from diagnostic wording.",
           "$ref": "#/definitions/evidence"
+        },
+        "confirmation": {
+          "enum": ["observation", "defect", "transitional", "unknown"],
+          "description": "WP0-F04 confirmation level: observation (observation occurred only), defect (evidence-supported defect confirmation), transitional (legacy assessment NOT evidence-refined — never consumed as defect confirmation), unknown (records predating the contract)."
         }
       }
     },

@@ -19,6 +19,8 @@ import {
   assessFinding,
   assessFindings,
   canConfirm,
+  canConfirmDefect,
+  canConfirmObservation,
   confirmationRule,
   evidenceFor,
   resolveDisposition,
@@ -77,12 +79,23 @@ test('transition contract: unknown (pre-contract) evidence never confirms', () =
   assert.equal(canConfirm({ ...UNKNOWN_EVIDENCE }), false);
 });
 
-test('transition contract: application-level pattern-match evidence justifies confirmation of the bounded proposition', () => {
+test('transition contract: application-level pattern-match evidence justifies OBSERVATION-level confirmation (not defect-level)', () => {
+  assert.equal(canConfirmObservation(evidence({ origin: 'pattern-match', proposition: 'pattern-matched' })), true);
   assert.equal(canConfirm(evidence({ origin: 'pattern-match', proposition: 'pattern-matched' })), true);
+  assert.equal(canConfirmDefect(evidence({ origin: 'pattern-match', proposition: 'pattern-matched' })), false);
 });
 
-test('transition contract: advisory-database evidence justifies confirmation of component-affected', () => {
-  assert.equal(canConfirm(evidence({ origin: 'advisory-database', proposition: 'component-affected' })), true);
+test('transition contract: advisory-database evidence justifies confirmation of component-affected (not deployment/reachability)', () => {
+  assert.equal(canConfirmObservation(evidence({ origin: 'advisory-database', proposition: 'component-affected' })), true);
+  assert.equal(canConfirmDefect(evidence({ origin: 'advisory-database', proposition: 'component-affected' })), false);
+});
+
+test('transition contract: application-evidence requires a KNOWN defect proposition — the origin alone is not proof', () => {
+  assert.equal(canConfirmDefect(evidence({ origin: 'application-evidence', proposition: 'defect-demonstrated' })), true);
+  assert.equal(canConfirmDefect(evidence({ origin: 'application-evidence', proposition: 'unknown' })), false);
+  assert.equal(canConfirmDefect(evidence({ origin: 'application-evidence', proposition: 'deployment-affected' })), false);
+  assert.equal(canConfirmDefect(evidence({ origin: 'application-evidence', proposition: '' })), false);
+  assert.match(confirmationRule(evidence({ origin: 'application-evidence', proposition: 'deployment-affected' })), /unknown, unsupported or mismatched proposition/i);
 });
 
 test('pipeline: the TD-017 test-quality heuristic is SUSPECTED with investigate, never confirmed', () => {
@@ -201,14 +214,16 @@ test('transition contract: advisory evidence does NOT establish deployment, reac
   assert.match(confirmationRule(evidence({ origin: 'advisory-database', proposition: 'deployment-affected' })), /deployment, reachability or exploitability/i);
 });
 
-test('decision path: resolveDisposition confirms ONLY the proposition the evidence supports', () => {
-  const confirmed = resolveDisposition(evidence({ origin: 'pattern-match', proposition: 'pattern-matched' }), {
+test('decision path: resolveDisposition distinguishes defect-level, transitional and rejected outcomes', () => {
+  // Observation-level evidence → confirmed, but TRANSITIONAL (legacy), never defect.
+  const transitional = resolveDisposition(evidence({ origin: 'pattern-match', proposition: 'pattern-matched' }), {
     artifactRole: 'production',
     confidence: 'high',
     confirmedRationale: 'application-level pattern match',
   });
-  assert.equal(confirmed.disposition, 'confirmed');
-  assert.equal(confirmed.mode, 'fix');
+  assert.equal(transitional.disposition, 'confirmed');
+  assert.equal(transitional.mode, 'fix');
+  assert.equal(transitional.confirmation, 'transitional', 'a confirmed pattern occurrence is NOT evidence-supported defect confirmation');
 
   const notConfirmed = resolveDisposition(evidence({ origin: 'pattern-match', proposition: 'defect-demonstrated' }), {
     artifactRole: 'production',
@@ -217,17 +232,20 @@ test('decision path: resolveDisposition confirms ONLY the proposition the eviden
   });
   assert.equal(notConfirmed.disposition, 'suspected');
   assert.equal(notConfirmed.mode, 'investigate');
+  assert.equal(notConfirmed.confirmation, 'transitional');
   assert.match(notConfirmed.rationale, /does not justify confirmation/i);
   assert.match(notConfirmed.rationale, /defect-demonstrated/, 'the rejected proposition is named in the recorded rationale');
 });
 
-test('decision path: assessFinding routes through the proposition-aware confirmation contract (production integration)', () => {
-  // Sufficient application-level evidence (a provider matched THIS code) with
-  // the bounded proposition 'pattern-matched' justifies confirmation — the
-  // exact assessFinding → resolveDisposition → canConfirm chain.
+test('decision path: assessFinding routes through the three-state confirmation contract (production integration)', () => {
+  // A provider matched THIS code with the bounded proposition 'pattern-matched'
+  // — disposition/mode preserved (legacy), but labeled TRANSITIONAL: never an
+  // evidence-supported defect confirmation.
   const teardown = assessFinding(finding({ kind: 'teardown', teardownId: 'TD-033' }));
   assert.equal(teardown.disposition, 'confirmed');
+  assert.equal(teardown.mode, 'fix');
   assert.equal(teardown.evidence?.proposition, 'pattern-matched');
+  assert.equal(teardown.confirmation, 'transitional');
 
   const dependency = assessFinding(
     finding({
@@ -237,31 +255,41 @@ test('decision path: assessFinding routes through the proposition-aware confirma
   );
   assert.equal(dependency.disposition, 'confirmed');
   assert.equal(dependency.evidence?.proposition, 'component-affected');
+  assert.equal(dependency.confirmation, 'transitional');
 
   // The heuristic class is rejected by the SAME decision path.
   const heuristic = assessFinding(
     finding({ kind: 'teardown', teardownId: 'TD-017', source: { provider: 'tests', ruleId: 'no-assertions' } }),
   );
   assert.equal(heuristic.disposition, 'suspected');
+  assert.equal(heuristic.confirmation, 'transitional');
+
+  // The canonical observation-level assessment: advisory findings confirm
+  // only that the observation occurred — no defect claim, no action.
+  const advisory = assessFinding(finding({ advisory: true }));
+  assert.equal(advisory.disposition, 'informational');
+  assert.equal(advisory.mode, 'none');
+  assert.equal(advisory.confirmation, 'observation');
 });
 
-test('legacy behavior boundary: disposition semantics are preserved; the evidence proposition scopes the confirmed claim', () => {
+test('legacy behavior boundary: disposition semantics are preserved; the transitional label is machine-readable', () => {
   const assessment = assessFinding(finding({ kind: 'teardown', teardownId: 'TD-008', severity: 'critical' }));
   // The disposition contract keeps its established meaning (Phase B):
   // confirmed + fix for a provider-verified teardown match.
   assert.equal(assessment.disposition, 'confirmed');
   assert.equal(assessment.mode, 'fix');
   // The EVIDENCE scopes exactly which claim was confirmed — the bounded
-  // pattern proposition, never exposure/exploitability/authorization
-  // (semantic refinement of stronger propositions remains WP3 work).
+  // pattern proposition, never exposure/exploitability/authorization.
   assert.equal(assessment.evidence?.proposition, 'pattern-matched');
   assert.match(assessment.evidence?.limitations[0] ?? '', /does not by itself establish/i);
+  // The legacy assessment is EXPLICITLY transitional — consumers can
+  // distinguish it from evidence-supported defect confirmation without
+  // parsing rationales or provider names.
+  assert.equal(assessment.confirmation, 'transitional');
+  assert.notEqual(assessment.confirmation, 'defect');
 });
 
-test('WP0-F04 decision path: application-evidence justifies defect-level confirmation; pattern matching alone does not', () => {
-  // Defect-level confirmation requires the application-evidence origin with a
-  // defect-level proposition — sufficient application-level evidence DOES
-  // confirm the defect (contract capability; assignment is WP3 refinement).
+test('WP0-F04 decision path: application-evidence supporting the asserted defect proposition permits DEFECT confirmation', () => {
   const defectConfirmed = resolveDisposition(evidence({ origin: 'application-evidence', proposition: 'defect-demonstrated' }), {
     artifactRole: 'production',
     confidence: 'high',
@@ -269,6 +297,7 @@ test('WP0-F04 decision path: application-evidence justifies defect-level confirm
   });
   assert.equal(defectConfirmed.disposition, 'confirmed');
   assert.equal(defectConfirmed.mode, 'fix');
+  assert.equal(defectConfirmed.confirmation, 'defect', 'the only evidence-supported defect confirmation path');
   assert.equal(canConfirm(evidence({ origin: 'application-evidence', proposition: 'defect-demonstrated' })), true);
 
   // Pattern-match evidence with the SAME strong proposition cannot confirm it
@@ -281,6 +310,33 @@ test('WP0-F04 decision path: application-evidence justifies defect-level confirm
   });
   assert.equal(notConfirmed.disposition, 'suspected');
   assert.equal(notConfirmed.mode, 'investigate');
+  assert.notEqual(notConfirmed.confirmation, 'defect');
+});
+
+test('WP0-F04 decision path: application-evidence with unknown, unsupported or mismatched propositions does NOT permit defect confirmation', () => {
+  for (const proposition of ['unknown', 'deployment-affected', 'pattern-matched', '']) {
+    const rejected = resolveDisposition(evidence({ origin: 'application-evidence', proposition }), {
+      artifactRole: 'production',
+      confidence: 'high',
+      confirmedRationale: 'x',
+    });
+    assert.equal(rejected.disposition, 'suspected', `proposition '${proposition}' must not confirm a defect`);
+    assert.equal(rejected.mode, 'investigate');
+    assert.notEqual(rejected.confirmation, 'defect');
+    assert.match(rejected.rationale, /does not justify confirmation/i);
+  }
+});
+
+test('WP0-F04: missing historical evidence remains unknown and is distinguishable from defect confirmation', () => {
+  const historical = resolveDisposition({ ...UNKNOWN_EVIDENCE }, {
+    artifactRole: 'production',
+    confidence: 'high',
+    confirmedRationale: 'x',
+  });
+  assert.equal(historical.disposition, 'suspected');
+  assert.equal(historical.confirmation, 'unknown');
+  assert.notEqual(historical.confirmation, 'defect');
+  assert.notEqual(historical.confirmation, 'transitional', 'pre-contract records are unknown, not legacy-transitional');
 });
 
 test('evidenceFor: the tests-provider heuristic reports its limitation, never claims the tests are fake', () => {

@@ -18,23 +18,25 @@
  *   - every disposition carries a `rationale` — suppression without a
  *     recorded reason is forbidden by contract.
  *
- * WP0-F04 confirmation semantics: the disposition contract keeps its
- * established meaning — `confirmed` means the finding's disposition-class
- * claim (the defect class the provider verified for THIS code) is confirmed,
- * and the recorded `evidence.proposition` scopes EXACTLY which claim was
- * established. The contract distinguishes two levels:
- *   - proposition-scoped confirmation: `pattern-matched` / `component-affected`
- *     — establishes the observation's bounded claim, never exposure,
- *     exploitability, authorization failure, deployment or reachability
- *     (those limitations are recorded in the evidence);
- *   - defect-level confirmation: a stronger proposition (e.g.
- *     `defect-demonstrated`) requires the `application-evidence` origin —
- *     direct application-level supporting evidence, which pattern matching
- *     alone cannot supply.
- * Today's pipeline derives only the bounded propositions, so no disposition,
- * scoring, readiness or remediation semantics change. Establishing
- * application-level evidence and refining propositions remains the owning
- * packages' work (WP3…); WP0 does not resolve historical cohorts.
+ * WP0-F04 confirmation semantics (final): every assessment carries a
+ * machine-readable `confirmation` level — `observation` | `defect` |
+ * `transitional` | `unknown` — never interchangeable, never inferred from
+ * rationale strings or provider names:
+ *   - `observation`: the assessment confirms only that the observation
+ *     occurred (bounded evidence proposition); no defect claim.
+ *   - `defect`: the assessment confirms an application defect — the asserted
+ *     defect proposition is supported by direct application-level evidence
+ *     (`application-evidence` origin + a known defect proposition).
+ *   - `transitional`: LEGACY assessment behavior preserved for operational
+ *     compatibility (e.g. the historical `confirmed` + `fix` on a pattern
+ *     match) — explicitly NOT evidence-supported defect confirmation;
+ *     WP3 establishes application evidence, WP5/WP6 adopt the authoritative
+ *     assessment.
+ *   - `unknown`: records predating the evidence contract.
+ * Today's pipeline produces bounded propositions, so no disposition, scoring,
+ * readiness or remediation semantics change — the transitional label makes
+ * the legacy status explicit until the owning packages adopt the
+ * authoritative assessment.
  */
 import { isAbsolute, join } from 'node:path';
 import { readLine } from './secretClassify.mjs';
@@ -46,6 +48,23 @@ import { severityRank } from './scoring.mjs';
 /** @typedef {'fix' | 'investigate' | 'harden' | 'review' | 'none'} RemediationMode */
 /** @typedef {'high' | 'medium' | 'low' | 'unknown'} Confidence */
 /** @typedef {'production' | 'test' | 'build' | 'tooling' | 'unknown'} ArtifactRole */
+
+/**
+ * WP0-F04 confirmation level — the machine-readable distinction between the
+ * three confirmation states (never interchangeable, never inferred from
+ * rationale strings or provider names):
+ * - `observation`: the assessment confirms ONLY that the observation occurred
+ *   (the bounded evidence proposition is established); no defect-level claim
+ *   and no mandatory action.
+ * - `defect`: the assessment confirms an application DEFECT — the asserted
+ *   defect proposition is supported by direct application-level evidence.
+ * - `transitional`: LEGACY assessment behavior that has not yet undergone
+ *   evidence-based semantic refinement. Disposition/mode are preserved for
+ *   operational compatibility, but must NOT be represented or consumed as
+ *   evidence-supported defect confirmation.
+ * - `unknown`: no evidence basis (records predating the evidence contract).
+ * @typedef {'observation' | 'defect' | 'transitional' | 'unknown'} ConfirmationLevel
+ */
 
 /**
  * WP0 evidence contract (WP0-R04 / WP0-A03): where the evidence came from.
@@ -90,6 +109,9 @@ import { severityRank } from './scoring.mjs';
  * @property {Evidence} [evidence] - structured evidence record (WP0-R04);
  *   absent only on reports predating the evidence contract — readers must
  *   surface it as UNKNOWN, never fabricated.
+ * @property {ConfirmationLevel} [confirmation] - WP0-F04 confirmation level
+ *   (observation | defect | transitional | unknown); absent only on reports
+ *   predating the contract — readers surface it as `unknown`.
  */
 
 /**
@@ -105,50 +127,53 @@ export const UNKNOWN_EVIDENCE = Object.freeze({
 });
 
 /**
- * WP0-A03 / WP0-F04 proposition-aware confirmation contract: does the
- * available evidence justify the `confirmed` disposition FOR THE PROPOSITION
- * IT SUPPORTS?
- *
- * Confirmation is proposition-specific. Distinguish:
- * - Confirming an OBSERVATION (the pattern/component proposition actually
- *   established) from confirming the DEFECT asserted by stronger claims
- *   (exposure, exploitability, authorization failure, deployment,
- *   reachability, production relevance).
- * - `pattern-match` evidence confirms the bounded proposition
- *   `pattern-matched` — it never automatically confirms a stronger one.
- * - `advisory-database` evidence confirms the bounded proposition
- *   `component-affected` — it never establishes deployment, reachability or
- *   exploitability.
- * - HEURISTIC, CATALOG and CORROBORATION origins never confirm alone;
- *   corroboration supports the proposition actually established by the
- *   contributing observations, never a stronger one.
- * - `application-evidence` — direct application-level supporting evidence —
- *   may confirm the proposition it actually establishes, including
- *   defect-level propositions (WP0-F04).
- * - `unknown` (missing historical evidence) never confirms.
- *
- * Confirming a stronger proposition requires application-level supporting
- * evidence beyond these origins; establishing such evidence is the owning
- * packages' work (WP3…), not WP0.
- *
- * @param {Evidence} evidence
- * @returns {boolean} true when `confirmed` is justified for this proposition.
+ * Defect-level propositions: propositions whose confirmation asserts an
+ * application defect beyond mere occurrence. Minimal typed set — extensions
+ * are the owning packages' (WP3) work, not ad hoc.
+ * @type {ReadonlySet<string>}
  */
-export function canConfirm(evidence) {
+export const DEFECT_PROPOSITIONS = Object.freeze(new Set(['defect-demonstrated']));
+
+/**
+ * WP0-F04 DEFECT-level confirmation: the asserted defect proposition is
+ * supported by DIRECT APPLICATION-LEVEL evidence. The evidence origin alone
+ * is NOT proof of the proposition — the proposition must be a known defect
+ * proposition; unknown, unsupported or mismatched propositions never qualify
+ * (principal review of 9b9028a).
+ * @param {Evidence} evidence
+ * @returns {boolean}
+ */
+export function canConfirmDefect(evidence) {
+  return evidence.origin === 'application-evidence' && DEFECT_PROPOSITIONS.has(evidence.proposition);
+}
+
+/**
+ * WP0-F04 OBSERVATION-level confirmation: the bounded observation proposition
+ * the evidence actually establishes. A confirmed pattern occurrence is NOT an
+ * evidence-supported defect confirmation.
+ * @param {Evidence} evidence
+ * @returns {boolean}
+ */
+export function canConfirmObservation(evidence) {
   switch (evidence.origin) {
     case 'pattern-match':
       return evidence.proposition === 'pattern-matched';
     case 'advisory-database':
       return evidence.proposition === 'component-affected';
-    case 'application-evidence':
-      return true;
-    case 'heuristic':
-    case 'catalog':
-    case 'corroboration':
-    case 'unknown':
     default:
       return false;
   }
+}
+
+/**
+ * Either confirmation level is justified for this evidence (observation-level
+ * only, or defect-level) — see `canConfirmObservation` / `canConfirmDefect`
+ * for the distinct contracts.
+ * @param {Evidence} evidence
+ * @returns {boolean}
+ */
+export function canConfirm(evidence) {
+  return canConfirmObservation(evidence) || canConfirmDefect(evidence);
 }
 
 /**
@@ -174,26 +199,38 @@ export function confirmationRule(evidence) {
     case 'corroboration':
       return 'Cross-tool agreement supports the proposition established by the contributing observations — it does not establish a stronger proposition.';
     case 'application-evidence':
-      return `Application-level supporting evidence establishes the proposition '${evidence.proposition}' — the defect-level claim is confirmed by direct application evidence.`;
+      return DEFECT_PROPOSITIONS.has(evidence.proposition)
+        ? `Direct application-level evidence supports the asserted defect proposition '${evidence.proposition}' — defect confirmation is justified.`
+        : `Application evidence with an unknown, unsupported or mismatched proposition ('${evidence.proposition}') does NOT justify defect confirmation — the evidence origin alone is not proof of the proposition.`;
     default:
       return 'Evidence origin unknown (predates the evidence contract) — cannot reach confirmed.';
   }
 }
 
 /**
- * The single production disposition decision for evidence-gated findings:
- * `confirmed` only when `canConfirm(evidence)` holds for the proposition the
- * evidence actually supports; otherwise `suspected` with `investigate` mode
- * and a rationale that records the transition rule (WP0-F04: the confirmation
- * contract is part of the assessment DECISION PATH, not an isolated helper).
+ * The single production disposition decision for evidence-gated findings
+ * (WP0-F04): the confirmation CONTRACT is part of the assessment decision
+ * path, not an isolated helper. Three distinct outcomes, machine-readable via
+ * `assessment.confirmation`:
+ *
+ * - `canConfirmDefect(evidence)` → disposition `confirmed`, mode `fix`,
+ *   confirmation **`defect`** — evidence-supported defect confirmation.
+ * - `canConfirmObservation(evidence)` → disposition `confirmed`, mode `fix`,
+ *   confirmation **`transitional`** — LEGACY assessment preserved for
+ *   operational compatibility; the confirmed pattern occurrence is NOT an
+ *   evidence-supported defect confirmation (WP3/WP5/WP6 must adopt the
+ *   authoritative assessment before release acceptance).
+ * - otherwise → disposition `suspected`, mode `investigate`, confirmation
+ *   `transitional` (legacy), `observation` (application evidence observed but
+ *   proposition unsupported) or `unknown` (missing evidence).
  *
  * @param {Evidence} evidence
- * @param {{ artifactRole: ArtifactRole; confidence: Confidence; confirmedRationale: string }} options —
+ * @param {{ artifactRole: ArtifactRole; confidence: Confidence; confirmedRationale: string }} options -
  *   the assessment fields to use when confirmation is justified.
  * @returns {Assessment}
  */
 export function resolveDisposition(evidence, options) {
-  if (canConfirm(evidence)) {
+  if (canConfirmDefect(evidence)) {
     return {
       disposition: 'confirmed',
       mode: DEFAULT_MODE_FOR_DISPOSITION.confirmed,
@@ -201,8 +238,23 @@ export function resolveDisposition(evidence, options) {
       artifactRole: options.artifactRole,
       rationale: options.confirmedRationale,
       evidence,
+      confirmation: 'defect',
     };
   }
+  if (canConfirmObservation(evidence)) {
+    return {
+      disposition: 'confirmed',
+      mode: DEFAULT_MODE_FOR_DISPOSITION.confirmed,
+      confidence: options.confidence,
+      artifactRole: options.artifactRole,
+      rationale: options.confirmedRationale,
+      evidence,
+      // Transitional legacy assessment: disposition/mode preserved for
+      // compatibility; NOT evidence-supported defect confirmation.
+      confirmation: 'transitional',
+    };
+  }
+  const rejectedConfirmation = evidence.origin === 'unknown' ? 'unknown' : evidence.origin === 'application-evidence' ? 'observation' : 'transitional';
   return {
     disposition: 'suspected',
     mode: 'investigate',
@@ -210,6 +262,7 @@ export function resolveDisposition(evidence, options) {
     artifactRole: options.artifactRole,
     rationale: `Evidence (origin ${evidence.origin}, proposition ${evidence.proposition}) does not justify confirmation — ${confirmationRule(evidence)}`,
     evidence,
+    confirmation: rejectedConfirmation,
   };
 }
 
@@ -247,6 +300,9 @@ export function assessFinding(finding) {
       artifactRole,
       rationale: 'Provider observation, classified advisory by engine policy — reported, not scored.',
       evidence,
+      // Observation-level confirmation only: the assessment records the
+      // observation and prescribes NO action and NO defect claim.
+      confirmation: 'observation',
     };
   }
 
@@ -266,6 +322,7 @@ export function assessFinding(finding) {
       artifactRole,
       rationale: 'Credential-like value in a test fixture — validity and exposure context unverified. Establish whether it is a real credential before any rotation.',
       evidence,
+      confirmation: 'transitional',
     };
   }
 
@@ -274,10 +331,9 @@ export function assessFinding(finding) {
   // verification, not application-level evidence of a defect) — they stay
   // reported and scored, but are SUSPECTED with investigate mode until
   // supporting evidence exists.
-  if (
-    finding.source.provider === 'tests' &&
-    (finding.teardownId === 'TD-017' || finding.source.ruleId === 'no-tests')
-  ) {
+  const heuristic = finding.source.provider === 'tests' &&
+    (finding.teardownId === 'TD-017' || finding.source.ruleId === 'no-tests');
+  if (heuristic) {
     return {
       disposition: 'suspected',
       mode: 'investigate',
@@ -288,6 +344,7 @@ export function assessFinding(finding) {
           ? 'Heuristic inference from absence: no test files were found under the scanned targets. Reported and scored, but the absence of recognized tests is not application-level evidence of a defect — investigate before treating it as a confirmed finding.'
           : 'Heuristic inference: no RECOGNIZED assertion pattern was found in this test file. The file may genuinely verify nothing, or it may use a verification pattern the heuristic does not know. Reported and scored, but investigated rather than confirmed.',
       evidence,
+      confirmation: 'transitional',
     };
   }
 
@@ -430,6 +487,7 @@ export function applySourceContext(finding, repoRoot) {
         'The query executes through an unsupported transaction abstraction — its tenant-scope enforcement is not statically verifiable by this engine.',
       ],
     },
+    confirmation: 'transitional',
   };
   return finding;
 }
@@ -478,6 +536,7 @@ export function applyDockerContext(finding, repoRoot) {
         'The provider parser cannot see the `--checksum` integrity control — the match is a parser-compatibility limitation, not evidence of a missing control.',
       ],
     },
+    confirmation: 'transitional',
   };
   return finding;
 }
