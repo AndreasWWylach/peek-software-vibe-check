@@ -119,7 +119,7 @@ const semgrepAvailable = commandAvailable('semgrep');
 test(
   'materialized tenant rule fires on unscoped queries and stays silent on scoped ones',
   { skip: semgrepAvailable ? false : 'semgrep not installed — tenant-rule test skipped' },
-  () => {
+  async () => {
     // Write the materialized rule INSIDE the repo so the local Docker semgrep
     // wrapper (which mounts only the engine repo) can reach it. Native semgrep
     // (CI + real machines) reads it identically.
@@ -134,7 +134,7 @@ test(
         join(fixturesDir, 'td-008.hardened.ts'),
         join(fixturesDir, 'td-008.hardened.findmany.ts'),
       ];
-      const stdout = runCommand('semgrep', ['--config', rule, '--json', ...files]);
+      const stdout = await runCommand('semgrep', ['--config', rule, '--json', ...files]);
       const results = /** @type {Array<Record<string, any>>} */ (
         Array.isArray(JSON.parse(stdout).results) ? JSON.parse(stdout).results : []
       );
@@ -154,14 +154,14 @@ test(
 test(
   'materialized tenant rule fires on unscoped Go queries and stays silent on scoped ones',
   { skip: semgrepAvailable ? false : 'semgrep not installed — tenant-rule test skipped' },
-  () => {
+  async () => {
     const repoRulesTmp = fileURLToPath(new URL('./.tmp-tenant-rule-go', import.meta.url));
     const rule = materializeTenantRule('organization_id', ['orders', 'invoices'], repoRulesTmp);
     const fixturesDir = fileURLToPath(new URL('./fixtures/tenant-go', import.meta.url));
 
     try {
       const files = [join(fixturesDir, 'vulnerable.go'), join(fixturesDir, 'hardened.go')];
-      const stdout = runCommand('semgrep', ['--config', rule, '--json', ...files]);
+      const stdout = await runCommand('semgrep', ['--config', rule, '--json', ...files]);
       const results = /** @type {Array<Record<string, any>>} */ (
         Array.isArray(JSON.parse(stdout).results) ? JSON.parse(stdout).results : []
       );
@@ -179,14 +179,14 @@ test(
 test(
   'multi-column tenant rule is valid YAML that semgrep accepts',
   { skip: semgrepAvailable ? false : 'semgrep not installed — tenant-rule test skipped' },
-  () => {
+  async () => {
     // Regression for a colon in the unquoted multi-column message producing
     // "Invalid YAML … mapping values are not allowed here".
     const repoRulesTmp = fileURLToPath(new URL('./.tmp-tenant-rule-multi', import.meta.url));
     const rule = materializeTenantRule(['organizationId', 'workspaceId'], null, repoRulesTmp);
     const fixturesDir = fileURLToPath(new URL('./golden/fixtures/td-008', import.meta.url));
     try {
-      const stdout = runCommand('semgrep', [
+      const stdout = await runCommand('semgrep', [
         '--config', rule, '--json',
         join(fixturesDir, 'td-008.vulnerable.ts'),
       ]);
@@ -201,12 +201,12 @@ test(
 test(
   'tenant rule restricted to scoped models ignores global entities',
   { skip: semgrepAvailable ? false : 'semgrep not installed — tenant-rule test skipped' },
-  () => {
+  async () => {
     const repoRulesTmp = fileURLToPath(new URL('./.tmp-tenant-rule-scoped', import.meta.url));
     const rule = materializeTenantRule('clientId', ['ApiKey', 'RequestLog'], repoRulesTmp);
     const fixturesDir = fileURLToPath(new URL('./fixtures/tenant-scoped', import.meta.url));
     try {
-      const stdout = runCommand('semgrep', [
+      const stdout = await runCommand('semgrep', [
         '--config', rule, '--json',
         join(fixturesDir, 'scoped.vulnerable.ts'),
         join(fixturesDir, 'scoped.hardened.ts'),

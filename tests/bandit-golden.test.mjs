@@ -18,8 +18,8 @@ const FIXTURE = fileURLToPath(new URL('./fixtures/bandit/vuln.py', import.meta.u
 const banditAvailable = commandAvailable('bandit');
 const skipReason = banditAvailable ? false : 'bandit is not installed — e2e skipped';
 
-test('bandit golden: shell=True + SQL concat fire TD-042/TD-033 as scored findings', { skip: skipReason }, () => {
-  const { stdout } = runCommandCapture('bandit', ['-r', FIXTURE, '-f', 'json', '-q']);
+test('bandit golden: shell=True + SQL concat fire TD-042/TD-033 as scored findings', { skip: skipReason }, async () => {
+  const { stdout } = await runCommandCapture('bandit', ['-r', FIXTURE, '-f', 'json', '-q']);
   const findings = parseBanditJson(stdout, FIXTURE);
 
   const shell = findings.find((f) => f.teardownId === 'TD-042');

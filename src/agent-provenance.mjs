@@ -41,9 +41,9 @@ const GIT_LOG_LIMIT = 500;
  * Detect official agent markers + user-named agent-log files.
  *
  * @param {{ repoRoot: string, targets: string[], patterns: string[] }} input
- * @returns {{ signals: string[], agentLogFiles: string[] }}
+ * @returns {Promise<{ signals: string[], agentLogFiles: string[] }>}
  */
-export function detectAgentProvenance({ repoRoot, patterns }) {
+export async function detectAgentProvenance({ repoRoot, patterns }) {
   /** @type {Set<string>} */
   const signalSet = new Set();
 
@@ -55,7 +55,7 @@ export function detectAgentProvenance({ repoRoot, patterns }) {
   // Guarded: a non-git folder (or a missing `git`) simply contributes nothing.
   if (existsSync(join(repoRoot, '.git'))) {
     try {
-      const { status, stdout } = runCommandCapture(
+      const { status, stdout } = await runCommandCapture(
         'git',
         ['log', '--format=%B', '-n', String(GIT_LOG_LIMIT)],
         { cwd: repoRoot },

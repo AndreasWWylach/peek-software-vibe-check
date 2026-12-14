@@ -86,7 +86,7 @@ export const sccProvider = {
     /** @type {Finding[]} */
     const findings = [];
     for (const target of targets) {
-      const stdout = runCommand(
+      const stdout = await runCommand(
         'scc',
         [
           '--by-file', '--format', 'json', '--no-complexity', '--no-cocomo', '--no-gitignore',

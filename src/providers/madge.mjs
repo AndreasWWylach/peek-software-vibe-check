@@ -53,7 +53,7 @@ export const madgeProvider = {
     for (const target of targets) {
       // `runCommandCapture` because madge exits 1 when cycles are found (the
       // JSON is still written to stdout — mirroring osv-scanner's convention).
-      const { stdout } = runCommandCapture(
+      const { stdout } = await runCommandCapture(
         'madge',
         ['--circular', '--json', '--no-spinner', '--extensions', 'js,mjs,cjs,jsx,ts,tsx', target],
         { cwd: ctx.repoRoot },

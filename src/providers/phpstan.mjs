@@ -42,7 +42,7 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { IGNORED_DIRS } from '../ignore.mjs';
-import { commandAvailable, runCommandCapture } from '../proc.mjs';
+import { commandAvailable, PHPSTAN_TIMEOUT_MS, runCommandCapture } from '../proc.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').ScanConfig} ScanConfig */
@@ -283,7 +283,9 @@ export const phpstanProvider = {
     const args = ['analyse', '-c', neon, '--no-progress', '--no-ansi', '--error-format=json'];
     if (autoloadFile) args.push('--autoload-file', autoloadFile);
     try {
-      const { status, stdout } = runCommandCapture('phpstan', args, { cwd: appRoot });
+      // D-WP1-2: 300 s per-invocation ceiling; WP1-B enforces the cumulative
+      // budget across the truncation-retry attempts.
+      const { status, stdout } = await runCommandCapture('phpstan', args, { cwd: appRoot, timeoutMs: PHPSTAN_TIMEOUT_MS });
       // I-02a: recognized output structure is NOT equivalent to a completed
       // analysis. Tool-level errors (non-file errors in the classic shape,
       // `result: failed` without diagnostics in 2.4) keep their per-file

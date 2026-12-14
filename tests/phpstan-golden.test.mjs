@@ -21,7 +21,7 @@ const FIXTURE = fileURLToPath(new URL('./fixtures/phpstan/bad.php', import.meta.
 const phpstanAvailable = commandAvailable('phpstan');
 const skipReason = phpstanAvailable ? false : 'phpstan is not installed — e2e skipped';
 
-test('phpstan golden: undefined method/class/function fire as QA advisories', { skip: skipReason }, () => {
+test('phpstan golden: undefined method/class/function fire as QA advisories', { skip: skipReason }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'vibe-check-phpstan-golden-'));
   try {
     const neon = join(dir, 'phpstan.neon');
@@ -38,7 +38,7 @@ test('phpstan golden: undefined method/class/function fire as QA advisories', { 
       'utf8',
     );
 
-    const { stdout } = runCommandCapture('phpstan', ['analyse', '-c', neon, '--no-progress', '--no-ansi', '--error-format=json']);
+    const { stdout } = await runCommandCapture('phpstan', ['analyse', '-c', neon, '--no-progress', '--no-ansi', '--error-format=json']);
     const findings = parsePhpstanJson(stdout, fileURLToPath(new URL('./fixtures/phpstan', import.meta.url)));
     const ids = findings.map((f) => f.source.ruleId);
 

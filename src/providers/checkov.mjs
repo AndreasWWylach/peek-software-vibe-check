@@ -93,7 +93,7 @@ export const checkovProvider = {
     }
 
     ctx.log(`  ${iacFiles.length} IaC file(s) — scanning`);
-    const { stdout } = runCommandCapture('checkov', buildScanArgs(ctx.repoRoot, iacFiles), { cwd: ctx.repoRoot });
+    const { stdout } = await runCommandCapture('checkov', buildScanArgs(ctx.repoRoot, iacFiles), { cwd: ctx.repoRoot });
     return parseCheckovJson(stdout, ctx.repoRoot);
   },
 };

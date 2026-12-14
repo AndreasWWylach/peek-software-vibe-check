@@ -48,7 +48,7 @@ export const hadolintProvider = {
 
     ctx.log(`  ${dockerfiles.length} Dockerfile(s) — linting`);
     const args = ['--format', 'json', ...dockerfiles.map((file) => join(ctx.repoRoot, file))];
-    const { stdout } = runCommandCapture('hadolint', args);
+    const { stdout } = await runCommandCapture('hadolint', args);
     return parseHadolintJson(stdout, ctx.repoRoot);
   },
 };

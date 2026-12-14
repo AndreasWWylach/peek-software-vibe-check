@@ -62,7 +62,7 @@ export const banditProvider = {
       return [];
     }
     const args = ['-r', ...targets, '-f', 'json', '-q'];
-    const { stdout } = runCommandCapture('bandit', args, { cwd: ctx.repoRoot });
+    const { stdout } = await runCommandCapture('bandit', args, { cwd: ctx.repoRoot });
     return enrichTeardowns(parseBanditJson(stdout, ctx.repoRoot));
   },
 };

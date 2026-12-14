@@ -18,8 +18,8 @@ const FIXTURES_ROOT = fileURLToPath(new URL('./fixtures/gosec', import.meta.url)
 const gosecAvailable = commandAvailable('gosec');
 const skipReason = gosecAvailable ? false : 'gosec is not installed — e2e skipped';
 
-test('gosec golden: command + SQL concat fire TD-042/TD-033 as scored findings', { skip: skipReason }, () => {
-  const { stdout } = runCommandCapture('gosec', ['-fmt', 'json', '-quiet', './...'], { cwd: FIXTURES_ROOT });
+test('gosec golden: command + SQL concat fire TD-042/TD-033 as scored findings', { skip: skipReason }, async () => {
+  const { stdout } = await runCommandCapture('gosec', ['-fmt', 'json', '-quiet', './...'], { cwd: FIXTURES_ROOT });
   const findings = parseGosecJson(stdout, FIXTURES_ROOT);
 
   const shell = findings.find((f) => f.teardownId === 'TD-042');

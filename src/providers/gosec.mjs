@@ -102,7 +102,7 @@ export const gosecProvider = {
       ctx.log('  no go.mod/go.sum at repo root — skipping');
       return [];
     }
-    const { stdout } = runCommandCapture('gosec', ['-fmt', 'json', '-quiet', './...'], { cwd: ctx.repoRoot });
+    const { stdout } = await runCommandCapture('gosec', ['-fmt', 'json', '-quiet', './...'], { cwd: ctx.repoRoot });
     const enriched = await enrichTeardowns(parseGosecJson(stdout, ctx.repoRoot));
     // A5: gosec reports the number of analyzed files in its own Stats block.
     let analyzedFiles = /** @type {number | null} */ (null);

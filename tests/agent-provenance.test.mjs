@@ -18,7 +18,7 @@ import { commandAvailable } from '../src/proc.mjs';
 /** @returns {string} a fresh temp dir. */
 const tempDir = () => mkdtempSync(join(tmpdir(), 'vibe-check-provenance-'));
 
-test('detects official instruction/config markers', () => {
+test('detects official instruction/config markers', async () => {
   const dir = tempDir();
   try {
     mkdirSync(join(dir, '.github'), { recursive: true });
@@ -26,7 +26,7 @@ test('detects official instruction/config markers', () => {
     writeFileSync(join(dir, 'AGENTS.md'), '# agents\n');
     writeFileSync(join(dir, '.cursorrules'), 'some rules\n');
     writeFileSync(join(dir, '.github', 'copilot-instructions.md'), '');
-    const result = detectAgentProvenance({ repoRoot: dir, targets: [dir], patterns: [] });
+    const result = await detectAgentProvenance({ repoRoot: dir, targets: [dir], patterns: [] });
     assert.ok(result.signals.includes('Claude Code (CLAUDE.md)'));
     assert.ok(result.signals.includes('Agent instructions (AGENTS.md)'));
     assert.ok(result.signals.includes('Cursor (.cursorrules)'));
@@ -37,7 +37,7 @@ test('detects official instruction/config markers', () => {
   }
 });
 
-test('finds user-named agent-log files by glob pattern', () => {
+test('finds user-named agent-log files by glob pattern', async () => {
   const dir = tempDir();
   try {
     mkdirSync(join(dir, 'docs'), { recursive: true });
@@ -45,7 +45,7 @@ test('finds user-named agent-log files by glob pattern', () => {
     writeFileSync(join(dir, 'docs', 'BUILD_RUN_2026-11-16.md'), 'run');
     writeFileSync(join(dir, 'docs', 'UI_REVIEW_2026-11-17.md'), 'review');
     writeFileSync(join(dir, 'src', 'app.ts'), 'export {}');
-    const result = detectAgentProvenance({
+    const result = await detectAgentProvenance({
       repoRoot: dir,
       targets: [join(dir, 'src')],
       patterns: ['BUILD_RUN_*.md', 'UI_REVIEW_*.md'],
@@ -57,12 +57,12 @@ test('finds user-named agent-log files by glob pattern', () => {
   }
 });
 
-test('reports nothing for a plain repo', () => {
+test('reports nothing for a plain repo', async () => {
   const dir = tempDir();
   try {
     mkdirSync(join(dir, 'src'), { recursive: true });
     writeFileSync(join(dir, 'src', 'app.ts'), 'export {}');
-    const result = detectAgentProvenance({ repoRoot: dir, targets: [join(dir, 'src')], patterns: [] });
+    const result = await detectAgentProvenance({ repoRoot: dir, targets: [join(dir, 'src')], patterns: [] });
     assert.deepEqual(result.signals, []);
     assert.deepEqual(result.agentLogFiles, []);
   } finally {
@@ -70,7 +70,7 @@ test('reports nothing for a plain repo', () => {
   }
 });
 
-test('detects Claude Code commit trailers in git history', { skip: !commandAvailable('git') }, () => {
+test('detects Claude Code commit trailers in git history', { skip: !commandAvailable('git') }, async () => {
   const dir = tempDir();
   try {
     execFileSync('git', ['init', '-q'], { cwd: dir });
@@ -86,7 +86,7 @@ test('detects Claude Code commit trailers in git history', { skip: !commandAvail
       { cwd: dir },
     );
 
-    const result = detectAgentProvenance({ repoRoot: dir, targets: [dir], patterns: [] });
+    const result = await detectAgentProvenance({ repoRoot: dir, targets: [dir], patterns: [] });
     assert.ok(result.signals.includes('Claude Code (Co-Authored-By commit trailer)'), JSON.stringify(result.signals));
     assert.ok(result.signals.includes('Claude Code (Claude-Session commit trailer)'), JSON.stringify(result.signals));
   } finally {

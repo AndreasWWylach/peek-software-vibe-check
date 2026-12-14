@@ -99,7 +99,7 @@ export const eslintProvider = {
 
     // eslint exits 1 when errors are present (warnings-only exits 0; a
     // files-not-matched situation exits 2) — capture stdout in all cases.
-    const { stdout } = runCommandCapture(
+    const { stdout } = await runCommandCapture(
       'eslint',
       ['--config', configArg, '--format', 'json', '--no-warn-ignored', ...targets],
       { cwd: ctx.repoRoot },

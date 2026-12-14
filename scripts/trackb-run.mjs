@@ -60,9 +60,9 @@ function caseFiles(tdId, caseId) {
  * @param {string[]} files
  * @returns {number}
  */
-function semgrepMatchCount(configArg, files) {
+async function semgrepMatchCount(configArg, files) {
   const args = ['--config', configArg, '--json', ...files];
-  const stdout = runCommand('semgrep', args);
+  const stdout = await runCommand('semgrep', args);
   const parsed = JSON.parse(stdout);
   const results = /** @type {Array<Record<string, any>>} */ (Array.isArray(parsed.results) ? parsed.results : []);
   return results.length;
@@ -91,17 +91,17 @@ function materializedRulePath(materialize) {
  * @param {string | null} materializedRule — pre-built TD-008 rule path.
  * @returns {{ count: number | null; skipped: string | null }}
  */
-function runCase(tdId, mechanism, ruleDir, caseId, materializedRule) {
+async function runCase(tdId, mechanism, ruleDir, caseId, materializedRule) {
   const files = caseFiles(tdId, caseId);
   if (mechanism === 'semgrep' || mechanism === 'semgrep-materialized') {
     if (!semgrepAvailable) return { count: null, skipped: 'semgrep not installed' };
     const configArg = mechanism === 'semgrep-materialized' ? materializedRule : join(RULES_ROOT, tdId);
-    return { count: semgrepMatchCount(/** @type {string} */ (configArg), files), skipped: null };
+    return { count: await semgrepMatchCount(/** @type {string} */ (configArg), files), skipped: null };
   }
   if (mechanism === 'gosec') {
     if (!gosecAvailable) return { count: null, skipped: 'gosec not installed' };
     const moduleDir = join(FIXTURES_ROOT, 'td-016');
-    const { stdout } = runCommandCapture('gosec', ['-fmt', 'json', '-quiet', './...'], { cwd: moduleDir });
+    const { stdout } = await runCommandCapture('gosec', ['-fmt', 'json', '-quiet', './...'], { cwd: moduleDir });
     const findings = parseGosecJson(stdout, moduleDir).filter((f) => f.teardownId === 'TD-016');
     // Findings carry module-relative paths (`<case>/main.go`) — count per case.
     return { count: findings.filter((f) => f.file.startsWith(`${caseId}/`)).length, skipped: null };
@@ -120,7 +120,7 @@ for (const [tdId, spec] of Object.entries(manifest.cases)) {
       ? materializedRulePath(/** @type {any} */ (spec).materialize)
       : null;
   for (const caseId of CASE_IDS) {
-    const { count, skipped } = runCase(tdId, mechanism, ruleDir, caseId, materializedRule);
+    const { count, skipped } = await runCase(tdId, mechanism, ruleDir, caseId, materializedRule);
     const expected = /** @type {'detect' | 'silent'} */ (expect[caseId]);
     const pass = skipped !== null ? null : expected === 'detect' ? (count ?? 0) > 0 : (count ?? 0) === 0;
     results.push({ td: tdId, case: caseId, mechanism, expected, count, skipped, pass });

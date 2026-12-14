@@ -29,9 +29,9 @@ const skipReason = semgrepAvailable ? false : 'semgrep is not installed — gold
  * Run semgrep once over a TD's fixture files and return a per-file finding count.
  * @param {string} ruleDir — `rules/peek/<TD-id>`.
  * @param {string[]} fixturePaths — absolute paths to the fixture files.
- * @returns {Map<string, number>} fixture basename → finding count.
+ * @returns {Promise<Map<string, number>>} fixture basename → finding count.
  */
-function scanFixtures(ruleDir, fixturePaths) {
+async function scanFixtures(ruleDir, fixturePaths) {
   if (!existsSync(ruleDir)) {
     throw new Error(`No rule directory for golden fixtures: ${ruleDir}`);
   }
@@ -47,7 +47,7 @@ function scanFixtures(ruleDir, fixturePaths) {
   for (const file of ruleFiles) args.push('--config', file);
   args.push('--json', ...fixturePaths);
 
-  const stdout = runCommand('semgrep', args);
+  const stdout = await runCommand('semgrep', args);
   const parsed = JSON.parse(stdout);
   const results = /** @type {Array<Record<string, any>>} */ (Array.isArray(parsed.results) ? parsed.results : []);
 
@@ -71,7 +71,7 @@ for (const entry of readdirSync(FIXTURES_ROOT)) {
   const ruleDir = join(RULES_ROOT, tdId);
   const fixtures = readdirSync(fixtureDir);
   const fixturePaths = fixtures.map((file) => join(fixtureDir, file));
-  const counts = semgrepAvailable ? scanFixtures(ruleDir, fixturePaths) : new Map();
+  const counts = semgrepAvailable ? await scanFixtures(ruleDir, fixturePaths) : new Map();
 
   for (const fixture of fixtures) {
     const mustFire = fixture.includes('.vulnerable.');
@@ -79,7 +79,7 @@ for (const entry of readdirSync(FIXTURES_ROOT)) {
     if (!mustFire && !isHardened) continue;
 
     const expectation = mustFire ? 'fires' : 'is silent';
-    test(`golden: ${tdId} ${expectation} on ${fixture}`, { skip: skipReason }, () => {
+    test(`golden: ${tdId} ${expectation} on ${fixture}`, { skip: skipReason }, async () => {
       const count = counts.get(fixture) ?? 0;
       if (mustFire) {
         assert.ok(count > 0, `expected ${tdId} to fire on ${fixture}, got ${count} finding(s)`);

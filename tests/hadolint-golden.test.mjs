@@ -20,8 +20,8 @@ const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url)); // tests/ → r
 const hadolintAvailable = commandAvailable('hadolint');
 const skipReason = hadolintAvailable ? false : 'hadolint is not installed — e2e skipped';
 
-test('hadolint golden: bad Dockerfile fires DL rules as advisory runtime findings', { skip: skipReason }, () => {
-  const { stdout } = runCommandCapture('hadolint', ['--format', 'json', FIXTURE]);
+test('hadolint golden: bad Dockerfile fires DL rules as advisory runtime findings', { skip: skipReason }, async () => {
+  const { stdout } = await runCommandCapture('hadolint', ['--format', 'json', FIXTURE]);
   const findings = parseHadolintJson(stdout, REPO_ROOT);
   const codes = findings.map((f) => f.source.ruleId);
   assert.ok(codes.includes('DL3006'), `expected DL3006, got ${codes.join(', ')}`);

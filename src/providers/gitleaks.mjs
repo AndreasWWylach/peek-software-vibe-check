@@ -109,7 +109,7 @@ export const gitleaksProvider = {
     for (const target of targets) {
       // `runCommandCapture` because gitleaks exits 1 when leaks are found (the
       // JSON report is still written to stdout via `--report-path -`).
-      const { stdout } = runCommandCapture(
+      const { stdout } = await runCommandCapture(
         'gitleaks',
         ['detect', '--no-git', '--source', target, '--report-format', 'json', '--report-path', '-'],
         { cwd: ctx.repoRoot },

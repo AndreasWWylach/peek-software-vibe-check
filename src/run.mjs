@@ -58,6 +58,37 @@ import { ENGINE_NAME, ENGINE_VERSION, readCommit } from './version.mjs';
 /** @typedef {import('./types.mjs').RunContext} RunContext */
 /** @typedef {import('./types.mjs').DisabledCheck} DisabledCheck */
 
+/**
+ * The canonical provider registry (WP1-R06: every provider is listed here and
+ * assigned an explicit adoption checkpoint in the WP1 adoption matrix — no
+ * provider may silently escape the execution-integrity contract). The baseline
+ * fixture `tests/wp1a-baseline.test.mjs` iterates this exact list.
+ * @type {import('./types.mjs').Provider[]}
+ */
+export const PROVIDERS = [
+  semgrepProvider,
+  osvProvider,
+  madgeProvider,
+  sccProvider,
+  gitleaksProvider,
+  eslintProvider,
+  testsProvider,
+  firebaseProvider,
+  rlsProvider,
+  csrfProvider,
+  corsProvider,
+  depsProvider,
+  headersProvider,
+  rateLimitProvider,
+  ciProvider,
+  checkovProvider,
+  hadolintProvider,
+  trivyProvider,
+  banditProvider,
+  gosecProvider,
+  phpstanProvider,
+];
+
 /** Absolute path to the published report schema (used for the output self-check).
  *  The engine emits schema v2 (foundation contracts); the v1 schema remains
  *  preserved for historical archives and version-aware consumers. */
@@ -136,7 +167,7 @@ export async function run(configPath, options) {
 
   // Agent provenance — official AI-coding tool markers + any custom agent-log
   // files the user named in the config. Report-level context, never scored.
-  const agentProvenance = detectAgentProvenance({
+  const agentProvenance = await detectAgentProvenance({
     repoRoot: options.repoRoot,
     targets,
     patterns: readAgentLogPatterns(config),
@@ -145,11 +176,7 @@ export async function run(configPath, options) {
     log(`  agent provenance: ${agentProvenance.signals.join('; ')}`);
   }
 
-  const { findings, skipped, executions } = await runProviders(
-    [semgrepProvider, osvProvider, madgeProvider, sccProvider, gitleaksProvider, eslintProvider, testsProvider, firebaseProvider, rlsProvider, csrfProvider, corsProvider, depsProvider, headersProvider, rateLimitProvider, ciProvider, checkovProvider, hadolintProvider, trivyProvider, banditProvider, gosecProvider, phpstanProvider],
-    config,
-    ctx,
-  );
+  const { findings, skipped, executions } = await runProviders(PROVIDERS, config, ctx);
   // WP0 identity contract: every provider diagnostic receives its observation
   // identity BEFORE normalization (dedupe/corroboration), so legitimate merges
   // can preserve the contributing `observationIds`. Distinct observations must

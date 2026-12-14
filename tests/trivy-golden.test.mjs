@@ -19,8 +19,8 @@ const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url)); // tests/ → r
 const trivyAvailable = commandAvailable('trivy');
 const skipReason = trivyAvailable ? false : 'trivy is not installed — e2e skipped';
 
-test('trivy golden: stripe fixture fires stripe-secret-token as advisory security finding', { skip: skipReason }, () => {
-  const { stdout } = runCommandCapture('trivy', ['fs', '--scanners', 'secret', '--format', 'json', '--quiet', FIXTURE]);
+test('trivy golden: stripe fixture fires stripe-secret-token as advisory security finding', { skip: skipReason }, async () => {
+  const { stdout } = await runCommandCapture('trivy', ['fs', '--scanners', 'secret', '--format', 'json', '--quiet', FIXTURE]);
   const findings = parseTrivyJson(stdout, REPO_ROOT);
   assert.ok(findings.length >= 1, 'expected at least one secret finding');
   const secret = findings.find((f) => f.source.ruleId === 'stripe-secret-token');

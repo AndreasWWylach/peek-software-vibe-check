@@ -27,10 +27,10 @@ const skipReason = checkovAvailable ? false : 'checkov is not installed — e2e 
 /**
  * Run checkov over one fixture file (as the provider would) and parse it.
  * @param {string} name — fixture basename.
- * @returns {import('../src/types.mjs').Finding[]}
+ * @returns {Promise<import('../src/types.mjs').Finding[]>}
  */
-function scanFixture(name) {
-  const { stdout } = runCommandCapture('checkov', [
+async function scanFixture(name) {
+  const { stdout } = await runCommandCapture('checkov', [
     '--output', 'json',
     '--quiet',
     '--skip-framework', 'secrets',
@@ -39,8 +39,8 @@ function scanFixture(name) {
   return parseCheckovJson(stdout, FIXTURES_ROOT);
 }
 
-test('checkov golden: Dockerfile fires CKV_DOCKER_2/3 as advisory runtime findings', { skip: skipReason }, () => {
-  const findings = scanFixture('Dockerfile');
+test('checkov golden: Dockerfile fires CKV_DOCKER_2/3 as advisory runtime findings', { skip: skipReason }, async () => {
+  const findings = await scanFixture('Dockerfile');
   const ids = findings.map((f) => f.source.ruleId);
   assert.ok(ids.includes('CKV_DOCKER_2'), `expected CKV_DOCKER_2, got ${ids.join(', ')}`);
   assert.ok(ids.includes('CKV_DOCKER_3'), `expected CKV_DOCKER_3, got ${ids.join(', ')}`);
@@ -51,8 +51,8 @@ test('checkov golden: Dockerfile fires CKV_DOCKER_2/3 as advisory runtime findin
   }
 });
 
-test('checkov golden: IAM fixture fires wildcard checks as scored high security findings', { skip: skipReason }, () => {
-  const findings = scanFixture('iam.tf');
+test('checkov golden: IAM fixture fires wildcard checks as scored high security findings', { skip: skipReason }, async () => {
+  const findings = await scanFixture('iam.tf');
   const ids = findings.map((f) => f.source.ruleId);
   assert.ok(ids.includes('CKV_AWS_63'), `expected CKV_AWS_63 (Action wildcard), got ${ids.join(', ')}`);
   const scored = findings.filter((f) => !f.advisory);

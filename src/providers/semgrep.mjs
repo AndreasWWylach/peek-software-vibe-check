@@ -323,7 +323,7 @@ export const semgrepProvider = {
     // No existing targets → nothing for semgrep to scan.
     if (!args.some((arg) => !arg.startsWith('--'))) return [];
 
-    const stdout = runCommand('semgrep', args, { cwd: ctx.repoRoot });
+    const stdout = await runCommand('semgrep', args, { cwd: ctx.repoRoot });
     const findings = parseSemgrepJson(stdout, ctx.repoRoot)
       .filter((finding) => !isIgnoredDir(finding.file) && !isVendoredPath(finding.file))
       // Value-level classification (A3): public-by-design / inert TD-016

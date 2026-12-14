@@ -29,10 +29,10 @@ const skipReason = semgrepAvailable ? false : 'semgrep is not installed — hygi
  * Run semgrep once over a hygiene rule file and return a per-file finding count.
  * @param {string} ruleFile — `rules/hygiene/<name>.yaml`.
  * @param {string[]} fixturePaths — absolute paths to the fixture files.
- * @returns {Map<string, number>} fixture basename → finding count.
+ * @returns {Promise<Map<string, number>>} fixture basename → finding count.
  */
-function scanFixtures(ruleFile, fixturePaths) {
-  const stdout = runCommand('semgrep', ['--config', ruleFile, '--json', '--no-git-ignore', ...fixturePaths]);
+async function scanFixtures(ruleFile, fixturePaths) {
+  const stdout = await runCommand('semgrep', ['--config', ruleFile, '--json', '--no-git-ignore', ...fixturePaths]);
   const parsed = JSON.parse(stdout);
   const results = /** @type {Array<Record<string, any>>} */ (Array.isArray(parsed.results) ? parsed.results : []);
 
@@ -53,7 +53,7 @@ for (const entry of readdirSync(HYGIENE_ROOT)) {
   const fixtureDir = join(FIXTURES_ROOT, name);
   const fixtures = existsSync(fixtureDir) ? readdirSync(fixtureDir) : [];
   const fixturePaths = fixtures.map((file) => join(fixtureDir, file));
-  const counts = semgrepAvailable ? scanFixtures(ruleFile, fixturePaths) : new Map();
+  const counts = semgrepAvailable ? await scanFixtures(ruleFile, fixturePaths) : new Map();
 
   for (const fixture of fixtures) {
     const mustFire = fixture.includes('.vulnerable.');
@@ -61,7 +61,7 @@ for (const entry of readdirSync(HYGIENE_ROOT)) {
     if (!mustFire && !isHardened) continue;
 
     const expectation = mustFire ? 'fires' : 'is silent';
-    test(`hygiene golden: ${name} ${expectation} on ${fixture}`, { skip: skipReason }, () => {
+    test(`hygiene golden: ${name} ${expectation} on ${fixture}`, { skip: skipReason }, async () => {
       const count = counts.get(fixture) ?? 0;
       if (mustFire) {
         assert.ok(count > 0, `expected ${name} to fire on ${fixture}, got ${count} finding(s)`);

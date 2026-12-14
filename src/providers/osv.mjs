@@ -108,7 +108,7 @@ export const osvProvider = {
     // `--allow-no-lockfiles` keeps a lockfile-less repo a 0-finding result
     // (not an error). osv-scanner exits non-zero when it FINDS vulns, so
     // capture stdout regardless of exit status.
-    const { stdout } = runCommandCapture(
+    const { stdout } = await runCommandCapture(
       'osv-scanner',
       ['scan', 'source', '--format', 'json', '--allow-no-lockfiles', '-r', ...scanTargets],
       { cwd: ctx.repoRoot },

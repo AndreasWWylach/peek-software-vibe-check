@@ -80,7 +80,7 @@ export const trivyProvider = {
       '--quiet',
       '--skip-dirs', skipDirs,
     ];
-    const { stdout } = runCommandCapture('trivy', args);
+    const { stdout } = await runCommandCapture('trivy', args);
     return parseTrivyJson(stdout, ctx.repoRoot);
   },
 };
