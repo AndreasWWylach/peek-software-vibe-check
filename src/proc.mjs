@@ -25,12 +25,22 @@
  * (F05). Because of the detached spawn, an engine killed with SIGKILL does not
  * reap its analyzers on POSIX.
  *
+ * **Explicit termination outcomes (S04).** The guarded termination operation
+ * RETURNS an outcome: `'attempted'` (a signal-delivery operation was actually
+ * invoked — best effort, never verified success) or a `'refused: …'` guard
+ * refusal (leader already exited, or invalid target). Delivered termination
+ * evidence derives from that outcome, never from process state alone: a
+ * guard-refused operation is NEVER represented as attempted.
+ *
  * **No signal is ever sent after the leader has exited.** The escalation
  * timer is cleared the moment the child's `exit` event fires; settlement and
  * final cleanup happen on `exit`, never on `close` (descendants can retain
  * inherited output pipes indefinitely). Sending SIGKILL to a process group
  * after the leader died would target a potentially RECYCLED pid and kill an
- * unrelated process group — that hazard is eliminated by construction.
+ * unrelated process group — that hazard is eliminated by construction. Note:
+ * `exited` is an OBSERVED leader-exit event (the Node `exit` event), not an
+ * atomic process-identity guarantee — the pid-reuse window is narrowed by
+ * construction and by the fixture identity contracts, but not eliminated.
  *
  * **Post-exit drain (R03/A03).** On `exit` the read ends stay attached for a
  * bounded drain period (`POST_EXIT_DRAIN_MS` = 500 ms) so bytes still in
@@ -242,21 +252,34 @@ export class ProviderTimeoutError extends Error {
    * @param {string} command
    * @param {string[]} args
    * @param {number} timeoutMs
+   * @param {boolean} [terminationAttempted] - the ACTUAL outcome of the guarded
+   *   termination operation (S04): true when a signal-delivery operation was
+   *   invoked, false when the termination guard refused before any delivery.
+   *   Defaults to true for callers constructing the historical contract shape.
    */
-  constructor(command, args, timeoutMs) {
+  constructor(command, args, timeoutMs, terminationAttempted = true) {
     super(
-      `\`${command} ${args.join(' ')}\` exceeded its ${timeoutMs} ms execution budget — SIGTERM termination ` +
-        `attempt initiated; SIGKILL escalation scheduled after the ${TERMINATION_GRACE_MS} ms grace period ` +
-        `(escalation is scheduled, not attempted, and is cancelled if process exit is observed); termination ` +
-        `outcome not independently verified. Partial output was discarded.`,
+      `\`${command} ${args.join(' ')}\` exceeded its ${timeoutMs} ms execution budget — ` +
+        (terminationAttempted
+          ? `SIGTERM termination attempt initiated; SIGKILL escalation scheduled after the ` +
+            `${TERMINATION_GRACE_MS} ms grace period ` +
+            `(escalation is scheduled, not attempted, and is cancelled if process exit is observed); `
+          : `the termination guard refused a signal delivery (invalid target) — NO termination attempt was made; `) +
+        `termination outcome not independently verified. Partial output was discarded.`,
     );
     this.name = 'ProviderTimeoutError';
     /**
-     * Immutable delivery-time termination record (R04/A04): a frozen snapshot
-     * of the facts known when this error was delivered. Never mutated.
-     * @type {{ sigterm: 'attempted'; escalation: 'scheduled'; verified: false }}
+     * Immutable delivery-time termination record (R04/A04/S04): a frozen
+     * snapshot of the facts known when this error was delivered — derived
+     * from the termination operation's ACTUAL outcome, never from process
+     * state alone. Never mutated.
+     * @type {{ sigterm: 'attempted' | 'not-attempted'; escalation: 'scheduled' | 'none'; verified: false }}
      */
-    this.termination = Object.freeze({ sigterm: 'attempted', escalation: 'scheduled', verified: false });
+    this.termination = Object.freeze(
+      terminationAttempted
+        ? { sigterm: 'attempted', escalation: 'scheduled', verified: false }
+        : { sigterm: 'not-attempted', escalation: 'none', verified: false },
+    );
   }
 }
 
@@ -266,18 +289,21 @@ export class ProviderCaptureLimitError extends Error {
    * @param {string} command
    * @param {'stdout' | 'stderr'} stream
    * @param {number} limitBytes
-   * @param {{ terminationAttempted?: boolean }} [options] - whether a SIGTERM
-   *   attempt was issued at failure time (false when the leader had already
-   *   exited - no post-exit signal is ever sent).
+   * @param {{ terminationAttempted?: boolean; refusalReason?: string }} [options] -
+   *   `terminationAttempted`: the ACTUAL outcome of the guarded termination
+   *   operation (S04) — true when a signal-delivery operation was invoked.
+   *   `refusalReason`: the guard's refusal outcome when not attempted
+   *   (truthful at delivery time; defaults to the leader-already-exited case).
    */
   constructor(command, stream, limitBytes, options = {}) {
     const attempted = options.terminationAttempted ?? true;
+    const refusalReason = options.refusalReason ?? 'the process had already exited';
     super(
       `\`${command}\` exceeded the ${stream} capture budget (${limitBytes} bytes) — output retention stopped; ` +
         (attempted
           ? `SIGTERM termination attempt initiated; SIGKILL escalation scheduled after the ` +
             `${TERMINATION_GRACE_MS} ms grace period (scheduled, not attempted; cancelled if process exit is observed).`
-          : `the process had already exited — NO termination attempt was made.`) +
+          : `the termination guard refused a signal delivery (${refusalReason}) — NO termination attempt was made.`) +
         ` Termination outcome not independently verified. Output was discarded rather than truncated silently.`,
     );
     this.name = 'ProviderCaptureLimitError';
@@ -332,11 +358,31 @@ export class ProviderCaptureIncompleteError extends Error {
  * validate negative pids, so this predicate is load-bearing in production
  * AND is imported by the contract fixtures to validate recording and
  * interception paths alike.
+ *
+ * S02: this is the SIGNAL-TARGET contract. Negative process-group ids are
+ * deliberately permitted here — they are legitimate `process.kill` targets
+ * on POSIX. INDIVIDUAL process identity (fixture identities, child pids,
+ * `ChildProcess.prototype.kill` wrappers) must use `isValidIndividualPid`
+ * instead: a group id is never an individual identity.
  * @param {unknown} pid
  * @returns {boolean}
  */
 export function isSafeSignalTarget(pid) {
   return typeof pid === 'number' && Number.isInteger(pid) && pid !== 0 && pid !== 1 && pid !== -1;
+}
+
+/**
+ * Individual process-identity contract (S02): a valid individual process id
+ * is a strictly positive integer greater than 1. Negative process-group
+ * targets, `0`, `1`, non-integers and non-numbers are NEVER individual
+ * identities. Used for fixture identity parsing, child-pid validation and
+ * child-process wrappers; distinct from `isSafeSignalTarget`, which also
+ * admits intentionally constructed process-group targets.
+ * @param {unknown} pid
+ * @returns {boolean}
+ */
+export function isValidIndividualPid(pid) {
+  return typeof pid === 'number' && Number.isInteger(pid) && pid > 1;
 }
 
 /**
@@ -421,10 +467,15 @@ export function resolveBinary(command, options = {}) {
 /**
  * Internal termination-lifecycle dependencies for the failure gate.
  * @typedef {Object} TerminationDeps
- * @property {(signal: NodeJS.Signals) => void} terminate — deliver one signal (guarded, best-effort).
+ * @property {(signal: NodeJS.Signals) => string} terminate — guarded delivery
+ *   attempt (S04): returns an explicit outcome, `'attempted'` when a
+ *   signal-delivery operation was actually invoked, or a `'refused: …'`
+ *   reason when the guard refused before any delivery.
  * @property {(fn: () => void, ms: number) => void} schedule
  * @property {() => void} clearAll — retire every outstanding timer.
- * @property {(fn: () => Error) => void} settle — deliver the initiating failure.
+ * @property {(fn: (outcome: string) => Error, outcome: string) => void} settle —
+ *   deliver the initiating failure; the factory receives the ACTUAL
+ *   termination outcome so the delivered evidence is truthful (S04).
  * @property {() => void} finalize — idempotent detach; never signals.
  * @property {() => boolean} exited — is the leader already gone?
  */
@@ -438,11 +489,18 @@ export function resolveBinary(command, options = {}) {
  * event no-ops entirely — no competing termination lifecycles, no duplicate
  * escalation.
  *
+ * S04: `sentSignals` records only ACTUAL delivery attempts — the guarded
+ * termination operation's outcome is authoritative, and guard refusals are
+ * never recorded as attempts. The delivered error is built from the same
+ * outcome. S01: the escalation and final-settlement timers exist only where
+ * the initiating failure legitimately requires continued bounded termination
+ * activity; a guard-refused SIGTERM schedules no escalation.
+ *
  * Exported for contract tests: `tests/proc-lifecycle.test.mjs` drives both
  * event orderings (timeout-first, overflow-first) DETERMINISTICALLY with mock
  * timers and non-delivering signal doubles.
  * @param {TerminationDeps} deps
- * @returns {{ initiate: (kind: 'timeout' | 'overflow' | 'overflow-after-exit', makeError: () => Error) => boolean; readonly initiated: string | null; readonly sentSignals: ReadonlySet<string> }}
+ * @returns {{ initiate: (kind: 'timeout' | 'overflow' | 'overflow-after-exit', makeError: (outcome: string) => Error) => boolean; readonly initiated: string | null; readonly sentSignals: ReadonlySet<string> }}
  */
 export function createTerminationLifecycle(deps) {
   /** @type {string | null} */
@@ -452,25 +510,28 @@ export function createTerminationLifecycle(deps) {
 
   /**
    * @param {'timeout' | 'overflow' | 'overflow-after-exit'} kind
-   * @param {() => Error} makeError
+   * @param {(outcome: string) => Error} makeError
    * @returns {boolean} true when this call became the initiating failure.
    */
   const initiate = (kind, makeError) => {
     if (initiated !== null) return false;
     initiated = kind;
     deps.clearAll();
+    /** The actual outcome of the guarded termination operation (S04). */
+    let outcome = 'refused: leader exited';
     if (!deps.exited()) {
-      deps.terminate('SIGTERM');
-      sentSignals.add('SIGTERM');
-      deps.schedule(() => {
-        if (!deps.exited()) {
-          deps.terminate('SIGKILL');
-          sentSignals.add('SIGKILL');
-        }
-      }, TERMINATION_GRACE_MS);
+      outcome = deps.terminate('SIGTERM');
+      if (outcome === 'attempted') {
+        sentSignals.add('SIGTERM');
+        deps.schedule(() => {
+          if (!deps.exited() && deps.terminate('SIGKILL') === 'attempted') {
+            sentSignals.add('SIGKILL');
+          }
+        }, TERMINATION_GRACE_MS);
+      }
     }
     deps.schedule(deps.finalize, TERMINATION_GRACE_MS + FINAL_SETTLEMENT_MS);
-    deps.settle(makeError);
+    deps.settle(makeError, outcome);
     return true;
   };
 
@@ -480,15 +541,25 @@ export function createTerminationLifecycle(deps) {
 /**
  * Spawn, byte-budgeted-capture and terminate one subprocess.
  *
- * Lifecycle (WP1A-F02):
- * - Settlement happens on the child's `exit` event — NEVER on `close`
- *   (descendants may retain inherited output pipes indefinitely).
+ * Lifecycle (WP1A-F02, S01/S04):
+ * - Settlement happens on the child's `exit` event (or the post-exit drain
+ *   completing) — NEVER on `close` (descendants may retain inherited output
+ *   pipes indefinitely).
+ * - ONE authoritative settlement mechanism covers success AND failure (S01):
+ *   a terminal capture outcome retires every obsolete timer (the pending
+ *   drain callback included). FAILURE settlement preserves the termination
+ *   lifecycle — escalation and final-settlement timers persist until the
+ *   leader's `exit` or they fire, because the initiating failure legitimately
+ *   requires continued bounded termination activity.
  * - On budget expiry or capture overflow the promise settles IMMEDIATELY with
  *   the typed failure; output retention stops at the failure point.
  * - Termination escalation (SIGTERM now, SIGKILL after the grace period) runs
  *   only while the leader is ALIVE. The moment `exit` fires, every timer is
  *   cleared and NO further signal is sent — a post-exit signal would target a
- *   potentially recycled pid and kill an unrelated process group.
+ *   potentially recycled pid and kill an unrelated process group. `exited` is
+ *   an OBSERVED exit event, not an atomic process-identity guarantee.
+ * - Termination evidence derives from the guarded operation's ACTUAL outcome
+ *   (S04): guard refusals are never represented as attempted deliveries.
  * - Final settlement (destroy read ends, remove listeners, unref) runs on
  *   `exit` and via a belt-and-braces timer; it only detaches, never signals.
  * - Byte budgets are enforced on incoming BUFFERS before text decoding; text
@@ -559,9 +630,13 @@ function capture(command, args, options) {
       timers.push(setTimeout(fn, ms));
     };
 
-    // NOTE (F02): settling the promise does NOT cancel the termination
-    // lifecycle — escalation timers are cleared only by the leader's `exit`
-    // (or a spawn error, where no process exists).
+    // NOTE (F02/S01): settlement is the ONE authoritative terminal action for
+    // BOTH outcomes. FAILURE settlement does NOT cancel the termination
+    // lifecycle — escalation and final-settlement timers persist until the
+    // leader's `exit` (or a spawn error, where no process exists) because the
+    // initiating failure legitimately requires continued bounded termination
+    // activity. SUCCESS settlement retires every timer: once the capture is
+    // complete, no termination activity is legitimate.
     /** @param {() => void} fn */
     const settle = (fn) => {
       if (!settled) {
@@ -572,22 +647,33 @@ function capture(command, args, options) {
 
     /**
      * Best-effort termination ATTEMPT: process group on POSIX, direct child on
-     * Windows. Guarded by `exited`: once the leader is gone, no signal is ever
-     * sent again — the pid may already belong to an unrelated process group.
-     * Never claimed as verified termination (F05).
+     * Windows. Returns an EXPLICIT outcome (S04): `'attempted'` when a
+     * signal-delivery operation was actually invoked (best effort — never
+     * verified success), or a `'refused: …'` guard refusal before any delivery.
      *
-     * ALSO guarded against broadcast-capable targets: child.pid must be a real
-     * spawned pid (> 1) — kill(-1) would broadcast to every signalable
+     * Guarded by `exited`: once the leader is gone, no signal is ever sent
+     * again — the pid may already belong to an unrelated process group.
+     *
+     * ALSO guarded against broadcast-capable targets: child.pid must be a
+     * valid INDIVIDUAL pid (> 1, S02) and the intentionally constructed
+     * process-group target (`-child.pid`) is validated explicitly with the
+     * signal-target contract — kill(-1) would broadcast to every signalable
      * process, kill(0) would hit our own group, and 1 is init. Node does not
-     * validate negative pids, so this guard is load-bearing, not paranoia.
+     * validate negative pids, so these guards are load-bearing, not paranoia.
      * @param {NodeJS.Signals} signal
+     * @returns {string} `'attempted'` or a `'refused: …'` guard refusal.
      */
     const terminateWith = (signal) => {
-      if (exited || !child.pid || !isSafeSignalTarget(child.pid)) return;
+      if (exited) return 'refused: leader exited';
+      if (!child.pid || !isValidIndividualPid(child.pid)) return 'refused: invalid target';
       if (process.platform !== 'win32') {
+        // The group target is INTENTIONALLY constructed from the validated
+        // individual child pid; validate it as a signal target explicitly (S02).
+        const groupTarget = -child.pid;
+        if (!isSafeSignalTarget(groupTarget)) return 'refused: invalid group target';
         try {
-          process.kill(-child.pid, signal);
-          return;
+          process.kill(groupTarget, signal);
+          return 'attempted';
         } catch {
           // Group gone (or not a leader) — fall through to the direct child.
         }
@@ -595,8 +681,9 @@ function capture(command, args, options) {
       try {
         child.kill(signal);
       } catch {
-        // Already dead.
+        // Already dead — the delivery operation was still invoked (attempted).
       }
+      return 'attempted';
     };
 
     /**
@@ -632,10 +719,11 @@ function capture(command, args, options) {
       terminate: terminateWith,
       schedule,
       clearAll: clearTimers,
-      // The gate produces the typed error via its factory; this adapter turns
-      // it into the capture's single settlement (rejection).
-      settle: (makeError) => {
-        settle(() => reject(makeError()));
+      // The gate produces the typed error from the ACTUAL termination outcome
+      // via its factory; this adapter turns it into the capture's single
+      // settlement (rejection). The evidence inside the error is truthful (S04).
+      settle: (makeError, outcome) => {
+        settle(() => reject(makeError(outcome)));
       },
       finalize: finalSettlement,
       exited: () => exited,
@@ -650,8 +738,11 @@ function capture(command, args, options) {
      */
     function onOverflow(stream, limitBytes) {
       stopRetainingOutput();
-      gate.initiate(exited ? 'overflow-after-exit' : 'overflow', () =>
-        new ProviderCaptureLimitError(command, stream, limitBytes, { terminationAttempted: !exited }),
+      gate.initiate(exited ? 'overflow-after-exit' : 'overflow', (outcome) =>
+        new ProviderCaptureLimitError(command, stream, limitBytes, {
+          terminationAttempted: outcome === 'attempted',
+          refusalReason: outcome === 'attempted' ? undefined : outcome,
+        }),
       );
     }
 
@@ -683,20 +774,30 @@ function capture(command, args, options) {
     /**
      * Finalize a SUCCESSFUL capture (R03/A03): both streams completed
      * normally, so every captured byte within the budgets is preserved.
+     * One authoritative settlement (S01): retires every obsolete timer (the
+     * pending drain callback included) and settles through the shared guard.
      */
     const finalizeSuccess = () => {
-      finalSettlement();
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-      const stderr = Buffer.concat(stderrChunks).toString('utf8');
-      resolve({ status: exitCode, stdout, stderr, signal: exitSignal });
+      clearTimers();
+      settle(() => {
+        finalSettlement();
+        const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+        const stderr = Buffer.concat(stderrChunks).toString('utf8');
+        resolve({ status: exitCode, stdout, stderr, signal: exitSignal });
+      });
     };
 
     /**
      * Finalize an INCOMPLETE capture: typed failure, never a fake success.
+     * Also a terminal capture outcome (S01): retires the drain timer and any
+     * other obsolete timer, and settles through the same shared guard — a
+     * late incomplete-capture callback can never run after successful
+     * settlement.
      */
     const finalizeIncomplete = () => {
-      finalSettlement();
-      settle(() =>
+      clearTimers();
+      settle(() => {
+        finalSettlement();
         reject(
           new ProviderCaptureIncompleteError(command, {
             status: exitCode,
@@ -705,8 +806,8 @@ function capture(command, args, options) {
             stderrBytes: stderrCounter.value,
             drainMs,
           }),
-        ),
-      );
+        );
+      });
     };
 
     /** Stream events after the leader exited may complete or fail the capture. */
@@ -758,7 +859,7 @@ function capture(command, args, options) {
     if (timeoutMs > 0) {
       schedule(() => {
         stopRetainingOutput();
-        gate.initiate('timeout', () => new ProviderTimeoutError(command, args, timeoutMs));
+        gate.initiate('timeout', (outcome) => new ProviderTimeoutError(command, args, timeoutMs, outcome === 'attempted'));
       }, timeoutMs);
     }
 

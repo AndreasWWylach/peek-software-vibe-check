@@ -24,6 +24,16 @@
  * - R04/A04: frozen delivery-time termination records; scheduled ≠ attempted.
  * - R05/A05: `createTerminationLifecycle` gate exercised deterministically
  *   with mock timers (both orderings) AND retained subprocess fixtures.
+ * - S01: ONE authoritative settlement for success and failure; terminal
+ *   capture outcomes retire every obsolete timer (drain callback included).
+ * - S02: INDIVIDUAL process identity (`isValidIndividualPid`, positive
+ *   integer > 1) is distinct from the signal-target contract
+ *   (`isSafeSignalTarget`, which admits intentionally constructed
+ *   process-group targets). Negative group ids are never identities.
+ * - S03: the non-delivering child-process double validates the child pid
+ *   before recording an attempt.
+ * - S04: termination evidence derives from the guarded operation's ACTUAL
+ *   outcome — guard refusals are never represented as attempted.
  *
  * Fixture subprocesses are disposable and reaped via identity-verified
  * cleanup; no fixture may survive a test.
@@ -45,6 +55,7 @@ import {
   commandAvailable,
   createTerminationLifecycle,
   isSafeSignalTarget,
+  isValidIndividualPid,
   runCommand,
   runCommandCapture,
 } from '../src/proc.mjs';
@@ -68,17 +79,33 @@ function refuseUnsafe(pid) {
   }
 }
 
+/**
+ * S02: the INDIVIDUAL process-identity contract — a child pid must be a
+ * valid positive integer > 1. Negative group targets are signal targets,
+ * never individual identities.
+ * @param {unknown} pid
+ */
+function refuseInvalidIndividual(pid) {
+  if (!isValidIndividualPid(pid)) {
+    throw new Error(
+      `SAFETY: refusing individual process target ${String(pid)} (not a valid individual pid > 1) — fixture or engine bug`,
+    );
+  }
+}
+
 process.kill = /** @type {typeof process.kill} */ ((pid, signal) => {
   refuseUnsafe(pid);
   realDeliveryCounter.count += 1;
   return realProcessKill(pid, signal);
 });
 
-// The engine's POSIX fallback path (child.kill) gets the same validation.
+// The engine's POSIX fallback path (child.kill) gets the individual-identity
+// validation (S02): a ChildProcess targets its own child, an INDIVIDUAL
+// process, never a group.
 ChildProcess.prototype.kill = /** @type {typeof ChildProcess.prototype.kill} */ (
   function (signal) {
     const pid = /** @type {number | undefined} */ (this.pid);
-    if (pid !== undefined) refuseUnsafe(pid);
+    if (pid !== undefined) refuseInvalidIndividual(pid);
     realDeliveryCounter.count += 1;
     return realChildKill.call(this, signal);
   }
@@ -116,8 +143,13 @@ function installNonDeliveringDoubles() {
       return true;
     },
   );
+  // S03: the non-delivering CHILD double validates the child's own pid with
+  // the individual-identity contract BEFORE recording an attempt — an invalid
+  // or absent pid is never counted as a valid termination attempt.
   ChildProcess.prototype.kill = /** @type {typeof ChildProcess.prototype.kill} */ (
     function () {
+      const pid = /** @type {number | undefined} */ (this.pid);
+      if (pid !== undefined) refuseInvalidIndividual(pid);
       attempts += 1;
       return true;
     }
@@ -172,7 +204,10 @@ function readFixtureIdentity(file, expectedNonce) {
     const pid = Number(parts[0]);
     const starttime = parts[1];
     const nonce = parts[2];
-    if (!isSafeSignalTarget(pid)) return null;
+    // S02: fixture identities are INDIVIDUAL processes — a valid positive
+    // integer pid > 1. Negative process-group ids, 0 and 1 are rejected
+    // here, before any filesystem verification.
+    if (!isValidIndividualPid(pid)) return null;
     if (!/^\d+$/.test(starttime) || starttime === '') return null;
     if (nonce !== expectedNonce) return null;
     return { pid, starttime, nonce };
@@ -188,6 +223,11 @@ function readFixtureIdentity(file, expectedNonce) {
  * @returns {{ verdict: 'owned' | 'gone' | 'stale' | 'unverifiable'; detail: string }}
  */
 function verifyIdentity(identity, deps = {}) {
+  // S02: malformed or out-of-domain identities are rejected BEFORE any
+  // filesystem verification — no /proc access for non-individual pids.
+  if (!isValidIndividualPid(identity.pid)) {
+    return { verdict: 'unverifiable', detail: 'invalid identity pid (not an individual process)' };
+  }
   const readStat = deps.readStat ?? ((pid) => readFileSync(`/proc/${pid}/stat`, 'utf8'));
   let stat;
   try {
@@ -216,6 +256,9 @@ function verifyIdentity(identity, deps = {}) {
  */
 function killOwned(identity, deps = {}) {
   if (identity === null) return 'refused: no identity';
+  // S02: reject out-of-domain identities BEFORE identity verification — a
+  // negative group id (or any non-individual pid) is never signalable here.
+  if (!isValidIndividualPid(identity.pid)) return 'refused: invalid identity';
   const verdict = verifyIdentity(identity, deps);
   if (verdict.verdict === 'gone') return 'already-gone';
   if (verdict.verdict !== 'owned') return `refused: ${verdict.verdict} (${verdict.detail})`;
@@ -237,6 +280,9 @@ function killOwned(identity, deps = {}) {
  */
 async function waitGone(identity, timeoutMs, deps = {}) {
   if (identity === null) return false;
+  // S02: an invalid individual identity is not signalable and can never be
+  // verified live — there is nothing to wait for and no cleanup is possible.
+  if (!isValidIndividualPid(identity.pid)) return true;
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const verdict = verifyIdentity(identity, deps);
@@ -345,6 +391,15 @@ test('R01: the module chokepoints themselves refuse broadcast-capable targets', 
   assert.equal(isSafeSignalTarget('12'), false);
   assert.equal(isSafeSignalTarget(NaN), false);
   assert.equal(isSafeSignalTarget(undefined), false);
+  // S02: the INDIVIDUAL identity contract is separate and stricter.
+  assert.equal(isValidIndividualPid(-1234), false, 'negative group ids are signal targets, never identities');
+  assert.equal(isValidIndividualPid(1234), true);
+  assert.equal(isValidIndividualPid(2), true);
+  assert.equal(isValidIndividualPid(1), false);
+  assert.equal(isValidIndividualPid(0), false);
+  assert.equal(isValidIndividualPid(NaN), false);
+  assert.equal(isValidIndividualPid('12'), false);
+  assert.equal(isValidIndividualPid(undefined), false);
 });
 
 test('R01: the recorder validates BEFORE delegating — assertions are not the first protection', () => {
@@ -371,6 +426,12 @@ test('R02: identity parsing — missing, malformed, unsafe and nonce-mismatched 
     assert.equal(readFixtureIdentity(file, 'n1'), null, 'unsafe pid 0');
     writeFileSync(file, '-1:123:n1');
     assert.equal(readFixtureIdentity(file, 'n1'), null, 'unsafe pid -1');
+    writeFileSync(file, '-1234:123:n1');
+    assert.equal(readFixtureIdentity(file, 'n1'), null, 'negative group id is never an identity');
+    writeFileSync(file, '1:123:n1');
+    assert.equal(readFixtureIdentity(file, 'n1'), null, 'pid 1 is init, never an identity');
+    writeFileSync(file, '1.5:123:n1');
+    assert.equal(readFixtureIdentity(file, 'n1'), null, 'non-integer pid');
     writeFileSync(file, '1234:start:n1');
     assert.equal(readFixtureIdentity(file, 'n1'), null, 'non-numeric starttime');
     writeFileSync(file, '1234:99:wrong');
@@ -664,7 +725,10 @@ function gateHarness(tracker) {
   /** @type {NodeJS.Timeout[]} */
   const ids = [];
   const gate = createTerminationLifecycle({
-    terminate: (signal) => events.push(`terminate:${signal}`),
+    terminate: (signal) => {
+      events.push(`terminate:${signal}`);
+      return 'attempted';
+    },
     schedule: (fn, ms) => {
       ids.push(setTimeout(fn, ms));
     },
@@ -673,7 +737,7 @@ function gateHarness(tracker) {
       for (const id of ids) clearTimeout(id);
       ids.length = 0;
     },
-    settle: (makeError) => events.push(`settle:${makeError().name}`),
+    settle: (makeError, outcome) => events.push(`settle:${makeError(outcome).name}:${outcome}`),
     finalize: () => events.push('finalize'),
     exited: () => exitedFlag,
   });
@@ -682,10 +746,13 @@ function gateHarness(tracker) {
 
 test('R05: timeout-first ordering (deterministic) — one failure, one SIGTERM, escalation cancelled at exit', (t) => {
   const { gate, events, setExited } = gateHarness(t.mock);
-  const first = gate.initiate('timeout', () => new ProviderTimeoutError('x', [], 100));
+  const first = gate.initiate('timeout', (outcome) => new ProviderTimeoutError('x', [], 100, outcome === 'attempted'));
   assert.equal(first, true);
   // The overflow loses outright — no second lifecycle.
-  assert.equal(gate.initiate('overflow', () => new ProviderCaptureLimitError('x', 'stdout', 1)), false);
+  assert.equal(
+    gate.initiate('overflow', (outcome) => new ProviderCaptureLimitError('x', 'stdout', 1, { terminationAttempted: outcome === 'attempted' })),
+    false,
+  );
   assert.deepEqual([...gate.sentSignals], ['SIGTERM'], 'exactly one SIGTERM');
   // Leader exits before the grace period elapses.
   setExited(true);
@@ -700,9 +767,15 @@ test('R05: timeout-first ordering (deterministic) — one failure, one SIGTERM, 
 
 test('R05: overflow-first ordering (deterministic) — the budget event no-ops entirely', (t) => {
   const { gate, events, setExited } = gateHarness(t.mock);
-  assert.equal(gate.initiate('overflow', () => new ProviderCaptureLimitError('x', 'stdout', 1)), true);
+  assert.equal(
+    gate.initiate('overflow', (outcome) => new ProviderCaptureLimitError('x', 'stdout', 1, { terminationAttempted: outcome === 'attempted' })),
+    true,
+  );
   // A stale budget callback firing later must not start a competing lifecycle.
-  assert.equal(gate.initiate('timeout', () => new ProviderTimeoutError('x', [], 100)), false);
+  assert.equal(
+    gate.initiate('timeout', (outcome) => new ProviderTimeoutError('x', [], 100, outcome === 'attempted')),
+    false,
+  );
   assert.deepEqual([...gate.sentSignals], ['SIGTERM']);
   // The leader exits during the grace period — escalation is cancelled.
   setExited(true);
@@ -717,7 +790,12 @@ test('R05: overflow-after-exit (deterministic) — no termination attempts at al
   const { gate, events, setExited } = gateHarness(t.mock);
   setExited(true);
   assert.equal(
-    gate.initiate('overflow-after-exit', () => new ProviderCaptureLimitError('x', 'stdout', 1, { terminationAttempted: false })),
+    gate.initiate('overflow-after-exit', (outcome) =>
+      new ProviderCaptureLimitError('x', 'stdout', 1, {
+        terminationAttempted: outcome === 'attempted',
+        refusalReason: outcome === 'attempted' ? undefined : outcome,
+      }),
+    ),
     true,
   );
   assert.deepEqual([...gate.sentSignals], [], 'no signal after leader exit, ever');
@@ -991,4 +1069,249 @@ test('F05: messages describe delivery-time facts — scheduled escalation is nev
     runCommandCapture(process.execPath, ['-e', 'process.stdout.write("y".repeat(4096))'], { maxStdoutBytes: 512 }),
     (err) => err instanceof ProviderCaptureLimitError && /capture budget/.test(err.message) && /attempt initiated/.test(err.message),
   );
+});
+
+// ---------------------------------------------------------------------------
+// S01 — one authoritative settlement: terminal outcomes retire obsolete timers
+// ---------------------------------------------------------------------------
+
+test('S01: successful post-exit drain settles authoritatively and retires the drain timer', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-s01ok-'));
+  const pidFile = join(dir, 'holder-id');
+  const nonce = makeNonce('s01ok');
+  const baseline = process.getActiveResourcesInfo().filter((resource) => resource === 'Timeout').length;
+  // Deterministic exit-BEFORE-stream-end: the leader writes its payload and
+  // exits, while a short-lived descendant holds the inherited pipe write end
+  // for ~100 ms — so `exit` fires first, the drain timer IS scheduled, and
+  // the streams complete normally inside the drain. `postExitDrainMs` far
+  // longer than the holder's lifetime: a leaked drain timer would remain
+  // registered immediately after the terminal SUCCESS.
+  try {
+    const { status, stdout } = await runCommandCapture(
+      process.execPath,
+      [
+        '-e',
+        [
+          `const { spawn } = require('node:child_process'); const fs = require('node:fs');`,
+          `const payload = Buffer.alloc(2048, 0x73); fs.writeSync(1, payload);`,
+          `const h = spawn('sleep', ['0.1'], { stdio: ['ignore', 'inherit', 'inherit'] });`,
+          spawnerIdentitySnippet(pidFile, nonce, 'h'),
+          `process.exit(0);`,
+        ].join('\n'),
+      ],
+      { postExitDrainMs: 5_000 },
+    );
+    assert.equal(status, 0);
+    assert.equal(stdout.length, 2048, 'the drained output must be complete');
+    const after = process.getActiveResourcesInfo().filter((resource) => resource === 'Timeout').length;
+    assert.ok(after <= baseline, `terminal success must retire the drain timer (Timeout resources ${baseline} → ${after})`);
+  } finally {
+    killOwned(readFixtureIdentity(pidFile, nonce));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S01: terminal failure also retires obsolete timers', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-s01fail-'));
+  const pidFile = join(dir, 'sleep-id');
+  const nonce = makeNonce('s01fail');
+  const baseline = process.getActiveResourcesInfo().filter((resource) => resource === 'Timeout').length;
+  try {
+    await assert.rejects(
+      runCommandCapture(
+        process.execPath,
+        [
+          '-e',
+          [
+            `const { spawn } = require('node:child_process'); const fs = require('node:fs');`,
+            `const s = spawn('sleep', ['60'], { stdio: 'inherit', detached: true });`,
+            spawnerIdentitySnippet(pidFile, nonce, 's'),
+            `s.unref(); process.exit(0);`,
+          ].join('\n'),
+        ],
+        { postExitDrainMs: 100 },
+      ),
+      (err) => err instanceof ProviderCaptureIncompleteError,
+    );
+    const after = process.getActiveResourcesInfo().filter((resource) => resource === 'Timeout').length;
+    assert.ok(after <= baseline, `terminal failure must retire obsolete timers (Timeout resources ${baseline} → ${after})`);
+  } finally {
+    killOwned(readFixtureIdentity(pidFile, nonce));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S02 — individual process identity ≠ signal-target validation
+// ---------------------------------------------------------------------------
+
+test('S02: identity parsing rejects negative group ids, 0 and 1 before any verification', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-s02parse-'));
+  try {
+    const file = join(dir, 'id');
+    for (const pid of ['-1234', '-1', '0', '1', '1.5', 'abc']) {
+      writeFileSync(file, `${pid}:99:n1`);
+      assert.equal(readFixtureIdentity(file, 'n1'), null, `pid ${pid} must never parse as an identity`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S02: invalid identities are refused without any filesystem verification', () => {
+  let readStatCalls = 0;
+  const deps = {
+    readStat: () => {
+      readStatCalls += 1;
+      return '';
+    },
+  };
+  assert.equal(killOwned({ pid: -1234, starttime: '99', nonce: 'n1' }, deps), 'refused: invalid identity');
+  assert.equal(readStatCalls, 0, 'no /proc verification for an out-of-domain identity');
+  assert.equal(verifyIdentity({ pid: -1234, starttime: '99', nonce: 'n1' }, deps).verdict, 'unverifiable');
+  assert.equal(readStatCalls, 0);
+  assert.equal(killOwned({ pid: 1, starttime: '99', nonce: 'n1' }, deps), 'refused: invalid identity');
+  assert.equal(readStatCalls, 0, 'pid 1 must be rejected before verification too');
+});
+
+test('S02: waitGone treats an invalid identity as nothing-to-wait-for without verification', async () => {
+  let readStatCalls = 0;
+  assert.equal(
+    await waitGone(
+      { pid: -1234, starttime: '99', nonce: 'n1' },
+      100,
+      {
+        readStat: () => {
+          readStatCalls += 1;
+          return '';
+        },
+      },
+    ),
+    true,
+  );
+  assert.equal(readStatCalls, 0);
+});
+
+test('S02: the ChildProcess.prototype.kill wrapper enforces the individual contract', () => {
+  const realBefore = realDeliveryCounter.count;
+  const fakeZero = Object.create(ChildProcess.prototype, { pid: { value: 0 } });
+  assert.throws(() => fakeZero.kill('SIGTERM'), /refusing individual process target 0/);
+  const fakeGroup = Object.create(ChildProcess.prototype, { pid: { value: -1234 } });
+  assert.throws(() => fakeGroup.kill('SIGTERM'), /refusing individual process target -1234/);
+  assert.equal(realDeliveryCounter.count, realBefore, 'no REAL delivery for invalid child targets');
+});
+
+// ---------------------------------------------------------------------------
+// S03 — non-delivering child-process doubles validate before recording
+// ---------------------------------------------------------------------------
+
+test('S03: the non-delivering child double refuses invalid targets and never counts them as attempts', () => {
+  const instrumentation = installNonDeliveringDoubles();
+  try {
+    const attemptsBefore = instrumentation.attempts;
+    const fakeZero = Object.create(ChildProcess.prototype, { pid: { value: 0 } });
+    assert.throws(() => fakeZero.kill('SIGTERM'), /refusing individual process target 0/);
+    const fakeGroup = Object.create(ChildProcess.prototype, { pid: { value: -1234 } });
+    assert.throws(() => fakeGroup.kill('SIGTERM'), /refusing individual process target -1234/);
+    assert.equal(instrumentation.attempts, attemptsBefore, 'invalid targets are never counted as valid attempts');
+    // A VALID individual target is recorded as an attempt but never delivered.
+    const fakeValid = Object.create(ChildProcess.prototype, { pid: { value: 99999 } });
+    assert.equal(fakeValid.kill('SIGTERM'), true);
+    assert.equal(instrumentation.attempts, attemptsBefore + 1, 'a valid target records exactly one attempt');
+  } finally {
+    instrumentation.restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S04 — evidence describes the ACTUAL attempt outcome
+// ---------------------------------------------------------------------------
+
+test('S04: guard refusal vs actual delivery attempt produce different evidence (deterministic doubles)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  /** @type {{ record: { sigterm: 'attempted' | 'not-attempted'; escalation: 'scheduled' | 'none'; verified: boolean } | null; message: string; signals: string[]; settles: number }} */
+  const observed = { record: null, message: '', signals: [], settles: 0 };
+  /** @type {NodeJS.Timeout[]} */
+  const ids = [];
+  let exitedFlag = false;
+  const makeGate = (/** @type {string} */ terminateOutcome) =>
+    createTerminationLifecycle({
+      terminate: (signal) => {
+        observed.signals.push(signal);
+        return terminateOutcome;
+      },
+      schedule: (fn, ms) => {
+        ids.push(setTimeout(fn, ms));
+      },
+      clearAll: () => {
+        for (const id of ids) clearTimeout(id);
+        ids.length = 0;
+      },
+      settle: (makeError, outcome) => {
+        observed.settles += 1;
+        const err = makeError(outcome);
+        const te = /** @type {{ termination: { sigterm: 'attempted' | 'not-attempted'; escalation: 'scheduled' | 'none'; verified: boolean } }} */ (
+          /** @type {unknown} */ (err)
+        );
+        observed.record = te.termination;
+        observed.message = err.message;
+      },
+      finalize: () => {},
+      exited: () => exitedFlag,
+    });
+
+  // Guard refusal: the termination operation refused before any delivery.
+  const refused = makeGate('refused: invalid target');
+  assert.equal(
+    refused.initiate('timeout', (outcome) => new ProviderTimeoutError('x', [], 100, outcome === 'attempted')),
+    true,
+  );
+  assert.deepEqual([...refused.sentSignals], [], 'a guard refusal is never recorded as an attempt');
+  assert.deepEqual(observed.record, { sigterm: 'not-attempted', escalation: 'none', verified: false });
+  assert.match(observed.message, /NO termination attempt was made/);
+  assert.match(observed.message, /refused a signal delivery/);
+  t.mock.timers.tick(TERMINATION_GRACE_MS + FINAL_SETTLEMENT_MS + 100);
+  assert.deepEqual(observed.signals, ['SIGTERM'], 'a refused SIGTERM schedules no escalation delivery');
+
+  // Actual delivery attempt: the termination operation was invoked.
+  observed.signals.length = 0;
+  observed.settles = 0;
+  const attempted = makeGate('attempted');
+  assert.equal(
+    attempted.initiate('timeout', (outcome) => new ProviderTimeoutError('x', [], 100, outcome === 'attempted')),
+    true,
+  );
+  assert.deepEqual([...attempted.sentSignals], ['SIGTERM']);
+  assert.deepEqual(observed.record, { sigterm: 'attempted', escalation: 'scheduled', verified: false });
+  assert.match(observed.message, /attempt initiated/);
+  assert.match(observed.message, /escalation scheduled/);
+  assert.match(observed.message, /not independently verified/);
+  t.mock.timers.tick(TERMINATION_GRACE_MS);
+  assert.deepEqual(
+    [...attempted.sentSignals],
+    ['SIGTERM', 'SIGKILL'],
+    'escalation is attempted only after an attempted SIGTERM',
+  );
+  t.mock.timers.tick(FINAL_SETTLEMENT_MS + 100);
+  assert.equal(observed.settles, 1, 'exactly one failure settlement per gate');
+});
+
+test('S04: the delivered error records cover both evidence shapes and stay frozen', () => {
+  const refused = new ProviderTimeoutError('x', [], 100, false);
+  assert.ok(Object.isFrozen(refused.termination));
+  assert.deepEqual(refused.termination, { sigterm: 'not-attempted', escalation: 'none', verified: false });
+  assert.match(refused.message, /NO termination attempt was made/);
+
+  const attempted = new ProviderTimeoutError('x', [], 100, true);
+  assert.ok(Object.isFrozen(attempted.termination));
+  assert.deepEqual(attempted.termination, { sigterm: 'attempted', escalation: 'scheduled', verified: false });
+
+  const limitRefused = new ProviderCaptureLimitError('x', 'stdout', 1, {
+    terminationAttempted: false,
+    refusalReason: 'refused: leader exited',
+  });
+  assert.ok(Object.isFrozen(limitRefused.termination));
+  assert.deepEqual(limitRefused.termination, { sigterm: 'not-attempted', escalation: 'none', verified: false });
+  assert.match(limitRefused.message, /refused a signal delivery \(refused: leader exited\)/);
+  assert.match(limitRefused.message, /NO termination attempt was made/);
 });
