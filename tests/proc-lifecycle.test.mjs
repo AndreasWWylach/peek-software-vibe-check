@@ -34,6 +34,10 @@
  *   before recording an attempt.
  * - S04: termination evidence derives from the guarded operation's ACTUAL
  *   outcome — guard refusals are never represented as attempted.
+ * - T01: individual-pid validation in BOTH child-process wrappers is
+ *   UNCONDITIONAL — an absent pid is invalid and never records or delegates.
+ * - T02: an invalid identity is UNCERTAINTY in `waitGone`, never confirmed
+ *   disappearance (R02/A02); no verification, no signal delivery.
  *
  * Fixture subprocesses are disposable and reaped via identity-verified
  * cleanup; no fixture may survive a test.
@@ -101,11 +105,12 @@ process.kill = /** @type {typeof process.kill} */ ((pid, signal) => {
 
 // The engine's POSIX fallback path (child.kill) gets the individual-identity
 // validation (S02): a ChildProcess targets its own child, an INDIVIDUAL
-// process, never a group.
+// process, never a group. Validation is UNCONDITIONAL (T01): an absent pid is
+// invalid too and must never record or delegate a delivery.
 ChildProcess.prototype.kill = /** @type {typeof ChildProcess.prototype.kill} */ (
   function (signal) {
     const pid = /** @type {number | undefined} */ (this.pid);
-    if (pid !== undefined) refuseInvalidIndividual(pid);
+    refuseInvalidIndividual(pid);
     realDeliveryCounter.count += 1;
     return realChildKill.call(this, signal);
   }
@@ -145,11 +150,12 @@ function installNonDeliveringDoubles() {
   );
   // S03: the non-delivering CHILD double validates the child's own pid with
   // the individual-identity contract BEFORE recording an attempt — an invalid
-  // or absent pid is never counted as a valid termination attempt.
+  // pid is never counted as a valid termination attempt. Validation is
+  // UNCONDITIONAL (T01): an absent pid is invalid too.
   ChildProcess.prototype.kill = /** @type {typeof ChildProcess.prototype.kill} */ (
     function () {
       const pid = /** @type {number | undefined} */ (this.pid);
-      if (pid !== undefined) refuseInvalidIndividual(pid);
+      refuseInvalidIndividual(pid);
       attempts += 1;
       return true;
     }
@@ -278,11 +284,23 @@ function killOwned(identity, deps = {}) {
  * @param {{ readStat?: (pid: number) => string }} [deps]
  * @returns {Promise<boolean>}
  */
+/**
+ * Poll until the identity is gone. Confirmed absence (ENOENT) and stale
+ * records (pid reused) count as gone; permission/uncertainty NEVER does (A02),
+ * and an INVALID identity (T02) is not confirmed disappearance either — it
+ * yields false without any filesystem verification or signal delivery.
+ * @param {FixtureIdentity | null} identity
+ * @param {number} timeoutMs
+ * @param {{ readStat?: (pid: number) => string }} [deps]
+ * @returns {Promise<boolean>}
+ */
 async function waitGone(identity, timeoutMs, deps = {}) {
   if (identity === null) return false;
-  // S02: an invalid individual identity is not signalable and can never be
-  // verified live — there is nothing to wait for and no cleanup is possible.
-  if (!isValidIndividualPid(identity.pid)) return true;
+  // T02: an invalid individual identity is NOT confirmed disappearance. It is
+  // not signalable and cannot be verified live, so the caller must treat it
+  // as uncertainty — never as "gone" (the R02/A02 contract). No filesystem
+  // verification and no signal delivery happens here.
+  if (!isValidIndividualPid(identity.pid)) return false;
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const verdict = verifyIdentity(identity, deps);
@@ -1174,7 +1192,7 @@ test('S02: invalid identities are refused without any filesystem verification', 
   assert.equal(readStatCalls, 0, 'pid 1 must be rejected before verification too');
 });
 
-test('S02: waitGone treats an invalid identity as nothing-to-wait-for without verification', async () => {
+test('S02: waitGone treats an invalid identity as uncertainty — never as confirmed absence', async () => {
   let readStatCalls = 0;
   assert.equal(
     await waitGone(
@@ -1187,9 +1205,10 @@ test('S02: waitGone treats an invalid identity as nothing-to-wait-for without ve
         },
       },
     ),
-    true,
+    false,
+    'an invalid identity is uncertainty, not disappearance (T02)',
   );
-  assert.equal(readStatCalls, 0);
+  assert.equal(readStatCalls, 0, 'no filesystem verification for an invalid identity');
 });
 
 test('S02: the ChildProcess.prototype.kill wrapper enforces the individual contract', () => {
@@ -1198,6 +1217,10 @@ test('S02: the ChildProcess.prototype.kill wrapper enforces the individual contr
   assert.throws(() => fakeZero.kill('SIGTERM'), /refusing individual process target 0/);
   const fakeGroup = Object.create(ChildProcess.prototype, { pid: { value: -1234 } });
   assert.throws(() => fakeGroup.kill('SIGTERM'), /refusing individual process target -1234/);
+  // T01: an ABSENT pid is invalid too — validation is unconditional, and an
+  // absent pid must never record or delegate a delivery.
+  const fakeNoPid = Object.create(ChildProcess.prototype);
+  assert.throws(() => fakeNoPid.kill('SIGTERM'), /refusing individual process target undefined/);
   assert.equal(realDeliveryCounter.count, realBefore, 'no REAL delivery for invalid child targets');
 });
 
@@ -1213,6 +1236,9 @@ test('S03: the non-delivering child double refuses invalid targets and never cou
     assert.throws(() => fakeZero.kill('SIGTERM'), /refusing individual process target 0/);
     const fakeGroup = Object.create(ChildProcess.prototype, { pid: { value: -1234 } });
     assert.throws(() => fakeGroup.kill('SIGTERM'), /refusing individual process target -1234/);
+    // T01: an ABSENT pid is invalid too — never counted as an attempt.
+    const fakeNoPid = Object.create(ChildProcess.prototype);
+    assert.throws(() => fakeNoPid.kill('SIGTERM'), /refusing individual process target undefined/);
     assert.equal(instrumentation.attempts, attemptsBefore, 'invalid targets are never counted as valid attempts');
     // A VALID individual target is recorded as an attempt but never delivered.
     const fakeValid = Object.create(ChildProcess.prototype, { pid: { value: 99999 } });
