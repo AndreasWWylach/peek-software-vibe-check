@@ -123,10 +123,19 @@ test('phpstan golden (WP1-B): execution evidence, identity and positive complete
     assert.notEqual(evidence.attempts[0].shapeFamily, 'unknown', 'output shape family must be recognized');
     assert.equal(evidence.launcherVersionProbe?.status, 'ok', 'the bounded launcher version probe must succeed');
     assert.ok(evidence.launcherVersionProbe?.version, 'the probe version must be bounded and present');
-    // No project-local phpstan in the fixture → the launcher IS the executed
-    // analyzer and the derived triple is path-provenanced (B02).
-    assert.equal(record?.effectiveIdentity?.provenance, 'path');
-    assert.equal(record?.effectiveIdentity?.version, evidence.launcherVersionProbe?.version);
+    // F01/C01: executed identity is established ONLY by positive
+    // execution-specific evidence, which the provider does not have — so the
+    // identity stays UNRESOLVED with the evidence components preserved
+    // (launcher attributes never stand in).
+    assert.deepEqual(evidence.executedIdentity, {
+      version: null,
+      provenance: 'unknown',
+      unresolved: { version: true, provenance: true },
+    });
+    assert.equal(evidence.launcher?.provenance, 'path', 'launcher evidence components are preserved');
+    assert.equal(evidence.outputShape?.family, evidence.attempts[0].shapeFamily, 'output-shape evidence components are preserved');
+    assert.notEqual(evidence.outputShape?.family, 'unknown');
+    assert.deepEqual(record?.effectiveIdentity, { binary: null, version: null, provenance: 'unknown' }, 'no identity is derived without positive execution evidence');
     assert.equal(record?.completeness, 'complete');
     assert.deepEqual(evidence.populationSelection, { attempt: 1, reason: 'initial-retained' });
   } finally {

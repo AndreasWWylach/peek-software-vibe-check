@@ -350,7 +350,7 @@
               "additionalProperties": false,
               "required": ["path", "provenance"],
               "properties": {
-                "path": { "type": ["string", "null"] },
+                "path": { "type": ["string", "null"], "maxLength": 4096 },
                 "provenance": { "enum": ["path", "project-local", "declared", "unknown", null] }
               }
             },
@@ -359,7 +359,7 @@
               "additionalProperties": false,
               "required": ["version", "status"],
               "properties": {
-                "version": { "type": ["string", "null"] },
+                "version": { "type": ["string", "null"], "maxLength": 64 },
                 "status": { "enum": ["ok", "failed", "skipped"] }
               }
             },
@@ -371,6 +371,7 @@
                 "family": { "enum": ["classic-2.3", "2.4-json", "unknown"] },
                 "discriminator": {
                   "type": ["string", "null"],
+                  "maxLength": 64,
                   "description": "Controlled structural label naming the discriminator (e.g. 'files-map', 'error-details-field'); never raw output."
                 }
               }
@@ -380,7 +381,7 @@
               "additionalProperties": false,
               "required": ["version", "provenance", "unresolved"],
               "properties": {
-                "version": { "type": ["string", "null"] },
+                "version": { "type": ["string", "null"], "maxLength": 64 },
                 "provenance": { "enum": ["path", "project-local", "declared", "unknown", null] },
                 "unresolved": {
                   "type": "object",
@@ -453,8 +454,42 @@
         },
         "completeness": { "enum": ["complete", "partial", "truncated", "unknown"] },
         "exitStatus": { "type": ["integer", "null"] },
-        "signal": { "type": ["string", "null"] },
-        "budgetMs": { "type": ["integer", "null"], "minimum": 0 }
+        "signal": { "type": ["string", "null"], "maxLength": 32 },
+        "budgetMs": { "type": ["integer", "null"], "minimum": 0 },
+        "reportedDiagnostics": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Analyzer-reported diagnostic count anchor (non-negative safe integer). Null = unknown — never fabricated zero."
+        },
+        "rawDiagnostics": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Observed raw diagnostic entries before scanner filtering. Null when the population cannot be enumerated."
+        },
+        "retainedDiagnostics": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Retained valid entries after the scanner filter, BEFORE deduplication. Never downstream registry matches."
+        },
+        "excludedDiagnostics": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Intentionally excluded valid entries (scanner filter)."
+        },
+        "malformedDiagnostics": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Malformed diagnostic entries counted before any coercion. Null only when the population cannot be enumerated."
+        },
+        "toolErrors": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Tool-level errors, separately accounted — never mixed into the per-file population."
+        },
+        "populationEnumerated": {
+          "type": "boolean",
+          "description": "Whether the raw diagnostic entry population was fully enumerable."
+        }
       }
     },
     "disabledCheck": {

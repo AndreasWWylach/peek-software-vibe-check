@@ -585,8 +585,19 @@ export function applyDockerContext(finding, repoRoot) {
 /** @typedef {'ok' | 'tool-error' | 'analyzer-failure'} ExecutionAttemptStatus */
 /** @typedef {'ok' | 'timeout' | 'incomplete-capture' | 'buffer-exhausted' | 'spawn-failed'} CaptureIntegrity */
 /**
- * One bounded execution-attempt record (E01/E02): enums + typed nullables
+ * One bounded execution-attempt record (E01/E02/C06): enums + typed nullables
  * only — never raw output, environment values, credentials or command lines.
+ * Capture integrity, analyzer execution status and diagnostic completeness
+ * are THREE INDEPENDENT dimensions (C02): a successful capture may carry an
+ * analyzer failure; a failed capture always leaves completeness unresolved.
+ *
+ * Diagnostic accounting (C06/D03/D04): every quantity distinguishes measured
+ * zero from unknown (null). The reconciliation equation when
+ * `populationEnumerated` is true:
+ *   rawDiagnostics = retainedDiagnostics + excludedDiagnostics + malformedDiagnostics.
+ * `reportedDiagnostics` and `toolErrors` survive independently even when the
+ * population cannot be enumerated (D03). Accounting equality alone never
+ * establishes completeness.
  * @typedef {Object} ExecutionAttemptEvidence
  * @property {1 | 2} attempt — unique, ordered, contiguous.
  * @property {PhpstanShapeFamily} shapeFamily
@@ -594,8 +605,15 @@ export function applyDockerContext(finding, repoRoot) {
  * @property {CaptureIntegrity} captureIntegrity
  * @property {'complete' | 'partial' | 'truncated' | 'unknown'} completeness
  * @property {number | null} exitStatus
- * @property {string | null} signal
+ * @property {string | null} signal — bounded lifecycle signal label (max 32 chars).
  * @property {number | null} budgetMs
+ * @property {number | null} [reportedDiagnostics] - analyzer-reported count anchor (non-negative safe integer or null).
+ * @property {number | null} [rawDiagnostics] - observed raw entries before filtering (null when not enumerable).
+ * @property {number | null} [retainedDiagnostics] - retained valid entries after the scanner filter, BEFORE deduplication.
+ * @property {number | null} [excludedDiagnostics] - intentionally excluded valid entries.
+ * @property {number | null} [malformedDiagnostics] - malformed entries counted before coercion.
+ * @property {number | null} [toolErrors] - tool-level errors, separately accounted.
+ * @property {boolean} [populationEnumerated] - whether the raw population was fully enumerable.
  */
 /**
  * The evidence-handling decision (E03): which attempt supplies the final

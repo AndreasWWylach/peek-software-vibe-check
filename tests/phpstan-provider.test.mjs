@@ -421,7 +421,7 @@ test('parsePhpstanRun: classic non-empty top-level errors array is a tool error,
   );
   assert.equal(out.ok, false);
   assert.equal(out.toolError, true);
-  assert.match(out.reason, /non-file errors/);
+  assert.match(out.reason, /tool-level errors/);
 });
 
 test('parsePhpstanRun: tool errors preserve per-file diagnostic evidence', () => {
