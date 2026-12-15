@@ -3,23 +3,30 @@
 
 // @ts-check
 /**
- * @fileoverview WP1-A correction lifecycle fixtures (WP1A-F01–F05):
+ * @fileoverview WP1-A correction lifecycle fixtures (R01–R05, amendments
+ * A01–A05):
  *
- * - F01: availability probes run through bounded execution — a `--version`
- *   probe that ignores SIGTERM must terminate via escalation and yield `false`
- *   (production-path fixture through `commandAvailable` with a PATH shim).
- * - F02: unified termination lifecycle — cooperative and SIGTERM-ignoring
- *   capture-overflow subprocesses actually DIE (verified by PID probing, not
- *   just by exception receipt); settlement never waits for `close` when a
- *   descendant retains inherited output pipes; spawn errors leave no lingering
- *   budget timer.
- * - F03: byte budgets are enforced on incoming BYTES (multibyte characters
- *   overflow by bytes, not code points); exact-boundary passes; UTF-8 text
- *   split across chunk boundaries decodes intact; stdout/stderr budgets are
- *   independent.
- * - F04/F05: outcome evidence (stderr + signal) and truthful error wording.
+ * - R01/A01: ONE shared signal-validation contract (`isSafeSignalTarget`) is
+ *   the first protection for every delivery path in this file — the module
+ *   chokepoint on `process.kill`, the `ChildProcess.prototype.kill` wrapper,
+ *   recorders (delivering AND non-delivering), and identity-verified cleanup.
+ *   Instrumentation never disables validation; assertions are never the first
+ *   protection. JS interception protects THIS process only (documented, not
+ *   OS-level isolation) — nested fixture processes are covered by the engine's
+ *   production guards plus the identity contract.
+ * - R02/A02: fixture cleanup uses a pid:start-time:nonce identity contract.
+ *   Missing/malformed/stale/mismatched/unverifiable identity NEVER authorizes
+ *   a destructive signal; absence is distinguished from permission failure.
+ *   The residual verification-to-delivery race is documented, not claimed
+ *   atomic. No wildcard pid-file cleanup exists in test code.
+ * - R03/A03: bounded post-exit drain; normal completion (`end`) vs premature
+ *   close / stream error; `ProviderCaptureIncompleteError` for anything else.
+ * - R04/A04: frozen delivery-time termination records; scheduled ≠ attempted.
+ * - R05/A05: `createTerminationLifecycle` gate exercised deterministically
+ *   with mock timers (both orderings) AND retained subprocess fixtures.
  *
- * All fixture subprocesses are disposable and are explicitly reaped.
+ * Fixture subprocesses are disposable and reaped via identity-verified
+ * cleanup; no fixture may survive a test.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -27,117 +34,756 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { ChildProcess } from 'node:child_process';
 import {
+  FINAL_SETTLEMENT_MS,
   ProviderCaptureLimitError,
+  ProviderCaptureIncompleteError,
   ProviderSpawnError,
   ProviderTimeoutError,
+  TERMINATION_GRACE_MS,
   commandAvailable,
+  createTerminationLifecycle,
+  isSafeSignalTarget,
   runCommand,
   runCommandCapture,
 } from '../src/proc.mjs';
 
 // ---------------------------------------------------------------------------
-// SAFETY INTERCEPTOR (learned the hard way — killed this WSL2 session):
-// On Linux, kill(-1, sig) BROADCASTS the signal to every process the caller
-// can signal, kill(0, sig) targets the caller's own process group, and pid 1
-// is init. Node does NOT validate these. This file runs subprocess fixtures,
-// so ANY request for a broadcast-capable target now fails loudly instead of
-// taking the machine down. Group kills (-pid with pid ≥ 2) stay permitted.
+// A01 — the shared validation chokepoint (module-level, installed FIRST)
 // ---------------------------------------------------------------------------
+
 const realProcessKill = process.kill;
-process.kill = /** @type {typeof process.kill} */ (
-  (pid, signal) => {
-    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid === 0 || pid === 1 || pid === -1) {
-      throw new Error(
-        `SAFETY: refusing process.kill target ${String(pid)} (broadcast/init-capable) — fixture or engine bug`,
-      );
-    }
-    return realProcessKill(pid, signal);
+const realChildKill = ChildProcess.prototype.kill;
+
+/** Counts every REAL delivery through the chokepoints (proof for R01 tests). */
+const realDeliveryCounter = { count: 0 };
+
+/** @param {unknown} pid */
+function refuseUnsafe(pid) {
+  if (!isSafeSignalTarget(pid)) {
+    throw new Error(
+      `SAFETY: refusing signal target ${String(pid)} (broadcast/init-capable or malformed) — fixture or engine bug`,
+    );
+  }
+}
+
+process.kill = /** @type {typeof process.kill} */ ((pid, signal) => {
+  refuseUnsafe(pid);
+  realDeliveryCounter.count += 1;
+  return realProcessKill(pid, signal);
+});
+
+// The engine's POSIX fallback path (child.kill) gets the same validation.
+ChildProcess.prototype.kill = /** @type {typeof ChildProcess.prototype.kill} */ (
+  function (signal) {
+    const pid = /** @type {number | undefined} */ (this.pid);
+    if (pid !== undefined) refuseUnsafe(pid);
+    realDeliveryCounter.count += 1;
+    return realChildKill.call(this, signal);
   }
 );
 
 /**
- * Record + delegate wrapper for the safety tests — every signal target issued
- * while the wrapper is installed lands in `targets` for later inspection.
- * @param {number[]} targets
+ * Shared recorder (A01): VALIDATES FIRST, then records, then delegates to the
+ * chokepoint or a no-op double. Validation is never skipped by recording.
+ * @param {(pid: number) => void} record
+ * @param {typeof process.kill} delegate
  * @returns {typeof process.kill}
  */
-function recordingKill(targets) {
-  return (pid, signal) => {
-    if (typeof pid === 'number') targets.push(pid);
-    return realProcessKill(pid, signal);
+function makeRecorder(record, delegate) {
+  return /** @type {typeof process.kill} */ ((pid, signal) => {
+    refuseUnsafe(pid);
+    record(pid);
+    return delegate(pid, signal);
+  });
+}
+
+/**
+ * Install non-delivering, validating doubles over both delivery paths.
+ * @returns {{ targets: number[]; attempts: number; restore: () => void }}
+ */
+function installNonDeliveringDoubles() {
+  const priorKill = process.kill;
+  const priorChildKill = ChildProcess.prototype.kill;
+  /** @type {number[]} */
+  const targets = [];
+  let attempts = 0;
+  process.kill = makeRecorder(
+    (pid) => targets.push(pid),
+    () => {
+      attempts += 1;
+      return true;
+    },
+  );
+  ChildProcess.prototype.kill = /** @type {typeof ChildProcess.prototype.kill} */ (
+    function () {
+      attempts += 1;
+      return true;
+    }
+  );
+  return {
+    targets,
+    get attempts() {
+      return attempts;
+    },
+    restore: () => {
+      process.kill = priorKill;
+      ChildProcess.prototype.kill = priorChildKill;
+    },
   };
 }
 
+// ---------------------------------------------------------------------------
+// A02 — fixture process identity (pid + start-time + nonce)
+// ---------------------------------------------------------------------------
+
+/** @typedef {{ pid: number; starttime: string; nonce: string }} FixtureIdentity */
+
 /**
- * @param {string} name — shim filename (no extension).
- * @param {string} script — POSIX shell body (may reference $$).
- * @returns {{ dir: string; bin: string; pidFile: string }}
+ * @param {string} seed
+ * @returns {string} a per-test nonce.
  */
-function makeShim(name, script) {
-  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-shim-'));
-  const pidFile = join(dir, 'pid');
-  const bin = join(dir, name);
-  writeFileSync(bin, `#!/bin/sh\necho $$ > '${pidFile}'\n${script}\n`, 'utf8');
-  chmodSync(bin, 0o755);
-  return { dir, bin, pidFile };
+const makeNonce = (seed) => `vcb-${seed}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+/**
+ * Field 22 (starttime) of `/proc/<pid>/stat`, parsing around the
+ * parenthesized comm (which may itself contain spaces).
+ * @param {string} stat
+ * @returns {string}
+ */
+function starttimeFromStat(stat) {
+  const after = stat.slice(stat.lastIndexOf(')') + 2);
+  return after.split(' ')[19] ?? '';
 }
 
 /**
- * Poll until the process is gone (ESRCH) or the deadline passes.
- * Null/unsafe pids are treated as already gone — a missing pid file must
- * never turn into a signal to pid -1 (broadcast) or any other bogus target.
- * @param {number | null} pid
- * @param {number} timeoutMs
- * @returns {Promise<boolean>} true when the process is confirmed gone.
+ * Read and validate a fixture identity record `pid:starttime:nonce`.
+ * Missing, malformed, unsafe or nonce-mismatched records yield null — a
+ * null identity NEVER authorizes destructive cleanup.
+ * @param {string} file
+ * @param {string} expectedNonce
+ * @returns {FixtureIdentity | null}
  */
-async function waitGone(pid, timeoutMs) {
-  if (pid === null || !Number.isInteger(pid) || pid <= 0) return true;
+function readFixtureIdentity(file, expectedNonce) {
+  try {
+    const parts = readFileSync(file, 'utf8').trim().split(':');
+    if (parts.length !== 3) return null;
+    const pid = Number(parts[0]);
+    const starttime = parts[1];
+    const nonce = parts[2];
+    if (!isSafeSignalTarget(pid)) return null;
+    if (!/^\d+$/.test(starttime) || starttime === '') return null;
+    if (nonce !== expectedNonce) return null;
+    return { pid, starttime, nonce };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verify a fixture identity against the live process table.
+ * @param {FixtureIdentity} identity
+ * @param {{ readStat?: (pid: number) => string }} [deps]
+ * @returns {{ verdict: 'owned' | 'gone' | 'stale' | 'unverifiable'; detail: string }}
+ */
+function verifyIdentity(identity, deps = {}) {
+  const readStat = deps.readStat ?? ((pid) => readFileSync(`/proc/${pid}/stat`, 'utf8'));
+  let stat;
+  try {
+    stat = readStat(identity.pid);
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String(/** @type {{ code?: unknown }} */ (err).code) : '';
+    if (code === 'ENOENT') return { verdict: 'gone', detail: 'no /proc entry' };
+    // Permission failures and every other error are UNCERTAINTY (A02) — never
+    // treated as confirmed disappearance.
+    return { verdict: 'unverifiable', detail: `stat read failed (${code || 'unknown error'})` };
+  }
+  const live = starttimeFromStat(stat);
+  if (live === '' || live !== identity.starttime) {
+    return { verdict: 'stale', detail: 'start-time mismatch — pid reused or record stale' };
+  }
+  return { verdict: 'owned', detail: 'identity verified' };
+}
+
+/**
+ * Destructive cleanup ONLY on verified ownership (A02). The residual race
+ * between verification and delivery (TOCTOU pid reuse) is documented — this
+ * narrows it via start-time + nonce, it does not eliminate it atomically.
+ * @param {FixtureIdentity | null} identity
+ * @param {{ readStat?: (pid: number) => string }} [deps]
+ * @returns {string} outcome label.
+ */
+function killOwned(identity, deps = {}) {
+  if (identity === null) return 'refused: no identity';
+  const verdict = verifyIdentity(identity, deps);
+  if (verdict.verdict === 'gone') return 'already-gone';
+  if (verdict.verdict !== 'owned') return `refused: ${verdict.verdict} (${verdict.detail})`;
+  try {
+    process.kill(identity.pid, 'SIGKILL');
+    return 'killed';
+  } catch {
+    return 'kill-failed';
+  }
+}
+
+/**
+ * Poll until the identity is gone. Confirmed absence (ENOENT) and stale
+ * records (pid reused) count as gone; permission/uncertainty NEVER does (A02).
+ * @param {FixtureIdentity | null} identity
+ * @param {number} timeoutMs
+ * @param {{ readStat?: (pid: number) => string }} [deps]
+ * @returns {Promise<boolean>}
+ */
+async function waitGone(identity, timeoutMs, deps = {}) {
+  if (identity === null) return false;
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      return true;
-    }
+    const verdict = verifyIdentity(identity, deps);
+    if (verdict.verdict === 'gone' || verdict.verdict === 'stale') return true;
+    if (verdict.verdict === 'unverifiable') return false;
     if (Date.now() > deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
 
 /**
- * @param {number | null} pid — guarded: null/unsafe targets are ignored.
+ * Create a disposable POSIX shim that writes its OWN identity record
+ * (`pid:starttime:nonce`) as its first action.
+ * @param {string} name
+ * @param {string} script
+ * @param {string} nonce
+ * @returns {{ dir: string; bin: string; pidFile: string }}
  */
-function killSilently(pid) {
-  if (pid === null || !Number.isInteger(pid) || pid <= 0) return;
-  try {
-    process.kill(pid, 'SIGKILL');
-  } catch {
-    // already gone
-  }
+function makeShim(name, script, nonce) {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-shim-'));
+  const pidFile = join(dir, 'pid');
+  const bin = join(dir, name);
+  // `cut -d' ' -f22 /proc/$$/stat` is the starttime (comm has no spaces for sh).
+  writeFileSync(
+    bin,
+    `#!/bin/sh\necho "$$:$(cut -d' ' -f22 /proc/$$/stat):${nonce}" > '${pidFile}'\n${script}\n`,
+    'utf8',
+  );
+  chmodSync(bin, 0o755);
+  return { dir, bin, pidFile };
 }
 
 /**
- * Read a recorded pid file. Returns null when unreadable/invalid — NEVER -1,
- * because -1 fed into a kill helper is a broadcast SIGKILL on Linux.
- * @param {string} file
- * @returns {number | null}
+ * JS snippet for a node fixture child to write ITS OWN identity record.
+ * @param {string} pidFile
+ * @param {string} nonce
+ * @returns {string}
  */
-function readPid(file) {
-  try {
-    const pid = Number(readFileSync(file, 'utf8').trim());
-    return Number.isInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
+function selfIdentitySnippet(pidFile, nonce) {
+  return (
+    `const __st=require('node:fs').readFileSync('/proc/self/stat','utf8');` +
+    `const __f=__st.slice(__st.lastIndexOf(')')+2).split(' ');` +
+    `require('node:fs').writeFileSync(${JSON.stringify(pidFile)},process.pid+':'+__f[19]+':'+${JSON.stringify(nonce)});`
+  );
+}
+
+/**
+ * JS snippet for a spawner to record a CHILD's identity (read right after
+ * spawn — start-time is fixed at process start).
+ * @param {string} pidFile
+ * @param {string} nonce
+ * @param {string} childVar
+ * @returns {string}
+ */
+function spawnerIdentitySnippet(pidFile, nonce, childVar) {
+  return (
+    `const __st=require('node:fs').readFileSync('/proc/'+String(${childVar}.pid)+'/stat','utf8');` +
+    `const __f=__st.slice(__st.lastIndexOf(')')+2).split(' ');` +
+    `require('node:fs').writeFileSync(${JSON.stringify(pidFile)},${childVar}.pid+':'+__f[19]+':'+${JSON.stringify(nonce)});`
+  );
 }
 
 // ---------------------------------------------------------------------------
-// F01 — bounded availability probes
+// R01/A01 — no bypass: validation is the first protection everywhere
 // ---------------------------------------------------------------------------
 
-test('F01: a --version probe that ignores SIGTERM terminates via escalation and yields false (production path)', async () => {
-  const shim = makeShim('vibecheckprobe', 'trap "" TERM\nwhile :; do :; done');
+test('R01: non-delivering doubles preserve validation — invalid targets throw, nothing real is delivered', async () => {
+  const instrumentation = installNonDeliveringDoubles();
+  const realBefore = realDeliveryCounter.count;
+  try {
+    // Validation still active under instrumentation: invalid targets throw.
+    assert.throws(() => process.kill(-1, 'SIGKILL'), /refusing signal target -1/);
+    assert.throws(() => process.kill(0, 'SIGKILL'), /refusing signal target 0/);
+    assert.throws(() => process.kill(1, 'SIGKILL'), /refusing signal target 1/);
+
+    // A full capture lifecycle through the non-delivering doubles: the
+    // timeout and overflow paths record only VALID targets, and the real
+    // delivery functions are never reached.
+    await assert.rejects(
+      runCommandCapture(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 400)'], { timeoutMs: 150 }),
+      (err) => err instanceof ProviderTimeoutError,
+    );
+    await assert.rejects(
+      runCommandCapture(
+        process.execPath,
+        ['-e', 'const iv=setInterval(()=>process.stdout.write("x".repeat(1024)),1);setTimeout(()=>{clearInterval(iv);process.exit(0);},300);'],
+        { maxStdoutBytes: 512 },
+      ),
+      (err) => err instanceof ProviderCaptureLimitError,
+    );
+    for (const target of instrumentation.targets) {
+      assert.ok(isSafeSignalTarget(target), `unsafe recorded target: ${target}`);
+    }
+    assert.ok(instrumentation.attempts >= 2, 'the engine must route its termination attempts through the chokepoint');
+    assert.equal(realDeliveryCounter.count, realBefore, 'no REAL delivery may occur under the doubles');
+  } finally {
+    instrumentation.restore();
+  }
+});
+
+test('R01: the module chokepoints themselves refuse broadcast-capable targets', () => {
+  assert.throws(() => process.kill(-1, 'SIGTERM'), /refusing signal target/);
+  assert.throws(() => process.kill(0, 'SIGTERM'), /refusing signal target/);
+  assert.throws(() => process.kill(1, 'SIGTERM'), /refusing signal target/);
+  assert.equal(isSafeSignalTarget(-1234), true, 'real negative process-group ids stay permitted');
+  assert.equal(isSafeSignalTarget('12'), false);
+  assert.equal(isSafeSignalTarget(NaN), false);
+  assert.equal(isSafeSignalTarget(undefined), false);
+});
+
+test('R01: the recorder validates BEFORE delegating — assertions are not the first protection', () => {
+  /** @type {number[]} */
+  const recorded = [];
+  const delegate = makeRecorder((pid) => recorded.push(pid), () => true);
+  // Even with a permissive delegate, unsafe targets never reach it.
+  assert.throws(() => delegate(-1, 'SIGKILL'), /refusing signal target/);
+  assert.equal(recorded.length, 0, 'unsafe targets must not be recorded either');
+});
+
+// ---------------------------------------------------------------------------
+// R02/A02 — identity contract: no destructive cleanup without ownership
+// ---------------------------------------------------------------------------
+
+test('R02: identity parsing — missing, malformed, unsafe and nonce-mismatched records yield null', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-id-'));
+  try {
+    const file = join(dir, 'id');
+    assert.equal(readFixtureIdentity(file, 'n1'), null, 'missing file');
+    writeFileSync(file, 'garbage');
+    assert.equal(readFixtureIdentity(file, 'n1'), null, 'malformed');
+    writeFileSync(file, '0:123:n1');
+    assert.equal(readFixtureIdentity(file, 'n1'), null, 'unsafe pid 0');
+    writeFileSync(file, '-1:123:n1');
+    assert.equal(readFixtureIdentity(file, 'n1'), null, 'unsafe pid -1');
+    writeFileSync(file, '1234:start:n1');
+    assert.equal(readFixtureIdentity(file, 'n1'), null, 'non-numeric starttime');
+    writeFileSync(file, '1234:99:wrong');
+    assert.equal(readFixtureIdentity(file, 'n1'), null, 'nonce mismatch');
+    writeFileSync(file, '1234:99:n1:extra');
+    assert.equal(readFixtureIdentity(file, 'n1'), null, 'extra fields');
+    writeFileSync(file, '1234:99:n1');
+    assert.deepEqual(readFixtureIdentity(file, 'n1'), { pid: 1234, starttime: '99', nonce: 'n1' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R02: verifyIdentity verdicts — owned / gone / stale / unverifiable (injected stat reader)', () => {
+  const identity = { pid: 42, starttime: '99', nonce: 'n1' };
+  // /proc/pid/stat: after ') ' the remainder starts at field 3 (state);
+  // starttime is field 22 => remainder index 19.
+  const owned = verifyIdentity(identity, { readStat: () => '42 (sh) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 1 99' });
+  assert.equal(owned.verdict, 'owned');
+  const stale = verifyIdentity(identity, { readStat: () => '42 (sh) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 1 77' });
+  assert.equal(stale.verdict, 'stale');
+  const gone = verifyIdentity(identity, {
+    readStat: () => {
+      throw Object.assign(new Error('no such process'), { code: 'ENOENT' });
+    },
+  });
+  assert.equal(gone.verdict, 'gone');
+  const unverifiable = verifyIdentity(identity, {
+    readStat: () => {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    },
+  });
+  assert.equal(unverifiable.verdict, 'unverifiable', 'permission failure is uncertainty, not absence');
+});
+
+test('R02: killOwned never signals unless identity is verified — zero deliveries otherwise', () => {
+  const instrumentation = installNonDeliveringDoubles();
+  const realBefore = realDeliveryCounter.count;
+  try {
+    const identity = { pid: 42, starttime: '99', nonce: 'n1' };
+    assert.equal(killOwned(null), 'refused: no identity');
+    assert.equal(
+      killOwned(identity, { readStat: () => '42 (sh) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 0 0 77' }),
+      'refused: stale (start-time mismatch — pid reused or record stale)',
+    );
+    assert.equal(
+      killOwned(identity, {
+        readStat: () => {
+          throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+        },
+      }),
+      'refused: unverifiable (stat read failed (EACCES))',
+    );
+    assert.equal(instrumentation.attempts, 0, 'no signal attempt for refused cleanup');
+    assert.equal(realDeliveryCounter.count, realBefore, 'no real delivery for refused cleanup');
+    // Verified ownership is the only path that reaches a delivery attempt.
+    assert.equal(
+      killOwned(identity, { readStat: () => '42 (sh) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 1 99' }),
+      'killed',
+    );
+    assert.equal(instrumentation.attempts, 1);
+  } finally {
+    instrumentation.restore();
+  }
+});
+
+test('R02: waitGone distinguishes confirmed absence from uncertainty', async () => {
+  const identity = { pid: 42, starttime: '99', nonce: 'n1' };
+  assert.equal(
+    await waitGone(identity, 100, {
+      readStat: () => {
+        throw Object.assign(new Error('no such process'), { code: 'ENOENT' });
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    await waitGone(identity, 100, {
+      readStat: () => {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      },
+    }),
+    false,
+    'uncertainty is never treated as disappearance',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// R03/A03 — capture completeness: post-exit drain, incomplete = typed failure
+// ---------------------------------------------------------------------------
+
+test('R03: ordinary successful capture with complete output', async () => {
+  const { status, stdout, stderr, signal } = await runCommandCapture(process.execPath, [
+    '-e',
+    'process.stdout.write("hello"); process.stderr.write("note"); process.exit(0)',
+  ]);
+  assert.equal(status, 0);
+  assert.equal(signal, null);
+  assert.equal(stdout, 'hello');
+  assert.equal(stderr, 'note');
+});
+
+test('R03: substantial output within budgets is fully captured', async () => {
+  const size = 1 << 20; // 1 MiB
+  const { stdout } = await runCommandCapture(process.execPath, [
+    '-e',
+    `require('node:fs').writeSync(1, Buffer.alloc(${size}, 0x78)); process.exit(0)`, // writeSync blocks until fully written
+  ]);
+  assert.equal(stdout.length, size, 'every byte must be captured');
+});
+
+test('R03: output written immediately before exit is drained, not lost', async () => {
+  const size = 1 << 18; // 256 KiB — in flight (kernel pipe buffer) when exit fires
+  const { stdout } = await runCommandCapture(process.execPath, [
+    '-e',
+    `require('node:fs').writeSync(1, Buffer.alloc(${size}, 0x79)); process.exit(0)`,
+  ]);
+  assert.equal(stdout.length, size, 'the pre-exit write must survive the drain');
+});
+
+test('R03: a descendant retaining inherited pipes yields ProviderCaptureIncompleteError, never a fake success', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-pipes-'));
+  const pidFile = join(dir, 'sleep-id');
+  const nonce = makeNonce('pipes');
+  try {
+    await assert.rejects(
+      runCommandCapture(
+        process.execPath,
+        [
+          '-e',
+          [
+            `const { spawn } = require('node:child_process'); const fs = require('node:fs');`,
+            `const s = spawn('sleep', ['60'], { stdio: 'inherit', detached: true });`,
+            spawnerIdentitySnippet(pidFile, nonce, 's'),
+            `s.unref(); process.exit(0);`,
+          ].join('\n'),
+        ],
+        { timeoutMs: 5_000 },
+      ),
+      (err) => {
+        if (!(err instanceof ProviderCaptureIncompleteError)) return false;
+        assert.equal(err.status, 0, 'the child itself exited cleanly');
+        assert.ok(err.stdoutBytes >= 0 && err.stderrBytes >= 0);
+        return true;
+      },
+    );
+  } finally {
+    killOwned(readFixtureIdentity(pidFile, nonce));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R03: the drain boundary is bounded and typed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-drain-'));
+  const pidFile = join(dir, 'sleep-id');
+  const nonce = makeNonce('drain');
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      runCommandCapture(
+        process.execPath,
+        [
+          '-e',
+          [
+            `const { spawn } = require('node:child_process'); const fs = require('node:fs');`,
+            `const s = spawn('sleep', ['60'], { stdio: 'inherit', detached: true });`,
+            spawnerIdentitySnippet(pidFile, nonce, 's'),
+            `s.unref(); process.exit(0);`,
+          ].join('\n'),
+        ],
+        { postExitDrainMs: 100 },
+      ),
+      (err) => err instanceof ProviderCaptureIncompleteError && err.drainMs === 100,
+    );
+    assert.ok(Date.now() - started < 5_000, 'drain boundary must be bounded');
+  } finally {
+    killOwned(readFixtureIdentity(pidFile, nonce));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R03: overflow after leader exit reports NO termination attempt and never signals', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-afterexit-'));
+  const pidFile = join(dir, 'flooder-id');
+  const nonce = makeNonce('afterexit');
+  const instrumentation = installNonDeliveringDoubles();
+  const realBefore = realDeliveryCounter.count;
+  try {
+    await assert.rejects(
+      runCommandCapture(
+        process.execPath,
+        [
+          '-e',
+          [
+            `const { spawn } = require('node:child_process'); const fs = require('node:fs');`,
+            `const flood = "setTimeout(() => { const s = 'x'.repeat(65536); setInterval(() => process.stdout.write(s), 1); }, 150); setInterval(() => {}, 1000);";`,
+            `const d = spawn(process.execPath, ['-e', flood], { stdio: ['ignore', 'inherit', 'inherit'] });`,
+            spawnerIdentitySnippet(pidFile, nonce, 'd'),
+            `process.exit(0);`,
+          ].join('\n'),
+        ],
+        { postExitDrainMs: 2000 },
+      ),
+      (err) => {
+        if (!(err instanceof ProviderCaptureLimitError)) return false;
+        assert.deepEqual(err.termination, { sigterm: 'not-attempted', escalation: 'none', verified: false });
+        assert.match(err.message, /NO termination attempt was made/);
+        return true;
+      },
+    );
+    assert.deepEqual(instrumentation.targets, [], 'no signal target may be requested after leader exit');
+    assert.equal(realDeliveryCounter.count, realBefore, 'no real delivery after leader exit');
+    t.mock.timers.tick(TERMINATION_GRACE_MS + FINAL_SETTLEMENT_MS + 100);
+  } finally {
+    instrumentation.restore();
+    killOwned(readFixtureIdentity(pidFile, nonce));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R04/A04 — immutable delivery-time termination evidence
+// ---------------------------------------------------------------------------
+
+test('R04: termination records are frozen snapshots; scheduled is never attempted', () => {
+  const timeoutErr = new ProviderTimeoutError('x', [], 100);
+  assert.ok(Object.isFrozen(timeoutErr.termination));
+  assert.deepEqual(timeoutErr.termination, { sigterm: 'attempted', escalation: 'scheduled', verified: false });
+  assert.match(timeoutErr.message, /attempt initiated/);
+  assert.match(timeoutErr.message, /escalation scheduled/);
+  assert.match(timeoutErr.message, /not independently verified/);
+
+  const limitErr = new ProviderCaptureLimitError('x', 'stdout', 1, { terminationAttempted: false });
+  assert.deepEqual(limitErr.termination, { sigterm: 'not-attempted', escalation: 'none', verified: false });
+  assert.match(limitErr.message, /NO termination attempt was made/);
+
+  const limitErr2 = new ProviderCaptureLimitError('x', 'stdout', 1);
+  assert.deepEqual(limitErr2.termination, { sigterm: 'attempted', escalation: 'scheduled', verified: false });
+});
+
+test('R04/F02: no signal is ever sent after the leader exits — escalation cancels at exit (behavioral)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-no-post-exit-kill-'));
+  const marker = join(dir, 'survived');
+  const descendantPidFile = join(dir, 'descendant-id');
+  const nonce = makeNonce('noexit');
+  try {
+    // Leader ignores SIGTERM and exits during the grace window. Descendant
+    // (same group) ignores SIGTERM, holds the pipe, writes the marker after
+    // the would-be escalation moment. Fixed behavior: exit cancels escalation.
+    await assert.rejects(
+      runCommandCapture(
+        process.execPath,
+        [
+          '-e',
+          [
+            `const { spawn } = require('node:child_process'); const fs = require('node:fs');`,
+            `process.on('SIGTERM', () => {});`,
+            `const childScript = "process.on('SIGTERM', () => {}); setTimeout(() => require('node:fs').writeFileSync(process.argv[1], 'alive'), 7000); setInterval(() => {}, 1000);";`,
+            `const d = spawn(process.execPath, ['-e', childScript, ${JSON.stringify(marker)}], { stdio: ['ignore', 'inherit', 'inherit'] });`,
+            spawnerIdentitySnippet(descendantPidFile, nonce, 'd'),
+            `setTimeout(() => process.exit(0), 1100);`,
+          ].join('\n'),
+        ],
+        { timeoutMs: 800 },
+      ),
+      (err) => err instanceof ProviderTimeoutError,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 7_500));
+    assert.equal(readFileSync(marker, 'utf8'), 'alive', 'descendant must survive — no signal after exit');
+  } finally {
+    killOwned(readFixtureIdentity(descendantPidFile, nonce));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R05/A05 — single failure lifecycle (deterministic doubles + subprocesses)
+// ---------------------------------------------------------------------------
+
+/**
+ * Deterministic gate harness with mock timers.
+ * @param {import('node:test').MockTracker} tracker
+ * @returns {{ gate: ReturnType<typeof createTerminationLifecycle>; events: string[]; setExited: (v: boolean) => void }}
+ */
+function gateHarness(tracker) {
+  tracker.timers.enable({ apis: ['setTimeout'] });
+  /** @type {string[]} */
+  const events = [];
+  let exitedFlag = false;
+  /** @type {NodeJS.Timeout[]} */
+  const ids = [];
+  const gate = createTerminationLifecycle({
+    terminate: (signal) => events.push(`terminate:${signal}`),
+    schedule: (fn, ms) => {
+      ids.push(setTimeout(fn, ms));
+    },
+    clearAll: () => {
+      events.push('clearAll');
+      for (const id of ids) clearTimeout(id);
+      ids.length = 0;
+    },
+    settle: (makeError) => events.push(`settle:${makeError().name}`),
+    finalize: () => events.push('finalize'),
+    exited: () => exitedFlag,
+  });
+  return { gate, events, setExited: (v) => { exitedFlag = v; } };
+}
+
+test('R05: timeout-first ordering (deterministic) — one failure, one SIGTERM, escalation cancelled at exit', (t) => {
+  const { gate, events, setExited } = gateHarness(t.mock);
+  const first = gate.initiate('timeout', () => new ProviderTimeoutError('x', [], 100));
+  assert.equal(first, true);
+  // The overflow loses outright — no second lifecycle.
+  assert.equal(gate.initiate('overflow', () => new ProviderCaptureLimitError('x', 'stdout', 1)), false);
+  assert.deepEqual([...gate.sentSignals], ['SIGTERM'], 'exactly one SIGTERM');
+  // Leader exits before the grace period elapses.
+  setExited(true);
+  t.mock.timers.tick(TERMINATION_GRACE_MS);
+  t.mock.timers.tick(FINAL_SETTLEMENT_MS);
+  assert.deepEqual([...gate.sentSignals], ['SIGTERM'], 'no SIGKILL after observed exit');
+  assert.equal(events.filter((e) => e.startsWith('settle:')).length, 1, 'one initiating failure');
+  assert.equal(events.filter((e) => e.startsWith('terminate:')).length, 1);
+  assert.equal(events.filter((e) => e === 'finalize').length, 1, 'idempotent final settlement');
+  assert.ok(events.includes('clearAll'), 'every other timer is retired by the initiating failure');
+});
+
+test('R05: overflow-first ordering (deterministic) — the budget event no-ops entirely', (t) => {
+  const { gate, events, setExited } = gateHarness(t.mock);
+  assert.equal(gate.initiate('overflow', () => new ProviderCaptureLimitError('x', 'stdout', 1)), true);
+  // A stale budget callback firing later must not start a competing lifecycle.
+  assert.equal(gate.initiate('timeout', () => new ProviderTimeoutError('x', [], 100)), false);
+  assert.deepEqual([...gate.sentSignals], ['SIGTERM']);
+  // The leader exits during the grace period — escalation is cancelled.
+  setExited(true);
+  t.mock.timers.tick(TERMINATION_GRACE_MS + FINAL_SETTLEMENT_MS);
+  assert.deepEqual([...gate.sentSignals], ['SIGTERM'], 'no SIGKILL after observed exit');
+  assert.equal(events.filter((e) => e.startsWith('settle:')).length, 1);
+  assert.equal(events.filter((e) => e.startsWith('terminate:')).length, 1);
+  assert.equal(events.filter((e) => e === 'finalize').length, 1);
+});
+
+test('R05: overflow-after-exit (deterministic) — no termination attempts at all', (t) => {
+  const { gate, events, setExited } = gateHarness(t.mock);
+  setExited(true);
+  assert.equal(
+    gate.initiate('overflow-after-exit', () => new ProviderCaptureLimitError('x', 'stdout', 1, { terminationAttempted: false })),
+    true,
+  );
+  assert.deepEqual([...gate.sentSignals], [], 'no signal after leader exit, ever');
+  t.mock.timers.tick(TERMINATION_GRACE_MS + FINAL_SETTLEMENT_MS);
+  assert.equal(events.filter((e) => e.startsWith('settle:')).length, 1);
+  assert.equal(events.filter((e) => e.startsWith('terminate:')).length, 0);
+  assert.equal(events.filter((e) => e === 'finalize').length, 1);
+});
+
+test('R05: subprocess timeout-first — one typed failure, the child actually terminates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-timeoutfirst-'));
+  const pidFile = join(dir, 'id');
+  const nonce = makeNonce('tf');
+  try {
+    await assert.rejects(
+      runCommandCapture(
+        process.execPath,
+        ['-e', `${selfIdentitySnippet(pidFile, nonce)} setInterval(() => {}, 1000);`],
+        { timeoutMs: 300 },
+      ),
+      (err) => err instanceof ProviderTimeoutError,
+    );
+    const identity = readFixtureIdentity(pidFile, nonce);
+    assert.ok(identity, 'child must have written its identity');
+    assert.ok(await waitGone(identity, 8_000), 'the timed-out child must actually die');
+  } finally {
+    killOwned(readFixtureIdentity(pidFile, nonce));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R05: subprocess overflow-first — one typed failure, the child actually terminates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-overflowfirst-'));
+  const pidFile = join(dir, 'id');
+  const nonce = makeNonce('of');
+  try {
+    await assert.rejects(
+      runCommandCapture(
+        process.execPath,
+        [
+          '-e',
+          [
+            selfIdentitySnippet(pidFile, nonce),
+            `const iv = setInterval(() => process.stdout.write('x'.repeat(1024)), 1); setInterval(() => {}, 1000); void iv;`,
+          ].join('\n'),
+        ],
+        { maxStdoutBytes: 512, timeoutMs: 120_000 },
+      ),
+      (err) => err instanceof ProviderCaptureLimitError,
+    );
+    const identity = readFixtureIdentity(pidFile, nonce);
+    assert.ok(identity, 'child must have written its identity');
+    assert.ok(await waitGone(identity, 8_000), 'the overflowed child must actually die');
+  } finally {
+    killOwned(readFixtureIdentity(pidFile, nonce));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// F01 — bounded availability probes (retained, identity-verified cleanup)
+// ---------------------------------------------------------------------------
+
+test('F01: a --version probe that ignores SIGTERM terminates via escalation and yields false', async () => {
+  const nonce = makeNonce('probe');
+  const shim = makeShim('vibecheckprobe', 'trap "" TERM\nwhile :; do :; done', nonce);
   const started = Date.now();
   try {
     const available = await commandAvailable('vibecheckprobe', {
@@ -146,18 +792,19 @@ test('F01: a --version probe that ignores SIGTERM terminates via escalation and 
     });
     assert.equal(available, false);
     assert.ok(Date.now() - started < 15_000, 'probe must be bounded by budget + grace');
-    // Verify ACTUAL lifecycle, not just the exception: the shim must be dead.
-    const pid = readPid(shim.pidFile);
-    assert.notEqual(pid, null, 'probe shim must have written its pid file');
-    assert.ok(await waitGone(pid, 8_000), `probe subprocess ${pid} survived termination`);
+    const identity = readFixtureIdentity(shim.pidFile, nonce);
+    assert.ok(identity, 'shim must have written its identity');
+    assert.ok(await waitGone(identity, 8_000), 'probe subprocess must actually die');
   } finally {
+    killOwned(readFixtureIdentity(shim.pidFile, nonce));
     rmSync(shim.dir, { recursive: true, force: true });
   }
 });
 
-test('F01: a cooperative --version probe resolves true; a non-zero probe resolves false', async () => {
-  const okShim = makeShim('vibecheckok', 'echo "vibecheckok 1.2.3"\nexit 0');
-  const badShim = makeShim('vibecheckbad', 'echo "broken"\nexit 3');
+test('F01: cooperative and non-zero probes resolve true/false', async () => {
+  const nonce = makeNonce('probe2');
+  const okShim = makeShim('vibecheckok', 'echo "vibecheckok 1.2.3"\nexit 0', nonce);
+  const badShim = makeShim('vibecheckbad', 'echo "broken"\nexit 3', nonce);
   try {
     const env = { PATH: `${okShim.dir}:${badShim.dir}:${process.env.PATH ?? ''}` };
     assert.equal(await commandAvailable('vibecheckok', { env, timeoutMs: 5_000 }), true);
@@ -170,138 +817,56 @@ test('F01: a cooperative --version probe resolves true; a non-zero probe resolve
 });
 
 // ---------------------------------------------------------------------------
-// F02 — unified termination lifecycle
+// F02 — termination lifecycle (retained, identity-verified cleanup)
 // ---------------------------------------------------------------------------
 
 test('F02: cooperative capture-overflow subprocess is terminated and actually dies', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'vibe-check-overflow-'));
-  const pidFile = join(dir, 'pid');
+  const pidFile = join(dir, 'id');
+  const nonce = makeNonce('covf');
   const started = Date.now();
   try {
-    await assert.rejects(
-      runCommandCapture(
-        process.execPath,
-        [
-          '-e',
-          `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); ` +
-            `setInterval(() => process.stdout.write('x'.repeat(64)), 1); setInterval(() => {}, 1000);`,
-        ],
-        { maxStdoutBytes: 1024 },
-      ),
-      (err) => err instanceof ProviderCaptureLimitError && /stdout capture budget/i.test(err.message),
-    );
-    assert.ok(Date.now() - started < 8_000, 'overflow must settle immediately');
-    const pid = readPid(pidFile);
-    assert.notEqual(pid, null, 'overflow subprocess must have written its pid file');
-    assert.ok(await waitGone(pid, 8_000), `overflow subprocess ${pid} survived termination`);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('F02: SIGTERM-ignoring overflow subprocess is killed by the SIGKILL escalation', async () => {
-  const shim = makeShim('vibecheckoverflow', 'trap "" TERM PIPE\nwhile :; do printf "x%.0s" {1..10000}; sleep 0.001; done');
-  const started = Date.now();
-  try {
-    await assert.rejects(
-      runCommandCapture(shim.bin, [], { maxStdoutBytes: 1024 }),
-      (err) => err instanceof ProviderCaptureLimitError,
-    );
-    // Budget: immediate settlement + 5 s grace + margin.
-    assert.ok(Date.now() - started < 15_000, 'overflow lifecycle must be bounded');
-    const pid = readPid(shim.pidFile);
-    assert.notEqual(pid, null, 'overflow shim must have written its pid file');
-    assert.ok(await waitGone(pid, 8_000), `SIGTERM-ignoring overflow subprocess ${pid} survived escalation`);
-  } finally {
-    killSilently(readPid(shim.pidFile));
-    rmSync(shim.dir, { recursive: true, force: true });
-  }
-});
-
-test('F02: settlement never waits for close — a descendant retaining output pipes cannot delay the outcome', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-pipes-'));
-  const pidFile = join(dir, 'pid');
-  const started = Date.now();
-  let descendantPid = null;
-  try {
-    // The child exits 0 immediately but leaves a detached `sleep` holding the
-    // inherited output pipes — `close` can never fire. The outcome must still
-    // arrive promptly from the `exit` event.
-    const { status } = await runCommandCapture(
-      process.execPath,
-      [
-        '-e',
-        `const { spawn } = require('node:child_process'); const fs = require('node:fs'); ` +
-          `const s = spawn('sleep', ['60'], { stdio: 'inherit', detached: true }); ` +
-          `fs.writeFileSync(${JSON.stringify(pidFile)}, String(s.pid)); s.unref(); process.exit(0);`,
-      ],
-      { timeoutMs: 5_000 },
-    );
-    assert.equal(status, 0, 'the child exited cleanly — the outcome must reflect that');
-    assert.ok(Date.now() - started < 10_000, 'the exit event, not close, must settle the capture');
-  } finally {
-    descendantPid = readPid(pidFile);
-    killSilently(descendantPid);
-    rmSync(dir, { recursive: true, force: true });
-  }
-  assert.notEqual(descendantPid, null, 'fixture descendant must have written its pid file');
-  assert.ok(await waitGone(descendantPid, 5_000), 'fixture descendant must be reaped');
-});
-
-test('F02: no signal is ever sent after the leader exits — escalation cancels at exit (recycled-pid hazard)', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'vibe-check-no-post-exit-kill-'));
-  const marker = join(dir, 'survived');
-  const descendantPidFile = join(dir, 'descendant-pid');
-  let descendantPid = null;
-  try {
-    // Leader: ignores SIGTERM, self-exits DURING the termination grace window
-    // (before the would-be SIGKILL). Descendant: same process group, ignores
-    // SIGTERM, holds the inherited stdout pipe, and writes a survival marker
-    // after the would-be escalation moment.
-    //
-    // Fixed behavior: the leader's exit cancels the escalation, the descendant
-    // survives and writes the marker. Buggy behavior (kill-after-exit, e.g.
-    // timers cleared only by close): the SIGKILL hits the group after the
-    // leader died — potentially a RECYCLED pid — and the marker never appears.
-    //
-    // Timing: the 800 ms budget gives the descendant's node process ample time
-    // to install its SIGTERM handler under loaded `node --test` conditions
-    // (a 300 ms budget raced the descendant's startup and made this fixture
-    // flaky). The leader exits at 1100 ms; the would-be SIGKILL moment is
-    // 800 + 5000 = 5800 ms; the descendant writes the marker at ~7050 ms.
     await assert.rejects(
       runCommandCapture(
         process.execPath,
         [
           '-e',
           [
-            `const { spawn } = require('node:child_process'); const fs = require('node:fs');`,
-            `process.on('SIGTERM', () => {});`,
-            // The descendant receives the marker path via argv[1] — embedding
-            // it into the nested script string leaks the quotes (the path
-            // would parse as a bogus regex literal and kill the descendant
-            // with a syntax error, which is exactly what an earlier version
-            // of this fixture did).
-            `const childScript = "process.on('SIGTERM', () => {}); setTimeout(() => require('node:fs').writeFileSync(process.argv[1], 'alive'), 7000); setInterval(() => {}, 1000);";`,
-            `const d = spawn(process.execPath, ['-e', childScript, ${JSON.stringify(marker)}], { stdio: ['ignore', 'inherit', 'inherit'] });`,
-            `fs.writeFileSync(${JSON.stringify(descendantPidFile)}, String(d.pid));`,
-            `setTimeout(() => process.exit(0), 1100);`,
+            selfIdentitySnippet(pidFile, nonce),
+            `setInterval(() => process.stdout.write('x'.repeat(64)), 1); setInterval(() => {}, 1000);`,
           ].join('\n'),
         ],
-        { timeoutMs: 800 },
+        { maxStdoutBytes: 1024 },
       ),
-      (err) => err instanceof ProviderTimeoutError,
+      (err) => err instanceof ProviderCaptureLimitError && /stdout capture budget/i.test(err.message),
     );
-    // Wait past the would-be SIGKILL moment (budget 0.8 s + grace 5 s).
-    await new Promise((resolve) => setTimeout(resolve, 7_000));
-    assert.equal(readFileSync(marker, 'utf8'), 'alive', 'descendant must survive — no signal after exit');
+    assert.ok(Date.now() - started < 8_000, 'overflow must settle immediately');
+    const identity = readFixtureIdentity(pidFile, nonce);
+    assert.ok(identity, 'overflow subprocess must have written its identity');
+    assert.ok(await waitGone(identity, 8_000), 'overflow subprocess must actually die');
   } finally {
-    descendantPid = readPid(descendantPidFile);
-    killSilently(descendantPid);
+    killOwned(readFixtureIdentity(pidFile, nonce));
     rmSync(dir, { recursive: true, force: true });
   }
-  assert.notEqual(descendantPid, null, 'fixture descendant must have written its pid file');
-  assert.ok(await waitGone(descendantPid, 5_000), 'fixture descendant must be reaped');
+});
+
+test('F02: SIGTERM-ignoring overflow subprocess is killed by the SIGKILL escalation', async () => {
+  const nonce = makeNonce('sio');
+  const shim = makeShim('vibecheckoverflow', 'trap "" TERM PIPE\nwhile :; do printf "x%.0s" {1..10000}; sleep 0.001; done', nonce);
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      runCommandCapture(shim.bin, [], { maxStdoutBytes: 1024 }),
+      (err) => err instanceof ProviderCaptureLimitError,
+    );
+    assert.ok(Date.now() - started < 15_000, 'overflow lifecycle must be bounded');
+    const identity = readFixtureIdentity(shim.pidFile, nonce);
+    assert.ok(identity, 'shim must have written its identity');
+    assert.ok(await waitGone(identity, 8_000), 'SIGTERM-ignoring overflow subprocess must die by escalation');
+  } finally {
+    killOwned(readFixtureIdentity(shim.pidFile, nonce));
+    rmSync(shim.dir, { recursive: true, force: true });
+  }
 });
 
 test('F02: a spawn failure settles immediately and leaves no lingering budget timer', async () => {
@@ -317,14 +882,10 @@ test('F02: a spawn failure settles immediately and leaves no lingering budget ti
 
 test('F02: the final settlement boundary lets the engine exit even when a descendant retains output pipes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'vibe-check-final-'));
-  const pidFile = join(dir, 'sleep-pid');
+  const pidFile = join(dir, 'sleep-id');
+  const nonce = makeNonce('final');
   const runnerPath = join(dir, 'runner.mjs');
   const procUrl = pathToFileURL(join(fileURLToPath(new URL('..', import.meta.url)), 'src', 'proc.mjs')).href;
-  // The runner performs a capture whose child exits 0 but leaves a DETACHED
-  // descendant holding the inherited output pipes — `close` can never fire.
-  // With exit-based settlement + the final settlement boundary, the runner
-  // still exits on its own; without it, the runner hangs forever and this
-  // capture times out (mutation target M3).
   writeFileSync(
     runnerPath,
     [
@@ -334,7 +895,8 @@ test('F02: the final settlement boundary lets the engine exit even when a descen
       `    ${JSON.stringify(
         "const { spawn } = require('node:child_process'); const fs = require('node:fs'); " +
           `const s = spawn('sleep', ['60'], { stdio: 'inherit', detached: true }); ` +
-          `fs.writeFileSync(${JSON.stringify(pidFile)}, String(s.pid)); s.unref(); process.exit(0);`,
+          spawnerIdentitySnippet(pidFile, nonce, 's') +
+          ` s.unref(); process.exit(0);`,
       )}`,
       `  ], { timeoutMs: 5_000 });`,
       `  console.log('SETTLED:OK:' + status);`,
@@ -348,21 +910,22 @@ test('F02: the final settlement boundary lets the engine exit even when a descen
   try {
     const { status, stdout } = await runCommandCapture(process.execPath, [runnerPath, procUrl], { timeoutMs: 25_000 });
     assert.equal(status, 0, `runner must exit by itself; stdout: ${stdout}`);
-    assert.match(stdout, /SETTLED:OK:0/);
+    // The runner's inner capture is now an incomplete capture (R03) — but the
+    // RUNNER still exits on its own (final settlement), which is what this
+    // fixture proves.
+    assert.match(stdout, /SETTLED:ERR:ProviderCaptureIncompleteError/);
     assert.ok(Date.now() - started < 25_000, 'final settlement must be bounded');
   } finally {
-    killSilently(readPid(pidFile));
+    killOwned(readFixtureIdentity(pidFile, nonce));
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
 // ---------------------------------------------------------------------------
-// F03 — byte-budget accounting with UTF-8-safe decoding
+// F03 — byte-budget accounting with UTF-8-safe decoding (retained)
 // ---------------------------------------------------------------------------
 
 test('F03: multibyte output overflows by BYTES, not by code points', async () => {
-  // 3 × U+20AC (€) = 9 bytes, 3 code points. A 6-BYTE budget must overflow;
-  // a code-point budget of 6 would wrongly accept it.
   await assert.rejects(
     runCommandCapture(process.execPath, ['-e', `process.stdout.write(${JSON.stringify('€€€')})`], { maxStdoutBytes: 6 }),
     (err) => err instanceof ProviderCaptureLimitError && /stdout capture budget/i.test(err.message),
@@ -370,7 +933,6 @@ test('F03: multibyte output overflows by BYTES, not by code points', async () =>
 });
 
 test('F03: exact byte-boundary output is accepted intact', async () => {
-  // 2 × U+20AC = exactly 6 bytes — must pass and decode correctly.
   const { status, stdout } = await runCommandCapture(process.execPath, ['-e', `process.stdout.write(${JSON.stringify('€€')})`], {
     maxStdoutBytes: 6,
   });
@@ -379,7 +941,6 @@ test('F03: exact byte-boundary output is accepted intact', async () => {
 });
 
 test('F03: a UTF-8 character split across chunk boundaries decodes intact', async () => {
-  // U+20AC = E2 82 AC. Write the first byte, then the rest, as separate chunks.
   const { stdout } = await runCommandCapture(process.execPath, [
     '-e',
     'process.stdout.write(Buffer.from([0xe2])); setTimeout(() => { process.stdout.write(Buffer.from([0x82, 0xac])); }, 20);',
@@ -388,7 +949,6 @@ test('F03: a UTF-8 character split across chunk boundaries decodes intact', asyn
 });
 
 test('F03: stdout and stderr budgets are independent', async () => {
-  // stdout is fine; stderr overflows → the typed failure names the right stream.
   await assert.rejects(
     runCommandCapture(
       process.execPath,
@@ -408,7 +968,7 @@ test('F03: stdout and stderr budgets are independent', async () => {
 });
 
 // ---------------------------------------------------------------------------
-// F04/F05 — outcome evidence and truthful wording
+// F04/F05 — outcome evidence and truthful wording (retained)
 // ---------------------------------------------------------------------------
 
 test('F04: runCommand reports signal termination distinctly from an ordinary exit', async () => {
@@ -422,56 +982,13 @@ test('F04: runCommand reports signal termination distinctly from an ordinary exi
   );
 });
 
-test('F05: error messages distinguish budget, grace and claim only termination ATTEMPTS', async () => {
+test('F05: messages describe delivery-time facts — scheduled escalation is never claimed as attempted', async () => {
   await assert.rejects(
     runCommandCapture(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { timeoutMs: 200 }),
-    (err) => err instanceof ProviderTimeoutError && /execution budget/.test(err.message) && /ATTEMPTED/.test(err.message) && /not independently verified/.test(err.message),
+    (err) => err instanceof ProviderTimeoutError && /execution budget/.test(err.message) && /attempt initiated/.test(err.message) && /escalation scheduled/.test(err.message) && /not independently verified/.test(err.message),
   );
   await assert.rejects(
     runCommandCapture(process.execPath, ['-e', 'process.stdout.write("y".repeat(4096))'], { maxStdoutBytes: 512 }),
-    (err) => err instanceof ProviderCaptureLimitError && /capture budget/.test(err.message) && /ATTEMPTED/.test(err.message),
+    (err) => err instanceof ProviderCaptureLimitError && /capture budget/.test(err.message) && /attempt initiated/.test(err.message),
   );
-});
-
-test('safety: no capture lifecycle ever requests a broadcast-capable signal target', async () => {
-  /** @type {number[]} */
-  const targets = [];
-  const prior = process.kill;
-  process.kill = recordingKill(targets);
-  try {
-    await assert.rejects(
-      runCommandCapture(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { timeoutMs: 150 }),
-      (err) => err instanceof ProviderTimeoutError,
-    );
-    await assert.rejects(
-      runCommandCapture(process.execPath, ['-e', 'process.stdout.write("z".repeat(4096))'], { maxStdoutBytes: 256 }),
-      (err) => err instanceof ProviderCaptureLimitError,
-    );
-  } finally {
-    process.kill = prior;
-  }
-  assert.ok(targets.length > 0, 'the lifecycle must have exercised termination attempts');
-  for (const target of targets) {
-    assert.ok(
-      Number.isInteger(target) && (target < -1 || target > 1),
-      `unsafe signal target recorded: ${target} (0=own group, -1=broadcast, 1=init)`,
-    );
-  }
-});
-
-test('safety: fixture kill helpers ignore missing/invalid pids instead of signaling them', async () => {
-  // A missing pid file must resolve to null and produce NO signal at all —
-  // the pre-fix behavior fed -1 into killSilently, which on Linux broadcasts
-  // SIGKILL to every signalable process (it took this WSL2 session down).
-  /** @type {number[]} */
-  const targets = [];
-  const prior = process.kill;
-  process.kill = recordingKill(targets);
-  try {
-    killSilently(readPid('/nonexistent-vibe-check-pid-file'));
-    assert.equal(await waitGone(readPid('/nonexistent-vibe-check-pid-file'), 50), true);
-  } finally {
-    process.kill = prior;
-  }
-  assert.deepEqual(targets, []);
 });

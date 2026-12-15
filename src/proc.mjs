@@ -32,13 +32,37 @@
  * after the leader died would target a potentially RECYCLED pid and kill an
  * unrelated process group — that hazard is eliminated by construction.
  *
- * **Final settlement boundary** (F02). When `exit` fires, the wrapper
- * destroys its read ends, removes listeners and `unref()`s the child, so the
- * engine process is free to exit even when a stray analyzer subtree keeps
- * output pipes open. A belt-and-braces `finalSettlement` timer covers the
- * pathological case where `exit` itself never fires — it only detaches, never
- * signals. A surviving subtree is a DOCUMENTED limitation, not a claim of
- * isolation.
+ * **Post-exit drain (R03/A03).** On `exit` the read ends stay attached for a
+ * bounded drain period (`POST_EXIT_DRAIN_MS` = 500 ms) so bytes still in
+ * flight from immediately-before-exit writes are captured. Success requires
+ * NORMAL stream completion (`end` with all bytes consumed). A premature
+ * close without `end`, a stream error, or expiry of the drain boundary with
+ * open pipes yields `ProviderCaptureIncompleteError` — incomplete output is
+ * NEVER an ordinary successful capture. Byte accounting stays active through
+ * the drain.
+ *
+ * **Single failure lifecycle (R05/A05).** `createTerminationLifecycle` is
+ * the one authoritative initiating-failure gate: the first event (execution
+ * budget or capture overflow) retires every other timer, issues ONE SIGTERM,
+ * schedules ONE escalation + one final settlement, and settles the promise
+ * with its own typed failure. A losing event no-ops entirely — no competing
+ * termination lifecycles, no duplicate escalation.
+ *
+ * **Immutable delivery-time evidence (R04/A04).** Termination evidence
+ * attached to a delivered error is a FROZEN snapshot of the facts known at
+ * delivery time: SIGTERM = attempted / not-attempted, escalation = scheduled
+ * or none, verification = false. Scheduled escalation is never described as
+ * attempted, and the record is never mutated after delivery; subsequent
+ * lifecycle observations (e.g. escalation cancelled by observed exit) stay in
+ * a separate closure-internal log and are asserted behaviorally in fixtures.
+ *
+ * **Final settlement boundary (F02).** Once the outcome is final (success
+ * after complete drain, or a typed failure), the wrapper destroys its read
+ * ends, removes listeners and `unref()`s the child, so the engine process is
+ * free to exit even when a stray analyzer subtree keeps output pipes open. A
+ * belt-and-braces `finalSettlement` timer covers the pathological case where
+ * `exit` itself never fires — it only detaches, never signals. A surviving
+ * subtree is a DOCUMENTED limitation, not a claim of isolation.
  *
  * **Capture budgets** (F03). stdout and stderr each have an independent byte
  * budget (`MAX_STDOUT_BYTES`/`MAX_STDERR_BYTES` = 64 MiB). Incoming chunks are
@@ -98,6 +122,13 @@ export const TERMINATION_GRACE_MS = 5_000;
  * wrapper detaches from a child whose `close` never fires.
  */
 export const FINAL_SETTLEMENT_MS = 5_000;
+
+/**
+ * Post-exit drain boundary (R03/A03): after the leader exits, the wrapper
+ * waits at most this long for both output streams to complete normally.
+ * Expiry with open pipes yields `ProviderCaptureIncompleteError`.
+ */
+export const POST_EXIT_DRAIN_MS = 500;
 
 /** Independent per-stream capture budget in BYTES (counted before decoding). */
 export const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
@@ -214,11 +245,18 @@ export class ProviderTimeoutError extends Error {
    */
   constructor(command, args, timeoutMs) {
     super(
-      `\`${command} ${args.join(' ')}\` exceeded its ${timeoutMs} ms execution budget — SIGTERM and, after a ` +
-        `${TERMINATION_GRACE_MS} ms grace period, SIGKILL termination were ATTEMPTED (POSIX: process group, ` +
-        `best effort; Windows: direct child only). Termination is not independently verified. Partial output was discarded.`,
+      `\`${command} ${args.join(' ')}\` exceeded its ${timeoutMs} ms execution budget — SIGTERM termination ` +
+        `attempt initiated; SIGKILL escalation scheduled after the ${TERMINATION_GRACE_MS} ms grace period ` +
+        `(escalation is scheduled, not attempted, and is cancelled if process exit is observed); termination ` +
+        `outcome not independently verified. Partial output was discarded.`,
     );
     this.name = 'ProviderTimeoutError';
+    /**
+     * Immutable delivery-time termination record (R04/A04): a frozen snapshot
+     * of the facts known when this error was delivered. Never mutated.
+     * @type {{ sigterm: 'attempted'; escalation: 'scheduled'; verified: false }}
+     */
+    this.termination = Object.freeze({ sigterm: 'attempted', escalation: 'scheduled', verified: false });
   }
 }
 
@@ -228,20 +266,78 @@ export class ProviderCaptureLimitError extends Error {
    * @param {string} command
    * @param {'stdout' | 'stderr'} stream
    * @param {number} limitBytes
+   * @param {{ terminationAttempted?: boolean }} [options] - whether a SIGTERM
+   *   attempt was issued at failure time (false when the leader had already
+   *   exited - no post-exit signal is ever sent).
    */
-  constructor(command, stream, limitBytes) {
+  constructor(command, stream, limitBytes, options = {}) {
+    const attempted = options.terminationAttempted ?? true;
     super(
-      `\`${command}\` exceeded the ${stream} capture budget (${limitBytes} bytes) — output retention stopped, ` +
-        `SIGTERM and, after a ${TERMINATION_GRACE_MS} ms grace period, SIGKILL termination were ATTEMPTED, and the ` +
-        `output was discarded rather than truncated silently.`,
+      `\`${command}\` exceeded the ${stream} capture budget (${limitBytes} bytes) — output retention stopped; ` +
+        (attempted
+          ? `SIGTERM termination attempt initiated; SIGKILL escalation scheduled after the ` +
+            `${TERMINATION_GRACE_MS} ms grace period (scheduled, not attempted; cancelled if process exit is observed).`
+          : `the process had already exited — NO termination attempt was made.`) +
+        ` Termination outcome not independently verified. Output was discarded rather than truncated silently.`,
     );
     this.name = 'ProviderCaptureLimitError';
+    /**
+     * Immutable delivery-time termination record (R04/A04).
+     * @type {{ sigterm: 'attempted' | 'not-attempted'; escalation: 'scheduled' | 'none'; verified: false }}
+     */
+    this.termination = Object.freeze(
+      attempted
+        ? { sigterm: 'attempted', escalation: 'scheduled', verified: false }
+        : { sigterm: 'not-attempted', escalation: 'none', verified: false },
+    );
+  }
+}
+
+/**
+ * The subprocess exited, but stdout/stderr did not complete within the
+ * bounded post-exit drain — a descendant may be retaining inherited pipes,
+ * or a stream closed abnormally. Incomplete output is NEVER represented as
+ * an ordinary successful capture (R03/A03).
+ */
+export class ProviderCaptureIncompleteError extends Error {
+  /**
+   * @param {string} command
+   * @param {{ status: number | null; signal: string | null; stdoutBytes: number; stderrBytes: number; drainMs: number }} facts
+   */
+  constructor(command, facts) {
+    super(
+      `\`${command}\` exited (${facts.status === null ? `signal ${facts.signal}` : `exit ${facts.status}`}) but its ` +
+        `stdout/stderr streams did not complete within the ${facts.drainMs} ms post-exit drain boundary ` +
+        `(captured ${facts.stdoutBytes} stdout + ${facts.stderrBytes} stderr bytes) — output completeness could not ` +
+        `be established, so this is reported as an incomplete capture, not a successful one.`,
+    );
+    this.name = 'ProviderCaptureIncompleteError';
+    this.status = facts.status;
+    this.signal = facts.signal;
+    this.stdoutBytes = facts.stdoutBytes;
+    this.stderrBytes = facts.stderrBytes;
+    this.drainMs = facts.drainMs;
   }
 }
 
 // ---------------------------------------------------------------------------
 // Availability probe (WP1A-F01: bounded, asynchronous, non-throwing)
 // ---------------------------------------------------------------------------
+
+/**
+ * Shared signal-target validation contract (R01/A01): a signal may be sent
+ * only to a strictly positive, integer process or process-group id —
+ * `kill(-1, sig)` is a Linux BROADCAST to every signalable process, `0`
+ * targets the caller's own process group, and `1` is init. Node does not
+ * validate negative pids, so this predicate is load-bearing in production
+ * AND is imported by the contract fixtures to validate recording and
+ * interception paths alike.
+ * @param {unknown} pid
+ * @returns {boolean}
+ */
+export function isSafeSignalTarget(pid) {
+  return typeof pid === 'number' && Number.isInteger(pid) && pid !== 0 && pid !== 1 && pid !== -1;
+}
 
 /**
  * Is `command` available on PATH? Runs a `--version` probe through the SAME
@@ -314,13 +410,72 @@ export function resolveBinary(command, options = {}) {
 // Bounded capture core (WP1A-F02/F03/F04)
 // ---------------------------------------------------------------------------
 
-/** @typedef {{ cwd?: string; env?: Record<string, string | undefined>; timeoutMs?: number; maxStdoutBytes?: number; maxStderrBytes?: number }} CaptureOptions */
+/** @typedef {{ cwd?: string; env?: Record<string, string | undefined>; timeoutMs?: number; maxStdoutBytes?: number; maxStderrBytes?: number; postExitDrainMs?: number }} CaptureOptions */
 
 /**
  * One captured subprocess outcome (F04): `status` is the numeric exit code, or
  * `null` when the process was terminated by `signal`.
  * @typedef {{ status: number | null; stdout: string; stderr: string; signal: string | null }} CaptureResult
  */
+
+/**
+ * Internal termination-lifecycle dependencies for the failure gate.
+ * @typedef {Object} TerminationDeps
+ * @property {(signal: NodeJS.Signals) => void} terminate — deliver one signal (guarded, best-effort).
+ * @property {(fn: () => void, ms: number) => void} schedule
+ * @property {() => void} clearAll — retire every outstanding timer.
+ * @property {(fn: () => Error) => void} settle — deliver the initiating failure.
+ * @property {() => void} finalize — idempotent detach; never signals.
+ * @property {() => boolean} exited — is the leader already gone?
+ */
+
+/**
+ * Single-failure lifecycle gate (R05/A05): the FIRST failure event is the one
+ * authoritative initiating failure per invocation. It retires every other
+ * timer (including the execution-budget timer), issues ONE SIGTERM, schedules
+ * exactly one SIGKILL escalation (executed only while the leader is alive)
+ * and one final settlement, and settles with its own typed failure. Any later
+ * event no-ops entirely — no competing termination lifecycles, no duplicate
+ * escalation.
+ *
+ * Exported for contract tests: `tests/proc-lifecycle.test.mjs` drives both
+ * event orderings (timeout-first, overflow-first) DETERMINISTICALLY with mock
+ * timers and non-delivering signal doubles.
+ * @param {TerminationDeps} deps
+ * @returns {{ initiate: (kind: 'timeout' | 'overflow' | 'overflow-after-exit', makeError: () => Error) => boolean; readonly initiated: string | null; readonly sentSignals: ReadonlySet<string> }}
+ */
+export function createTerminationLifecycle(deps) {
+  /** @type {string | null} */
+  let initiated = null;
+  /** @type {Set<string>} */
+  const sentSignals = new Set();
+
+  /**
+   * @param {'timeout' | 'overflow' | 'overflow-after-exit'} kind
+   * @param {() => Error} makeError
+   * @returns {boolean} true when this call became the initiating failure.
+   */
+  const initiate = (kind, makeError) => {
+    if (initiated !== null) return false;
+    initiated = kind;
+    deps.clearAll();
+    if (!deps.exited()) {
+      deps.terminate('SIGTERM');
+      sentSignals.add('SIGTERM');
+      deps.schedule(() => {
+        if (!deps.exited()) {
+          deps.terminate('SIGKILL');
+          sentSignals.add('SIGKILL');
+        }
+      }, TERMINATION_GRACE_MS);
+    }
+    deps.schedule(deps.finalize, TERMINATION_GRACE_MS + FINAL_SETTLEMENT_MS);
+    deps.settle(makeError);
+    return true;
+  };
+
+  return { initiate, get initiated() { return initiated; }, get sentSignals() { return sentSignals; } };
+}
 
 /**
  * Spawn, byte-budgeted-capture and terminate one subprocess.
@@ -349,6 +504,7 @@ function capture(command, args, options) {
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxStdout = options.maxStdoutBytes ?? MAX_STDOUT_BYTES;
     const maxStderr = options.maxStderrBytes ?? MAX_STDERR_BYTES;
+    const drainMs = options.postExitDrainMs ?? POST_EXIT_DRAIN_MS;
 
     const child = spawn(command, args, {
       cwd: options.cwd,
@@ -365,12 +521,32 @@ function capture(command, args, options) {
     const stdoutChunks = [];
     /** @type {Buffer[]} */
     const stderrChunks = [];
+    /** @type {{ value: number }} */
+    const stdoutCounter = { value: 0 };
+    /** @type {{ value: number }} */
+    const stderrCounter = { value: 0 };
     let settled = false;
-    let overflowed = false;
     /** True once the leader's `exit` event fired — after this, NO signal may
      * be sent (the pid can be recycled). */
     let exited = false;
     let finalized = false;
+    /** Normal stream completion flags (A03): `end` with all bytes consumed. */
+    let stdoutEnded = false;
+    let stderrEnded = false;
+    /** Non-normal stream state: an `error`, or a premature `close` without `end`. */
+    let streamError = false;
+    /** Process outcome captured at `exit` (F04). */
+    /** @type {number | null} */
+    let exitCode = null;
+    /** @type {string | null} */
+    let exitSignal = null;
+    /**
+     * Post-delivery lifecycle observations (A04): kept SEPARATE from any
+     * delivered error's immutable termination record. Used only for internal
+     * reasoning; asserted behaviorally by fixtures.
+     * @type {string[]}
+     */
+    const lifecycleLog = [];
 
     /** @type {NodeJS.Timeout[]} */
     const timers = [];
@@ -407,7 +583,7 @@ function capture(command, args, options) {
      * @param {NodeJS.Signals} signal
      */
     const terminateWith = (signal) => {
-      if (exited || !child.pid || child.pid <= 1) return;
+      if (exited || !child.pid || !isSafeSignalTarget(child.pid)) return;
       if (process.platform !== 'win32') {
         try {
           process.kill(-child.pid, signal);
@@ -438,23 +614,45 @@ function capture(command, args, options) {
     }
 
     /**
-     * Unified overflow → termination lifecycle (F02): stop retaining output,
-     * destroy read ends, escalate SIGTERM → SIGKILL, then settle the typed
-     * failure immediately.
-     * @param {'stdout' | 'stderr'} stream
-     * @param {number} limitBytes
+     * Stop retaining output (failure paths): detach the data collectors and
+     * destroy the read ends — a still-writing child hits EPIPE and usually
+     * dies faster. This does NOT settle anything; the failure gate does.
      */
-    function onOverflow(stream, limitBytes) {
-      if (overflowed) return;
-      overflowed = true;
+    const stopRetainingOutput = () => {
       child.stdout.removeAllListeners('data');
       child.stderr.removeAllListeners('data');
       child.stdout.destroy();
       child.stderr.destroy();
-      terminateWith('SIGTERM');
-      schedule(() => terminateWith('SIGKILL'), TERMINATION_GRACE_MS);
-      schedule(finalSettlement, TERMINATION_GRACE_MS + FINAL_SETTLEMENT_MS);
-      settle(() => reject(new ProviderCaptureLimitError(command, stream, limitBytes)));
+    };
+
+    /**
+     * The one authoritative failure gate for this invocation (R05/A05).
+     */
+    const gate = createTerminationLifecycle({
+      terminate: terminateWith,
+      schedule,
+      clearAll: clearTimers,
+      // The gate produces the typed error via its factory; this adapter turns
+      // it into the capture's single settlement (rejection).
+      settle: (makeError) => {
+        settle(() => reject(makeError()));
+      },
+      finalize: finalSettlement,
+      exited: () => exited,
+    });
+
+    /**
+     * Overflow → single failure lifecycle: stop retaining output, then let the
+     * gate settle the typed failure immediately. When the leader has already
+     * exited, NO termination attempt is made (R04: the error says so).
+     * @param {'stdout' | 'stderr'} stream
+     * @param {number} limitBytes
+     */
+    function onOverflow(stream, limitBytes) {
+      stopRetainingOutput();
+      gate.initiate(exited ? 'overflow-after-exit' : 'overflow', () =>
+        new ProviderCaptureLimitError(command, stream, limitBytes, { terminationAttempted: !exited }),
+      );
     }
 
     /**
@@ -479,47 +677,117 @@ function capture(command, args, options) {
         chunks.push(buf);
       };
 
-    child.stdout.on('data', collect(stdoutChunks, { value: 0 }, maxStdout, 'stdout'));
-    child.stderr.on('data', collect(stderrChunks, { value: 0 }, maxStderr, 'stderr'));
+    child.stdout.on('data', collect(stdoutChunks, stdoutCounter, maxStdout, 'stdout'));
+    child.stderr.on('data', collect(stderrChunks, stderrCounter, maxStderr, 'stderr'));
+
+    /**
+     * Finalize a SUCCESSFUL capture (R03/A03): both streams completed
+     * normally, so every captured byte within the budgets is preserved.
+     */
+    const finalizeSuccess = () => {
+      finalSettlement();
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      resolve({ status: exitCode, stdout, stderr, signal: exitSignal });
+    };
+
+    /**
+     * Finalize an INCOMPLETE capture: typed failure, never a fake success.
+     */
+    const finalizeIncomplete = () => {
+      finalSettlement();
+      settle(() =>
+        reject(
+          new ProviderCaptureIncompleteError(command, {
+            status: exitCode,
+            signal: exitSignal,
+            stdoutBytes: stdoutCounter.value,
+            stderrBytes: stderrCounter.value,
+            drainMs,
+          }),
+        ),
+      );
+    };
+
+    /** Stream events after the leader exited may complete or fail the capture. */
+    const maybeFinalizeAfterExit = () => {
+      if (!exited || settled) return;
+      if (streamError) finalizeIncomplete();
+      else if (stdoutEnded && stderrEnded) finalizeSuccess();
+    };
+
+    child.stdout.on('end', () => {
+      stdoutEnded = true;
+      maybeFinalizeAfterExit();
+    });
+    child.stderr.on('end', () => {
+      stderrEnded = true;
+      maybeFinalizeAfterExit();
+    });
+    // A stream error, or a premature close without `end`, is NOT normal
+    // completion (A03) — the capture can no longer be complete.
+    child.stdout.on('error', () => {
+      streamError = true;
+      maybeFinalizeAfterExit();
+    });
+    child.stderr.on('error', () => {
+      streamError = true;
+      maybeFinalizeAfterExit();
+    });
+    child.stdout.on('close', () => {
+      if (!stdoutEnded) {
+        streamError = true;
+        maybeFinalizeAfterExit();
+      }
+    });
+    child.stderr.on('close', () => {
+      if (!stderrEnded) {
+        streamError = true;
+        maybeFinalizeAfterExit();
+      }
+    });
 
     child.on('error', (err) => {
-      // No process was created — clear every timer (early-settlement cleanup)
-      // and settle with the typed spawn failure.
+      // No process was created — retire every timer, detach, and settle with
+      // the typed spawn failure.
       clearTimers();
+      finalSettlement();
       settle(() => reject(new ProviderSpawnError(command, err)));
     });
 
     if (timeoutMs > 0) {
       schedule(() => {
-        // F02: stop retaining output the moment the failure is delivered —
-        // destroy the read ends (a still-writing child hits EPIPE and usually
-        // dies faster), then run the escalation + final settlement lifecycle.
-        child.stdout.removeAllListeners('data');
-        child.stderr.removeAllListeners('data');
-        child.stdout.destroy();
-        child.stderr.destroy();
-        terminateWith('SIGTERM');
-        // Escalation only while the leader is alive: `exit` clears this timer.
-        schedule(() => terminateWith('SIGKILL'), TERMINATION_GRACE_MS);
-        schedule(finalSettlement, TERMINATION_GRACE_MS + FINAL_SETTLEMENT_MS);
-        settle(() => reject(new ProviderTimeoutError(command, args, timeoutMs)));
+        stopRetainingOutput();
+        gate.initiate('timeout', () => new ProviderTimeoutError(command, args, timeoutMs));
       }, timeoutMs);
     }
 
-    // The process outcome arrives with `exit` — this is the bounded final
-    // settlement path (F02): `close` may be delayed indefinitely by
-    // descendants retaining inherited output pipes, so settlement and timer
-    // cleanup NEVER wait for it.
+    // The process outcome arrives with `exit` (F02): `close` may be delayed
+    // indefinitely by descendants retaining inherited output pipes, so
+    // settlement never waits for it. Escalation and budget timers are retired
+    // here — no signal is ever sent after the leader exited.
     child.on('exit', (code, signal) => {
       exited = true;
-      // The leader is gone: no further signals (recycled-pid hazard) and no
-      // further escalation are meaningful.
+      exitCode = code ?? null;
+      exitSignal = signal;
       clearTimers();
-      finalSettlement();
-      if (settled) return; // timeout/overflow failure already delivered.
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-      const stderr = Buffer.concat(stderrChunks).toString('utf8');
-      resolve({ status: code ?? null, stdout, stderr, signal });
+      lifecycleLog.push('leader exit observed — scheduled escalation cancelled');
+      if (settled) {
+        // A failure was already delivered — just detach.
+        finalSettlement();
+        return;
+      }
+      if (streamError) {
+        finalizeIncomplete();
+        return;
+      }
+      if (stdoutEnded && stderrEnded) {
+        finalizeSuccess();
+        return;
+      }
+      // Bounded post-exit drain (R03/A03): wait for normal stream completion,
+      // never indefinitely.
+      schedule(finalizeIncomplete, drainMs);
     });
   });
 }
@@ -534,7 +802,7 @@ function capture(command, args, options) {
  * @param {string[]} args — arguments.
  * @param {CaptureOptions} [options]
  * @returns {Promise<string>} captured stdout.
- * @throws {ProviderSpawnError | ProviderTimeoutError | ProviderCaptureLimitError | Error}
+ * @throws {ProviderSpawnError | ProviderTimeoutError | ProviderCaptureLimitError | ProviderCaptureIncompleteError | Error}
  *   when the command cannot be spawned, exceeds its budget/capture limits, or
  *   exits non-zero / is signal-terminated (stderr included in the message).
  */
@@ -557,7 +825,7 @@ export async function runCommand(command, args, options = {}) {
  * @param {string[]} args — arguments.
  * @param {CaptureOptions} [options]
  * @returns {Promise<CaptureResult>}
- * @throws {ProviderSpawnError | ProviderTimeoutError | ProviderCaptureLimitError}
+ * @throws {ProviderSpawnError | ProviderTimeoutError | ProviderCaptureLimitError | ProviderCaptureIncompleteError}
  *   when the binary cannot be spawned at all, exceeds its time budget, or
  *   exceeds a capture budget.
  */
