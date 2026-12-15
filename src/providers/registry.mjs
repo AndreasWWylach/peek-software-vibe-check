@@ -72,7 +72,7 @@ export async function runProviders(providers, config, ctx) {
       // contradictory declaration (completed-* with truncated output) is
       // normalized into an unambiguous effective state by `normalizeExecution`
       // (WP0-A02).
-      const record = Array.isArray(result) ? null : /** @type {{ findings?: Finding[]; status?: import('../assessment.mjs').ProviderExecution['status']; reason?: string; limitations?: string[]; counts?: { eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null }; completeness?: import('../assessment.mjs').OutputCompleteness; semanticContext?: import('../assessment.mjs').SemanticContext; effectiveIdentity?: import('../assessment.mjs').EffectiveIdentity }} */ (/** @type {unknown} */ (result));
+      const record = Array.isArray(result) ? null : /** @type {{ findings?: Finding[]; status?: import('../assessment.mjs').ProviderExecution['status']; reason?: string; limitations?: string[]; counts?: { eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null }; completeness?: import('../assessment.mjs').OutputCompleteness; semanticContext?: import('../assessment.mjs').SemanticContext; effectiveIdentity?: import('../assessment.mjs').EffectiveIdentity; executionEvidence?: import('../assessment.mjs').ExecutionEvidence | null }} */ (/** @type {unknown} */ (result));
       const found = Array.isArray(result) ? result : (record?.findings ?? []);
       const counts = record?.counts ?? null;
       findings.push(...found);
@@ -103,6 +103,7 @@ export async function runProviders(providers, config, ctx) {
               completeness: record?.completeness,
               semanticContext: record?.semanticContext,
               effectiveIdentity: record?.effectiveIdentity,
+              executionEvidence: record?.executionEvidence,
             }),
           ),
         );
@@ -119,6 +120,7 @@ export async function runProviders(providers, config, ctx) {
             completeness: record?.completeness,
             semanticContext: record?.semanticContext,
             effectiveIdentity: record?.effectiveIdentity,
+            executionEvidence: record?.executionEvidence,
           }),
         ),
       );

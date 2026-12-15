@@ -176,6 +176,14 @@
  * @property {string} [reason] - human-readable reason for a non-completed status.
  * @property {string[]} [limitations] - machine-readable limitation notes.
  * @property {{ eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null }} [counts] - A5 execution telemetry.
+ * @property {import('./assessment.mjs').OutputCompleteness} [completeness] -
+ *   declared output completeness (WP0/WP1-B).
+ * @property {import('./assessment.mjs').SemanticContext} [semanticContext] -
+ *   declared semantic-context adequacy (WP0/WP1-B).
+ * @property {import('./assessment.mjs').EffectiveIdentity} [effectiveIdentity] -
+ *   declared effective analyzer identity (WP0/WP1-B).
+ * @property {import('./assessment.mjs').ExecutionEvidence | null} [executionEvidence] -
+ *   optional structured execution evidence (WP1-B Option B).
  */
 
 /**

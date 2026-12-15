@@ -572,6 +572,52 @@ export function applyDockerContext(finding, repoRoot) {
  *   binary, the analyzer's own declaration, or not established.
  */
 
+// ---------------------------------------------------------------------------
+// WP1-B execution evidence (Option B) — pure bounded EVIDENCE, never conclusions
+// ---------------------------------------------------------------------------
+
+/** @typedef {'classic-2.3' | '2.4-json' | 'unknown'} PhpstanShapeFamily */
+/** @typedef {'path' | 'project-local' | 'declared' | 'unknown' | null} IdentityProvenance */
+/** @typedef {{ path: string | null; provenance: IdentityProvenance }} LauncherEvidence */
+/** @typedef {{ version: string | null; status: 'ok' | 'failed' | 'skipped' }} LauncherVersionProbeEvidence */
+/** @typedef {{ family: PhpstanShapeFamily; discriminator: string | null }} OutputShapeEvidence */
+/** @typedef {{ version: string | null; provenance: IdentityProvenance; unresolved: { version: boolean; provenance: boolean } }} ExecutedIdentityEvidence */
+/** @typedef {'ok' | 'tool-error' | 'analyzer-failure'} ExecutionAttemptStatus */
+/** @typedef {'ok' | 'timeout' | 'incomplete-capture' | 'buffer-exhausted' | 'spawn-failed'} CaptureIntegrity */
+/**
+ * One bounded execution-attempt record (E01/E02): enums + typed nullables
+ * only — never raw output, environment values, credentials or command lines.
+ * @typedef {Object} ExecutionAttemptEvidence
+ * @property {1 | 2} attempt — unique, ordered, contiguous.
+ * @property {PhpstanShapeFamily} shapeFamily
+ * @property {ExecutionAttemptStatus} executionStatus
+ * @property {CaptureIntegrity} captureIntegrity
+ * @property {'complete' | 'partial' | 'truncated' | 'unknown'} completeness
+ * @property {number | null} exitStatus
+ * @property {string | null} signal
+ * @property {number | null} budgetMs
+ */
+/**
+ * The evidence-handling decision (E03): which attempt supplies the final
+ * persisted diagnostic population. Selection confers NO defect-confirmation
+ * or remediation authority. Populations are never merged.
+ * @typedef {Object} EvidencePopulationSelection
+ * @property {1 | 2 | null} attempt — null only with `no-valid-evidence`.
+ * @property {'initial-retained' | 'retry-accepted' | 'retry-rejected' | 'retry-not-eligible' | 'no-valid-evidence'} reason
+ */
+/**
+ * WP1-B structured execution evidence (Option B, rev 4 §12). Bounded typed
+ * contract; `verified` is a derived in-memory conclusion and is NOT part of
+ * this structure (evidence ≠ conclusions).
+ * @typedef {Object} ExecutionEvidence
+ * @property {LauncherEvidence | null} launcher
+ * @property {LauncherVersionProbeEvidence | null} launcherVersionProbe
+ * @property {OutputShapeEvidence | null} outputShape
+ * @property {ExecutedIdentityEvidence | null} executedIdentity
+ * @property {ExecutionAttemptEvidence[]} attempts
+ * @property {EvidencePopulationSelection} populationSelection
+ */
+
 /**
  * One provider's execution record (WP0-R05/WP0-A02). `status` is the
  * AUTHORITATIVE effective execution status after normalization;
@@ -597,6 +643,9 @@ export function applyDockerContext(finding, repoRoot) {
  *   (independent from completeness).
  * @property {EffectiveIdentity} effectiveIdentity — effective analyzer
  *   identity + provenance.
+ * @property {ExecutionEvidence | null | undefined} [executionEvidence] - optional
+ *   structured execution evidence (WP1-B, Option B). ABSENT on historical
+ *   records; readers must never fabricate it.
  * @property {string | null} normalizationNote — recorded when a
  *   contradictory declaration was normalized into the effective state.
  */
@@ -606,11 +655,12 @@ export function applyDockerContext(finding, repoRoot) {
  * provider's own declaration; normalization happens in `normalizeExecution`).
  * @param {string} provider
  * @param {ExecutionStatus} status
- * @param {{ matches?: number; limitations?: string[]; counts?: { eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null }; completeness?: OutputCompleteness; semanticContext?: SemanticContext; effectiveIdentity?: EffectiveIdentity }} [options]
+ * @param {{ matches?: number; limitations?: string[]; counts?: { eligibleFiles?: number | null; analyzedFiles?: number | null; skippedFiles?: number | null; executedRules?: number | null }; completeness?: OutputCompleteness; semanticContext?: SemanticContext; effectiveIdentity?: EffectiveIdentity; executionEvidence?: ExecutionEvidence | null }} [options]
  * @returns {ProviderExecution}
  */
 export function executionRecord(provider, status, options = {}) {
-  return {
+  /** @type {ProviderExecution} */
+  const record = {
     provider,
     status,
     declaredStatus: status,
@@ -625,6 +675,12 @@ export function executionRecord(provider, status, options = {}) {
     effectiveIdentity: options.effectiveIdentity ?? { binary: null, version: null, provenance: 'unknown' },
     normalizationNote: null,
   };
+  // Option B req 7: the property is OPTIONAL — omitted (never fabricated)
+  // when no evidence is provided. JSON serialization drops undefined keys.
+  if (options.executionEvidence !== undefined) {
+    record.executionEvidence = options.executionEvidence;
+  }
+  return record;
 }
 
 /**

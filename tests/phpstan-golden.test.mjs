@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commandAvailable, runCommandCapture } from '../src/proc.mjs';
-import { parsePhpstanJson, phpstanProvider } from '../src/providers/phpstan.mjs';
+import { parsePhpstanJson, parsePhpstanRun, phpstanProvider } from '../src/providers/phpstan.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/phpstan/bad.php', import.meta.url));
 
@@ -76,8 +76,12 @@ test('phpstan golden: vendored extension loads for a framework app without its o
       noteDisabled: () => {},
       noteNotVerifiable: () => {},
     };
+    const result = await phpstanProvider.run(/** @type {any} */ ({}), /** @type {any} */ (ctx));
+    // WP1-B: clean completions return a record carrying execution evidence
+    // (Option B); the registry accepts both record and legacy array shapes.
+    const record = Array.isArray(result) ? null : result;
     const findings = /** @type {import('../src/types.mjs').Finding[]} */ (
-      await phpstanProvider.run(/** @type {any} */ ({}), /** @type {any} */ (ctx))
+      Array.isArray(result) ? result : (record?.findings ?? [])
     );
     const ids = findings.map((f) => f.source.ruleId);
     assert.ok(ids.includes('class.notFound'), `expected class.notFound via vendored extension, got ${ids.join(', ')}`);
@@ -85,6 +89,112 @@ test('phpstan golden: vendored extension loads for a framework app without its o
       assert.equal(f.advisory, true);
       assert.equal(f.pillar, 'qa');
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('phpstan golden (WP1-B): execution evidence, identity and positive completeness on a real run', { skip: skipReason }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-phpstan-wp1b-'));
+  try {
+    writeFileSync(join(root, 'composer.json'), '{}\n', 'utf8');
+    mkdirSync(join(root, 'vendor'), { recursive: true });
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'vendor', 'autoload.php'), '<?php // minimal app autoload\n', 'utf8');
+    writeFileSync(join(root, 'src', 'bad.php'), '<?php\nfunction demo(): void { new UndefinedWp1bClass(); }\n', 'utf8');
+
+    /** @type {import('../src/types.mjs').RunContext} */
+    const ctx = {
+      repoRoot: root,
+      targets: [join(root, 'src')],
+      stack: {},
+      log: () => {},
+      noteDisabled: () => {},
+      noteNotVerifiable: () => {},
+    };
+    const result = await phpstanProvider.run(/** @type {any} */ ({}), /** @type {any} */ (ctx));
+    const record = Array.isArray(result) ? null : result;
+    assert.ok(record, 'WP1-B clean completions return a record');
+    const evidence = /** @type {import('../src/assessment.mjs').ExecutionEvidence | null | undefined} */ (record?.executionEvidence);
+    assert.ok(evidence, 'execution evidence must be populated');
+    assert.equal(evidence.attempts.length, 1);
+    assert.equal(evidence.attempts[0].captureIntegrity, 'ok');
+    assert.equal(evidence.attempts[0].completeness, 'complete', 'a real non-truncated run is positively complete');
+    assert.notEqual(evidence.attempts[0].shapeFamily, 'unknown', 'output shape family must be recognized');
+    assert.equal(evidence.launcherVersionProbe?.status, 'ok', 'the bounded launcher version probe must succeed');
+    assert.ok(evidence.launcherVersionProbe?.version, 'the probe version must be bounded and present');
+    // No project-local phpstan in the fixture → the launcher IS the executed
+    // analyzer and the derived triple is path-provenanced (B02).
+    assert.equal(record?.effectiveIdentity?.provenance, 'path');
+    assert.equal(record?.effectiveIdentity?.version, evidence.launcherVersionProbe?.version);
+    assert.equal(record?.completeness, 'complete');
+    assert.deepEqual(evidence.populationSelection, { attempt: 1, reason: 'initial-retained' });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('phpstan golden (WP1-B/D-B03): honest unknown when no positive activation evidence is achievable in the bounded fixture', { skip: skipReason }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-phpstan-diff-'));
+  try {
+    // A minimal composer app whose source references a SYMFONY framework type.
+    // The vendored phpstan-symfony extension ships Symfony-specific RULES,
+    // not the framework class library — so within this bounded trusted
+    // fixture no diagnostic DELTA that only activation explains is
+    // achievable. Per D-B03 the golden asserts the HONEST outcome: the
+    // provider classification stays unknown with a persisted limitation; an
+    // unjustified adequate is never produced.
+    writeFileSync(join(root, 'composer.json'), '{}\n', 'utf8');
+    mkdirSync(join(root, 'vendor'), { recursive: true });
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'vendor', 'autoload.php'), '<?php // minimal app autoload\n', 'utf8');
+    const source = '<?php\nnamespace App;\n\nuse Symfony\\Component\\DependencyInjection\\ContainerInterface;\n\nclass Demo {\n    public function run(ContainerInterface $c): void {\n        $c->get(\'unknown_service\');\n    }\n}\n';
+    writeFileSync(join(root, 'src', 'demo.php'), source, 'utf8');
+
+    /** @type {import('../src/types.mjs').RunContext} */
+    const ctx = {
+      repoRoot: root,
+      targets: [join(root, 'src')],
+      stack: {},
+      log: () => {},
+      noteDisabled: () => {},
+      noteNotVerifiable: () => {},
+    };
+
+    // Baseline WITHOUT the extension: the framework type is an unknown class.
+    const plainNeon = join(root, 'plain.neon');
+    writeFileSync(
+      plainNeon,
+      ['parameters:', '    level: 5', '    paths:', `        - ${join(root, 'src')}`, `    tmpDir: ${join(root, 'plain-cache')}`, ''].join('\n'),
+      'utf8',
+    );
+    const without = await runCommandCapture('phpstan', ['analyse', '-c', plainNeon, '--no-progress', '--no-ansi', '--error-format=json']);
+    const withoutParsed = parsePhpstanRun(without.stdout, root);
+    assert.ok(
+      withoutParsed.findings.some((f) => f.source.ruleId === 'class.notFound' && /ContainerInterface/.test(f.title)),
+      'baseline documents the framework-magic unknown',
+    );
+
+    // Run WITH the vendored extension through the provider (existing approved
+    // mechanism, no trust expansion).
+    const withCtx = /** @type {import('../src/types.mjs').RunContext} */ ({ ...ctx, stack: { symfony: true } });
+    const withResult = await phpstanProvider.run(/** @type {any} */ ({}), /** @type {any} */ (withCtx));
+    const withRecord = Array.isArray(withResult) ? null : withResult;
+    assert.ok(withRecord, 'with-run returns a record');
+    const withEvidence = /** @type {import('../src/assessment.mjs').ExecutionEvidence | null | undefined} */ (withRecord?.executionEvidence);
+    assert.ok(withEvidence, 'with-run carries execution evidence');
+    assert.equal(withEvidence.attempts[0].completeness, 'complete', 'the extension-loaded run is positively complete');
+
+    // D-B03 boundary: no positive activation evidence is achievable here →
+    // honest unknown + persisted limitation; adequate is NEVER produced.
+    assert.equal(withRecord?.semanticContext, 'unknown', 'single-run classification must stay honest unknown');
+    assert.ok(
+      (withRecord?.limitations ?? []).some((l) => /semantic context unknown: extension selected and included, but activation is not positively evidenced/.test(l)),
+      'the unknown semantic context must be disclosed as a limitation',
+    );
+    // The adequate classification is bounded to the contract-tier classifier
+    // when POSITIVE evidence exists (tests/wp1b-phpstan.test.mjs) — never
+    // manufactured from a single run.
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -87,6 +87,9 @@ function normalizeExecutionForConsumers(execution) {
   execution.semanticContext = execution.semanticContext ?? 'unknown';
   execution.effectiveIdentity = execution.effectiveIdentity ?? { binary: null, version: null, provenance: 'unknown' };
   execution.normalizationNote = execution.normalizationNote ?? null;
+  // WP1-B Option B req 7: `executionEvidence` passes through untouched when
+  // present and is NEVER fabricated when absent — historical reports keep
+  // their exact evidence state.
   return execution;
 }
 

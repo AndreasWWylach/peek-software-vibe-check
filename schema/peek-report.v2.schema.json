@@ -332,6 +332,86 @@
           "description": "Effective analyzer identity and provenance.",
           "$ref": "#/definitions/effectiveIdentity"
         },
+        "executionEvidence": {
+          "type": ["object", "null"],
+          "description": "Optional structured provider-execution evidence (WP1-B; PHPStan is the first and only consumer). Pure bounded EVIDENCE — conclusions (verified identity) are derived in memory, never stored here. Absent/null in historical reports; readers must not fabricate it. Excludes raw analyzer output, environment-variable values, credentials and unrestricted command-line captures. Older strict v2 readers may reject reports carrying this additive property.",
+          "additionalProperties": false,
+          "required": [
+            "launcher",
+            "launcherVersionProbe",
+            "outputShape",
+            "executedIdentity",
+            "attempts",
+            "populationSelection"
+          ],
+          "properties": {
+            "launcher": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["path", "provenance"],
+              "properties": {
+                "path": { "type": ["string", "null"] },
+                "provenance": { "enum": ["path", "project-local", "declared", "unknown", null] }
+              }
+            },
+            "launcherVersionProbe": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["version", "status"],
+              "properties": {
+                "version": { "type": ["string", "null"] },
+                "status": { "enum": ["ok", "failed", "skipped"] }
+              }
+            },
+            "outputShape": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["family", "discriminator"],
+              "properties": {
+                "family": { "enum": ["classic-2.3", "2.4-json", "unknown"] },
+                "discriminator": {
+                  "type": ["string", "null"],
+                  "description": "Controlled structural label naming the discriminator (e.g. 'files-map', 'error-details-field'); never raw output."
+                }
+              }
+            },
+            "executedIdentity": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["version", "provenance", "unresolved"],
+              "properties": {
+                "version": { "type": ["string", "null"] },
+                "provenance": { "enum": ["path", "project-local", "declared", "unknown", null] },
+                "unresolved": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["version", "provenance"],
+                  "properties": {
+                    "version": { "type": "boolean" },
+                    "provenance": { "type": "boolean" }
+                  }
+                }
+              }
+            },
+            "attempts": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "items": { "$ref": "#/definitions/executionAttemptEvidence" }
+            },
+            "populationSelection": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["attempt", "reason"],
+              "properties": {
+                "attempt": { "type": ["integer", "null"], "minimum": 1, "maximum": 2 },
+                "reason": {
+                  "enum": ["initial-retained", "retry-accepted", "retry-rejected", "retry-not-eligible", "no-valid-evidence"]
+                }
+              }
+            }
+          }
+        },
         "normalizationNote": {
           "type": ["string", "null"],
           "description": "Recorded when a contradictory provider declaration was normalized into the authoritative effective state."
@@ -349,6 +429,32 @@
           "enum": ["path", "project-local", "declared", "unknown"],
           "description": "How the identity was established: resolved from PATH, a project-local binary, the analyzer's own declaration, or not established."
         }
+      }
+    },
+    "executionAttemptEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attempt",
+        "shapeFamily",
+        "executionStatus",
+        "captureIntegrity",
+        "completeness",
+        "exitStatus",
+        "signal",
+        "budgetMs"
+      ],
+      "properties": {
+        "attempt": { "type": "integer", "minimum": 1, "maximum": 2 },
+        "shapeFamily": { "enum": ["classic-2.3", "2.4-json", "unknown"] },
+        "executionStatus": { "enum": ["ok", "tool-error", "analyzer-failure"] },
+        "captureIntegrity": {
+          "enum": ["ok", "timeout", "incomplete-capture", "buffer-exhausted", "spawn-failed"]
+        },
+        "completeness": { "enum": ["complete", "partial", "truncated", "unknown"] },
+        "exitStatus": { "type": ["integer", "null"] },
+        "signal": { "type": ["string", "null"] },
+        "budgetMs": { "type": ["integer", "null"], "minimum": 0 }
       }
     },
     "disabledCheck": {

@@ -42,13 +42,30 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { IGNORED_DIRS } from '../ignore.mjs';
-import { commandAvailable, PHPSTAN_TIMEOUT_MS, runCommandCapture } from '../proc.mjs';
+import {
+  buildProviderEnv,
+  commandAvailable,
+  DEFAULT_PROBE_TIMEOUT_MS,
+  PHPSTAN_TIMEOUT_MS,
+  ProviderCaptureIncompleteError,
+  ProviderCaptureLimitError,
+  ProviderSpawnError,
+  ProviderTimeoutError,
+  resolveBinary,
+  runCommandCapture,
+} from '../proc.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').ScanConfig} ScanConfig */
 /** @typedef {import('../types.mjs').RunContext} RunContext */
 /** @typedef {import('../types.mjs').Finding} Finding */
 /** @typedef {import('../types.mjs').Severity} Severity */
+/** @typedef {import('../assessment.mjs').EffectiveIdentity} EffectiveIdentity */
+/** @typedef {import('../assessment.mjs').ExecutionEvidence} ExecutionEvidence */
+/** @typedef {import('../assessment.mjs').ExecutionAttemptEvidence} ExecutionAttemptEvidence */
+/** @typedef {import('../assessment.mjs').EvidencePopulationSelection} EvidencePopulationSelection */
+/** @typedef {import('../assessment.mjs').PhpstanShapeFamily} PhpstanShapeFamily */
+/** @typedef {import('../assessment.mjs').CaptureIntegrity} CaptureIntegrity */
 
 /** Framework marker → vendor dir of the matching phpstan extension. */
 const FRAMEWORK_EXTENSIONS = /** @type {Record<string, string>} */ ({
@@ -63,6 +80,244 @@ const VENDORED_EXT_ROOT = fileURLToPath(new URL('../../rules/vendored/phpstan', 
 
 /** Identifiers that are the high-signal "hallucination" class (undefined X). */
 const PHPSTAN_KEEP_RE = /(method|class|function|property|constant|variable|trait|interface)\.(notFound|undefined)/;
+
+// ---------------------------------------------------------------------------
+// WP1-B — strict cumulative budget, bounded evidence, identity, retry (B01–B05, D-B01–D-B03, E01–E03)
+// ---------------------------------------------------------------------------
+
+/**
+ * Minimum retry-eligibility threshold (D-B01 ACCEPTED, 10 s — an initial
+ * engineering constant, not an empirically optimized threshold): the retry
+ * runs only when the REMAINING cumulative budget is at least this value.
+ */
+export const PHPSTAN_RETRY_MIN_BUDGET_MS = 10_000;
+
+/** Bounded version-string contract (E01): applied before anything is persisted. */
+const PHPSTAN_VERSION_RE = /^\d{1,4}(\.\d{1,4}){1,3}(?:[-+][0-9A-Za-z][0-9A-Za-z.-]{0,31})?$/;
+/** Maximum length for any persisted string-shaped evidence field. */
+const EVIDENCE_STRING_MAX = 64;
+/** Maximum length for a resolved launcher path (E01: resolveBinary output only). */
+const LAUNCHER_PATH_MAX = 4096;
+
+/** Controlled structural discriminator labels (E01) — never raw output. */
+const DISCRIMINATOR_LABELS = new Set([
+  'files-map',
+  'error-details-field',
+  'result-passed',
+  'result-failed-no-details',
+  'unrecognized-structure',
+  'empty-output',
+  'invalid-json',
+]);
+
+/**
+ * Validate and bound an extracted version string (E01). Returns the bounded
+ * string or null. Arbitrary analyzer output never survives this function.
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+export function sanitizePhpstanVersion(raw) {
+  const text = String(raw ?? '').trim();
+  if (text.length === 0 || text.length > EVIDENCE_STRING_MAX) return null;
+  if (!PHPSTAN_VERSION_RE.test(text)) return null;
+  return text;
+}
+
+/**
+ * Strict cumulative-budget retry planner (B01/D-B01): remaining budget is the
+ * cumulative budget minus MONOTONIC elapsed time — never negative, never
+ * increased to satisfy the retry threshold. No flooring.
+ * @param {number} firstElapsedMs — monotonic elapsed time of the first attempt.
+ * @param {number} cumulativeBudgetMs — the total analysis budget.
+ * @param {number} minRetryBudgetMs — the retry-eligibility threshold.
+ * @returns {{ retry: boolean; remainingMs: number; reason: string }}
+ */
+export function planPhpstanRetry(firstElapsedMs, cumulativeBudgetMs, minRetryBudgetMs) {
+  const elapsed = Math.max(0, Number(firstElapsedMs) || 0);
+  const remainingMs = Math.max(0, cumulativeBudgetMs - elapsed);
+  if (remainingMs <= 0) {
+    return { retry: false, remainingMs: 0, reason: 'cumulative analysis budget exhausted' };
+  }
+  if (remainingMs < minRetryBudgetMs) {
+    return {
+      retry: false,
+      remainingMs,
+      reason: `remaining budget (${remainingMs} ms) is below the retry eligibility threshold (${minRetryBudgetMs} ms)`,
+    };
+  }
+  return { retry: true, remainingMs, reason: '' };
+}
+
+/**
+ * Bounded evidence constructor (E01/E02): validates every field at
+ * construction time so schema constraints and construction-time validation
+ * agree. Throws TypeError on any violation — arbitrary output never enters
+ * persisted evidence through string-valued fields.
+ * @param {object} input
+ * @param {import('../assessment.mjs').LauncherEvidence | null} input.launcher
+ * @param {import('../assessment.mjs').LauncherVersionProbeEvidence | null} input.launcherVersionProbe
+ * @param {import('../assessment.mjs').OutputShapeEvidence | null} input.outputShape
+ * @param {import('../assessment.mjs').ExecutedIdentityEvidence | null} input.executedIdentity
+ * @param {ExecutionAttemptEvidence[]} input.attempts
+ * @param {EvidencePopulationSelection} input.populationSelection
+ * @returns {ExecutionEvidence}
+ */
+export function makeExecutionEvidence({ launcher, launcherVersionProbe, outputShape, executedIdentity, attempts, populationSelection }) {
+  if (launcher !== null && launcher !== undefined) {
+    if (launcher.path !== null && (typeof launcher.path !== 'string' || launcher.path.length === 0 || launcher.path.length > LAUNCHER_PATH_MAX)) {
+      throw new TypeError(`launcher.path must be a bounded non-empty string or null (E01): ${String(launcher.path).slice(0, 40)}`);
+    }
+    if (!['path', 'project-local', 'declared', 'unknown', null].includes(launcher.provenance)) {
+      throw new TypeError(`launcher.provenance out of domain (E01): ${String(launcher.provenance)}`);
+    }
+  }
+  if (launcherVersionProbe !== null && launcherVersionProbe !== undefined) {
+    if (launcherVersionProbe.version !== null && sanitizePhpstanVersion(launcherVersionProbe.version) !== launcherVersionProbe.version) {
+      throw new TypeError(`launcherVersionProbe.version failed the bounded version contract (E01): ${String(launcherVersionProbe.version).slice(0, 40)}`);
+    }
+    if (!['ok', 'failed', 'skipped'].includes(launcherVersionProbe.status)) {
+      throw new TypeError(`launcherVersionProbe.status out of domain (E01): ${String(launcherVersionProbe.status)}`);
+    }
+  }
+  if (outputShape !== null && outputShape !== undefined) {
+    if (!['classic-2.3', '2.4-json', 'unknown'].includes(outputShape.family)) {
+      throw new TypeError(`outputShape.family out of domain (E01): ${String(outputShape.family)}`);
+    }
+    if (outputShape.discriminator !== null && !DISCRIMINATOR_LABELS.has(outputShape.discriminator)) {
+      throw new TypeError(`outputShape.discriminator is not a controlled label (E01): ${String(outputShape.discriminator).slice(0, 40)}`);
+    }
+  }
+  if (executedIdentity !== null && executedIdentity !== undefined) {
+    if (executedIdentity.version !== null && sanitizePhpstanVersion(executedIdentity.version) !== executedIdentity.version) {
+      throw new TypeError(`executedIdentity.version failed the bounded version contract (E01): ${String(executedIdentity.version).slice(0, 40)}`);
+    }
+    if (!['path', 'project-local', 'declared', 'unknown', null].includes(executedIdentity.provenance)) {
+      throw new TypeError(`executedIdentity.provenance out of domain (E01): ${String(executedIdentity.provenance)}`);
+    }
+    if (typeof executedIdentity.unresolved?.version !== 'boolean' || typeof executedIdentity.unresolved?.provenance !== 'boolean') {
+      throw new TypeError('executedIdentity.unresolved must carry boolean version/provenance flags (E01)');
+    }
+  }
+  if (!Array.isArray(attempts) || attempts.length < 1 || attempts.length > 2) {
+    throw new TypeError('executionEvidence.attempts must contain 1 or 2 attempts (E02)');
+  }
+  // E02: attempt ids unique, ordered and contiguous from 1.
+  for (let i = 0; i < attempts.length; i += 1) {
+    const attempt = attempts[i];
+    if (attempt.attempt !== i + 1) {
+      throw new TypeError(`attempt ids must be unique, ordered and contiguous from 1 (E02): got ${attempt.attempt} at index ${i}`);
+    }
+    if (!['classic-2.3', '2.4-json', 'unknown'].includes(attempt.shapeFamily)) {
+      throw new TypeError(`attempt ${attempt.attempt} shapeFamily out of domain (E01): ${String(attempt.shapeFamily)}`);
+    }
+    if (!['ok', 'tool-error', 'analyzer-failure'].includes(attempt.executionStatus)) {
+      throw new TypeError(`attempt ${attempt.attempt} executionStatus out of domain (E01): ${String(attempt.executionStatus)}`);
+    }
+    if (!['ok', 'timeout', 'incomplete-capture', 'buffer-exhausted', 'spawn-failed'].includes(attempt.captureIntegrity)) {
+      throw new TypeError(`attempt ${attempt.attempt} captureIntegrity out of domain (E01): ${String(attempt.captureIntegrity)}`);
+    }
+    if (!['complete', 'partial', 'truncated', 'unknown'].includes(attempt.completeness)) {
+      throw new TypeError(`attempt ${attempt.attempt} completeness out of domain (E01): ${String(attempt.completeness)}`);
+    }
+    // E02: a failed capture or incompatible execution status can never
+    // establish complete retrieval — enforced at construction, not only in
+    // the parsing layer.
+    if (attempt.completeness === 'complete' && (attempt.captureIntegrity !== 'ok' || attempt.executionStatus === 'analyzer-failure')) {
+      throw new TypeError(
+        `attempt ${attempt.attempt}: a failed capture or analyzer failure cannot carry complete retrieval (E02)`,
+      );
+    }
+    if (attempt.exitStatus !== null && (!Number.isInteger(attempt.exitStatus) || attempt.exitStatus < 0)) {
+      throw new TypeError(`attempt ${attempt.attempt} exitStatus must be a non-negative integer or null (E01): ${String(attempt.exitStatus)}`);
+    }
+    if (attempt.signal !== null && !/^SIG[A-Z0-9]+$/.test(attempt.signal)) {
+      throw new TypeError(`attempt ${attempt.attempt} signal must be a controlled signal label or null (E01): ${String(attempt.signal)}`);
+    }
+    if (attempt.budgetMs !== null && (!Number.isInteger(attempt.budgetMs) || attempt.budgetMs < 0)) {
+      throw new TypeError(`attempt ${attempt.attempt} budgetMs must be a non-negative integer or null (E01): ${String(attempt.budgetMs)}`);
+    }
+  }
+  const reasons = ['initial-retained', 'retry-accepted', 'retry-rejected', 'retry-not-eligible', 'no-valid-evidence'];
+  if (!reasons.includes(populationSelection.reason)) {
+    throw new TypeError(`populationSelection.reason out of domain (E03): ${String(populationSelection.reason)}`);
+  }
+  if (populationSelection.attempt === null && populationSelection.reason !== 'no-valid-evidence') {
+    throw new TypeError('populationSelection.attempt may be null only with reason no-valid-evidence (E03)');
+  }
+  if (populationSelection.attempt !== null && !attempts.some((a) => a.attempt === populationSelection.attempt)) {
+    throw new TypeError('populationSelection.attempt must reference an existing attempt (E03)');
+  }
+  return {
+    launcher: launcher ?? null,
+    launcherVersionProbe: launcherVersionProbe ?? null,
+    outputShape: outputShape ?? null,
+    executedIdentity: executedIdentity ?? null,
+    attempts,
+    populationSelection,
+  };
+}
+
+/**
+ * Derive the effective-identity conclusion from the bounded evidence (B02,
+ * D-B02). IN-MEMORY conclusion — never persisted inside the evidence record.
+ * Launcher attributes populate the triple ONLY when the launcher is
+ * established as the executed analyzer (`provenance === 'path'`); an
+ * unresolved identity yields null/unknown, never launcher attributes.
+ * @param {ExecutionEvidence} evidence
+ * @returns {EffectiveIdentity}
+ */
+export function deriveEffectiveIdentity(evidence) {
+  const executed = evidence.executedIdentity;
+  const launcher = evidence.launcher;
+  if (executed && executed.provenance === 'path' && executed.unresolved.version === false && executed.unresolved.provenance === false) {
+    return {
+      binary: launcher?.path ?? null,
+      version: executed.version ?? (launcher?.path ? evidence.launcherVersionProbe?.version ?? null : null),
+      provenance: 'path',
+    };
+  }
+  return { binary: null, version: null, provenance: 'unknown' };
+}
+
+/**
+ * Semantic-context classifier (B03/D-B03): `adequate` requires POSITIVE
+ * activation evidence — negative evidence (no load error) is insufficient.
+ * @param {{ frameworkMarkers: boolean; extensionIncluded: boolean; extensionLoadFailure: boolean; positiveActivationEvidence: boolean }} input
+ * @returns {{ semanticContext: 'adequate' | 'incomplete' | 'unknown'; reason: string | null }}
+ */
+export function classifySemanticContext({ frameworkMarkers, extensionIncluded, extensionLoadFailure, positiveActivationEvidence }) {
+  if (!frameworkMarkers) {
+    return { semanticContext: 'unknown', reason: 'no framework markers — semantic context not claimed' };
+  }
+  if (extensionLoadFailure) {
+    return { semanticContext: 'incomplete', reason: 'framework extension loading failed during analysis' };
+  }
+  if (!extensionIncluded) {
+    return { semanticContext: 'incomplete', reason: 'framework markers present but no extension is included in the effective configuration' };
+  }
+  if (!positiveActivationEvidence) {
+    return {
+      semanticContext: 'unknown',
+      reason: 'extension selected and included, but activation is not positively evidenced by this single run',
+    };
+  }
+  return { semanticContext: 'adequate', reason: null };
+}
+
+/**
+ * Classify a capture failure into the bounded capture-integrity enum (B05/E01).
+ * Unknown errors are NOT silently reclassified — they propagate so the
+ * registry records a truthful failure.
+ * @param {unknown} err
+ * @returns {CaptureIntegrity}
+ */
+function classifyCaptureFailure(err) {
+  if (err instanceof ProviderTimeoutError) return 'timeout';
+  if (err instanceof ProviderCaptureLimitError) return 'buffer-exhausted';
+  if (err instanceof ProviderCaptureIncompleteError) return 'incomplete-capture';
+  if (err instanceof ProviderSpawnError) return 'spawn-failed';
+  throw err;
+}
 
 /**
  * The phpstan error identifier for a message, falling back to message-derived
@@ -277,52 +532,392 @@ export const phpstanProvider = {
       ctx.log(`  using vendored phpstan extension(s): ${vendored.join(', ')}`);
     }
 
+    // E01: launcher identity from the accepted binary-resolution mechanism
+    // ONLY — never from analyzer output.
+    const launcherResolved = resolveBinary('phpstan', { env: buildProviderEnv() });
+    const launcher = {
+      path: launcherResolved.path,
+      provenance: /** @type {'path' | 'project-local' | 'declared' | 'unknown'} */ (launcherResolved.provenance),
+    };
+
+    // Bounded launcher version probe in the ANALYSIS invocation context
+    // (same cwd/env, separate probe budget — D-B01 budget classes).
+    const probeCommand = launcher.path ?? 'phpstan';
+    /** @type {{ version: string | null; status: 'ok' | 'failed' | 'skipped' }} */
+    let launcherVersionProbe = { version: null, status: 'skipped' };
+    try {
+      const probe = await runCommandCapture(probeCommand, ['--version'], {
+        cwd: appRoot,
+        timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
+      });
+      if (probe.status === 0 && probe.signal === null) {
+        const version = extractVersionToken(probe.stdout);
+        launcherVersionProbe = { version, status: version !== null ? 'ok' : 'failed' };
+      } else {
+        launcherVersionProbe = { version: null, status: 'failed' };
+      }
+    } catch {
+      launcherVersionProbe = { version: null, status: 'failed' };
+    }
+
+    // C4-07 delegation signal: a project-local phpstan MAY be delegated to —
+    // its mere existence does not establish delegation, but it makes the
+    // executed identity UNVERIFIABLE from launcher evidence alone.
+    const projectLocalPhpstan = projectLocalPhpstanExists(appRoot);
+
     const excludes = (config.exclude ?? []).map((entry) => String(entry));
     const neon = writeNeon(ctx, includes, appRoot, plan.analysisPaths, excludes);
     /** @type {string[]} */
     const args = ['analyse', '-c', neon, '--no-progress', '--no-ansi', '--error-format=json'];
     if (autoloadFile) args.push('--autoload-file', autoloadFile);
     try {
-      // D-WP1-2: 300 s per-invocation ceiling; WP1-B enforces the cumulative
-      // budget across the truncation-retry attempts.
-      const { status, stdout } = await runCommandCapture('phpstan', args, { cwd: appRoot, timeoutMs: PHPSTAN_TIMEOUT_MS });
-      // I-02a: recognized output structure is NOT equivalent to a completed
-      // analysis. Tool-level errors (non-file errors in the classic shape,
-      // `result: failed` without diagnostics in 2.4) keep their per-file
-      // evidence but must not be recorded as a clean zero-finding success.
-      const parsed = parsePhpstanRun(stdout, ctx.repoRoot);
-      if (!parsed.ok) {
-        if (parsed.toolError && parsed.findings.length > 0) {
-          return {
-            findings: parsed.findings,
-            status: 'partially-completed',
-            limitations: [
-              ...plan.limitations,
-              `${parsed.reason} (exit ${status})`,
-            ],
-          };
+      // --- Attempt 1 under the full cumulative budget (B01). ---
+      const first = await runPhpstanAttempt({ args, appRoot, budgetMs: PHPSTAN_TIMEOUT_MS, repoRoot: ctx.repoRoot });
+      const parsed1 = first.parsed;
+      /** @type {ExecutionAttemptEvidence[]} */
+      const attempts = [attemptRecord(1, first, parsed1, PHPSTAN_TIMEOUT_MS)];
+
+      /** @type {string[]} */
+      const limitations = [...plan.limitations];
+      /** @type {Finding[]} */
+      let findings = [];
+      /** @type {EvidencePopulationSelection} */
+      let populationSelection = { attempt: null, reason: 'no-valid-evidence' };
+      /** @type {ReturnType<typeof classifySemanticContext>['semanticContext']} */
+      let semanticContext = 'unknown';
+      /** @type {string | null} */
+      let semanticReason = null;
+      /** @type {import('../assessment.mjs').ExecutionStatus | null} */
+      let declaredStatus = null;
+      /** @type {string | undefined} */
+      let failureReason;
+
+      let selectedParsed = parsed1;
+
+      if (first.outcome === 'capture-failed' || parsed1 === null) {
+        declaredStatus = 'failed';
+        failureReason = `phpstan capture failed (${first.captureIntegrity}): ${first.error}`;
+        ctx.log(`  ${failureReason}`);
+      } else if (parsed1.truncated) {
+        // Bounded -v retry, strict cumulative budget (B01/D-B01).
+        const retryPlan = planPhpstanRetry(first.elapsedMs, PHPSTAN_TIMEOUT_MS, PHPSTAN_RETRY_MIN_BUDGET_MS);
+        if (!retryPlan.retry) {
+          findings = parsed1.findings;
+          declaredStatus = 'partially-completed';
+          populationSelection = { attempt: 1, reason: 'retry-not-eligible' };
+          limitations.push(
+            `phpstan truncated its output${parsed1.hint ? ` (hint: ${parsed1.hint})` : ''}; ${retryPlan.reason} — original evidence preserved.`,
+          );
+        } else {
+          const retryArgs = [...args, '-v'];
+          const second = await runPhpstanAttempt({
+            args: retryArgs,
+            appRoot,
+            budgetMs: retryPlan.remainingMs,
+            repoRoot: ctx.repoRoot,
+          });
+          attempts.push(attemptRecord(2, second, second.parsed, retryPlan.remainingMs));
+          const authority = replacementAuthority(parsed1, second);
+          const parsed2 = second.parsed;
+          if (authority.ok && parsed2) {
+            findings = parsed2.findings;
+            declaredStatus = findings.length > 0 ? 'completed-with-findings' : 'completed-without-findings';
+            populationSelection = { attempt: 2, reason: 'retry-accepted' };
+            selectedParsed = parsed2;
+            limitations.push(
+              `phpstan truncation recovered by the bounded -v retry (${retryPlan.remainingMs} ms remaining budget).`,
+            );
+          } else {
+            findings = parsed1.findings;
+            declaredStatus = 'partially-completed';
+            populationSelection = { attempt: 1, reason: 'retry-rejected' };
+            limitations.push(
+              `phpstan truncated its output; the -v retry did not establish replacement authority (${authority.reason}) — original evidence preserved.`,
+            );
+          }
         }
-        const reason = `${parsed.reason} (exit ${status})`;
-        ctx.log(`  ${reason}`);
+      } else if (parsed1.ok && !parsed1.toolError) {
+        findings = parsed1.findings;
+        populationSelection = { attempt: 1, reason: 'initial-retained' };
+        if (plan.limitations.length > 0) declaredStatus = 'partially-completed';
+      } else if (parsed1.toolError && parsed1.findings.length > 0) {
+        findings = parsed1.findings;
+        declaredStatus = 'partially-completed';
+        populationSelection = { attempt: 1, reason: 'initial-retained' };
+        limitations.push(`${parsed1.reason} (exit ${first.status ?? 'n/a'})`);
+      } else {
+        declaredStatus = 'failed';
+        failureReason = `${parsed1.reason} (exit ${first.status ?? 'n/a'})`;
+        ctx.log(`  ${failureReason}`);
+      }
+
+      // B03/D-B03 semantic context from the SELECTED attempt's evidence.
+      const selectedParsedEvidence = selectedParsed;
+      const extensionLoadFailure =
+        selectedParsedEvidence !== null &&
+        selectedParsedEvidence.toolError &&
+        /extension|config|neon/i.test(selectedParsedEvidence.reason);
+      const stackInfo = ctx.stack ?? {};
+      const appVendored = appVendorExtensionsPresent(stackInfo, appRoot);
+      const semantic = classifySemanticContext({
+        frameworkMarkers: appVendored.any,
+        extensionIncluded: appVendored.any && missing.length === 0 && (vendored.length > 0 || appVendored.all),
+        extensionLoadFailure,
+        positiveActivationEvidence: false,
+      });
+      semanticContext = semantic.semanticContext;
+      semanticReason = semantic.reason;
+      if (semantic.reason !== null && semantic.semanticContext !== 'adequate') {
+        limitations.push(`semantic context ${semantic.semanticContext}: ${semantic.reason}.`);
+      }
+
+      // E02/E01: build the bounded evidence at construction time; the derived
+      // conclusion (effectiveIdentity) is IN-MEMORY only.
+      const selectedShape = selectedParsedEvidence ? { family: selectedParsedEvidence.shapeFamily, discriminator: selectedParsedEvidence.discriminator } : null;
+      const executedIdentity = computeExecutedIdentity(launcher, launcherVersionProbe, selectedShape, projectLocalPhpstan);
+      const executionEvidence = makeExecutionEvidence({
+        launcher,
+        launcherVersionProbe,
+        outputShape: selectedShape,
+        executedIdentity,
+        attempts,
+        populationSelection,
+      });
+      const effectiveIdentity = deriveEffectiveIdentity(executionEvidence);
+
+      if (declaredStatus !== null) {
         return {
-          findings: [],
-          status: 'failed',
-          reason,
+          findings,
+          status: declaredStatus,
+          reason: failureReason,
+          limitations: limitations.length > 0 ? limitations : undefined,
+          completeness: selectedParsedEvidence?.completeness ?? 'unknown',
+          semanticContext,
+          effectiveIdentity,
+          executionEvidence,
         };
       }
-      if (plan.limitations.length > 0) {
+      // The historical success contract: a record WITHOUT an explicit status
+      // lets the registry declare completed-with/without-findings — the
+      // evidence record still travels through (Option B persistence chain).
+      if (limitations.length > 0) {
         return {
-          findings: parsed.findings,
+          findings,
           status: 'partially-completed',
-          limitations: plan.limitations,
+          limitations,
+          completeness: selectedParsedEvidence?.completeness ?? 'unknown',
+          semanticContext,
+          effectiveIdentity,
+          executionEvidence,
         };
       }
-      return parsed.findings;
+      return {
+        findings,
+        completeness: selectedParsedEvidence?.completeness ?? 'unknown',
+        semanticContext,
+        effectiveIdentity,
+        executionEvidence,
+      };
     } finally {
       rmSync(dirname(neon), { recursive: true, force: true });
     }
   },
 };
+
+/**
+ * Extract the first bounded version-shaped token from analyzer output (E01:
+ * validated + bounded — arbitrary output never survives).
+ * @param {string} text
+ * @returns {string | null}
+ */
+function extractVersionToken(text) {
+  const match = String(text).match(/\d+\.\d+(\.\d+)?(?:[-+][0-9A-Za-z][0-9A-Za-z.-]*)?/);
+  return match ? sanitizePhpstanVersion(match[0]) : null;
+}
+
+/**
+ * C4-07: whether a project-local phpstan exists that the launcher MAY
+ * delegate to. Existence is a delegation SIGNAL, never proof.
+ * @param {string} appRoot
+ * @returns {boolean}
+ */
+function projectLocalPhpstanExists(appRoot) {
+  return (
+    existsSync(join(appRoot, 'vendor', 'bin', 'phpstan')) ||
+    existsSync(join(appRoot, 'vendor', 'phpstan', 'phpstan', 'phpstan.phar'))
+  );
+}
+
+/**
+ * Which framework markers have their extension present in the app's own
+ * vendor (extension-installer auto-discovery includes them).
+ * @param {Record<string, boolean>} stack
+ * @param {string} appRoot
+ * @returns {{ any: boolean; all: boolean }}
+ */
+function appVendorExtensionsPresent(stack, appRoot) {
+  const seen = new Set();
+  let any = false;
+  let all = true;
+  for (const marker of Object.keys(FRAMEWORK_EXTENSIONS)) {
+    if (!stack[marker]) continue;
+    const ext = FRAMEWORK_EXTENSIONS[marker];
+    if (seen.has(ext)) continue;
+    seen.add(ext);
+    any = true;
+    if (!existsSync(join(appRoot, 'vendor', ...ext.split('/')))) all = false;
+  }
+  return { any, all };
+}
+
+/**
+ * Compute the executed-identity EVIDENCE (B02). The launcher is established
+ * as the executed analyzer only when there is no project-local delegation
+ * signal, the probe succeeded and the probe version family is consistent with
+ * the analysis output-shape family. Everything else stays unknown — launcher
+ * attributes never stand in for unresolved executed identity.
+ * @param {import('../assessment.mjs').LauncherEvidence | null} launcher
+ * @param {import('../assessment.mjs').LauncherVersionProbeEvidence | null} probe
+ * @param {import('../assessment.mjs').OutputShapeEvidence | null} shape
+ * @param {boolean} projectLocalPhpstan
+ * @returns {import('../assessment.mjs').ExecutedIdentityEvidence}
+ */
+export function computeExecutedIdentity(launcher, probe, shape, projectLocalPhpstan) {
+  if (
+    launcher &&
+    !projectLocalPhpstan &&
+    probe &&
+    probe.status === 'ok' &&
+    probe.version !== null &&
+    shape &&
+    shape.family !== 'unknown' &&
+    versionFamily(probe.version) === shapeFamilyKey(shape.family)
+  ) {
+    return {
+      version: probe.version,
+      provenance: 'path',
+      unresolved: { version: false, provenance: false },
+    };
+  }
+  return {
+    version: null,
+    provenance: 'unknown',
+    unresolved: { version: true, provenance: true },
+  };
+}
+
+/**
+ * @param {string} version
+ * @returns {'2.4' | '2.3'}
+ */
+function versionFamily(version) {
+  return version.startsWith('2.4') ? '2.4' : '2.3';
+}
+
+/**
+ * @param {PhpstanShapeFamily} family
+ * @returns {'2.4' | '2.3' | null}
+ */
+function shapeFamilyKey(family) {
+  if (family === '2.4-json') return '2.4';
+  if (family === 'classic-2.3') return '2.3';
+  return null;
+}
+
+/**
+ * One bounded execution attempt (E01): only typed/enum fields.
+ * @param {1 | 2} attempt
+ * @param {Awaited<ReturnType<typeof runPhpstanAttempt>>} outcome
+ * @param {ReturnType<typeof parsePhpstanRun> | null} parsed
+ * @param {number} budgetMs
+ * @returns {ExecutionAttemptEvidence}
+ */
+function attemptRecord(attempt, outcome, parsed, budgetMs) {
+  const executionStatus = outcome.outcome === 'captured' ? (parsed?.toolError ? 'tool-error' : 'ok') : 'analyzer-failure';
+  return {
+    attempt,
+    shapeFamily: parsed?.shapeFamily ?? 'unknown',
+    executionStatus,
+    captureIntegrity: outcome.outcome === 'captured' ? 'ok' : outcome.captureIntegrity,
+    completeness: parsed?.completeness ?? 'unknown',
+    exitStatus: outcome.status,
+    signal: outcome.signal,
+    budgetMs,
+  };
+}
+
+/**
+ * Bounded attempt execution over the shared WP1-A lifecycle. Monotonic
+ * elapsed time is the budget accounting source (B01).
+ * @param {{ args: string[]; appRoot: string; budgetMs: number; repoRoot: string }} input
+ */
+async function runPhpstanAttempt({ args, appRoot, budgetMs, repoRoot }) {
+  const started = performance.now();
+  try {
+    const { status, stdout, signal } = await runCommandCapture('phpstan', args, { cwd: appRoot, timeoutMs: budgetMs });
+    const elapsedMs = Math.round(performance.now() - started);
+    return {
+      outcome: /** @type {'captured'} */ ('captured'),
+      status,
+      signal,
+      elapsedMs,
+      parsed: parsePhpstanRun(stdout, repoRoot),
+    };
+  } catch (err) {
+    const elapsedMs = Math.round(performance.now() - started);
+    return {
+      outcome: /** @type {'capture-failed'} */ ('capture-failed'),
+      status: null,
+      signal: null,
+      elapsedMs,
+      parsed: null,
+      captureIntegrity: classifyCaptureFailure(err),
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * B05 replacement authority: the retry may replace the original population
+ * only when all five conditions hold. Recognized JSON and reconciled counts
+ * never override execution-integrity failures.
+ * @param {ReturnType<typeof parsePhpstanRun>} first
+ * @param {Awaited<ReturnType<typeof runPhpstanAttempt>>} second
+ * @returns {{ ok: boolean; reason: string }}
+ */
+export function replacementAuthority(first, second) {
+  if (second.outcome !== 'captured') {
+    return { ok: false, reason: `retry capture failed (${second.captureIntegrity})` };
+  }
+  const parsed2 = second.parsed;
+  if (!parsed2) {
+    return { ok: false, reason: 'retry produced no parsed output' };
+  }
+  if (!parsed2.ok || parsed2.toolError) {
+    return {
+      ok: false,
+      reason: parsed2.toolError ? 'retry output is a tool-level failure' : `retry output not recognized (${parsed2.reason})`,
+    };
+  }
+  // Acceptable execution status under the supported contract: exit 0/1 with
+  // recognized output. A signal-terminated retry (status null) is rejected.
+  if (!(second.status === 0 || second.status === 1)) {
+    return { ok: false, reason: `retry exit status ${String(second.status)} is not acceptable under the PHPStan contract` };
+  }
+  // Positive completeness (recognized output + raw-layer reconciliation).
+  if (parsed2.completeness !== 'complete') {
+    return {
+      ok: false,
+      reason: `retry completeness is '${parsed2.completeness}'${parsed2.completenessReason ? ` (${parsed2.completenessReason})` : ''}`,
+    };
+  }
+  // Condition 1 (compatible scope/context) holds by construction: identical
+  // neon/config/appRoot — only `-v` differs.
+  if (parsed2.shapeFamily !== first.shapeFamily) {
+    return { ok: false, reason: `retry output shape family changed (${first.shapeFamily} → ${parsed2.shapeFamily})` };
+  }
+  return { ok: true, reason: '' };
+}
 
 /**
  * Compute the analysis paths PHPStan may actually scan for a resolved app.
@@ -427,7 +1022,11 @@ function writeNeon(ctx, includes, appRoot, analysisPaths, excludes) {
 }
 
 /**
- * Parse `phpstan --error-format=json` into QA advisory findings.
+ * Parse `phpstan --error-format=json` into QA advisory findings PLUS the
+ * bounded execution evidence (WP1-B/B04): output-shape family + controlled
+ * discriminator, raw-diagnostic accounting (BEFORE scanner filtering),
+ * analyzer-reported count anchors, malformed-entry accounting, truncation
+ * detection and the format-specific completeness conclusion.
  *
  * Two output shapes are accepted (phpstan 2.4 changed the JSON contract for
  * failed runs — a repo that pins its own phpstan version delegates the run to
@@ -437,34 +1036,59 @@ function writeNeon(ctx, includes, appRoot, analysisPaths, excludes) {
  *   2.4 failed:  `{"tool":"phpstan","result":"failed","errors":N,
  *                 "error_details":{"<abs>":[{line,message,identifier,...}]}}`
  *
- * A parser that only knew the 2.3 shape would silently return ZERO findings
- * on 2.4-failed runs — the exact silent-zero class the execution telemetry
- * contract forbids.
+ * Completeness (B04): `complete` requires recognized structure, no malformed
+ * entries, an analyzer-reported count anchor AND equality between the
+ * reported count and the RAW parsed diagnostic population. Absence of a
+ * truncation marker is never positive evidence; count equality alone is
+ * insufficient when structure or execution integrity is invalid.
  * @param {string} stdout
  * @param {string} repoRoot
- * @returns {{ ok: boolean; toolError: boolean; findings: Finding[]; reason: string }}
+ * @returns {{ ok: boolean; toolError: boolean; findings: Finding[]; reason: string;
+ *   shapeFamily: PhpstanShapeFamily; discriminator: string | null;
+ *   truncated: boolean | null; hint: string | null;
+ *   rawDiagnostics: number | null; reportedErrors: number | null; malformedEntries: number;
+ *   completeness: 'complete' | 'partial' | 'truncated' | 'unknown'; completenessReason: string | null }}
  */
 export function parsePhpstanRun(stdout, repoRoot) {
+  /** @type {{ ok: boolean; toolError: boolean; findings: Finding[]; reason: string;
+   *   shapeFamily: PhpstanShapeFamily; discriminator: string | null;
+   *   truncated: boolean | null; hint: string | null;
+   *   rawDiagnostics: number | null; reportedErrors: number | null; malformedEntries: number;
+   *   completeness: 'complete' | 'partial' | 'truncated' | 'unknown'; completenessReason: string | null }} */
+  const base = {
+    ok: false,
+    toolError: false,
+    findings: /** @type {Finding[]} */ ([]),
+    reason: '',
+    shapeFamily: /** @type {PhpstanShapeFamily} */ ('unknown'),
+    discriminator: null,
+    truncated: null,
+    hint: null,
+    rawDiagnostics: null,
+    reportedErrors: null,
+    malformedEntries: 0,
+    completeness: /** @type {'complete' | 'partial' | 'truncated' | 'unknown'} */ ('unknown'),
+    completenessReason: null,
+  };
+
   const text = String(stdout ?? '');
   if (text.trim().length === 0) {
-    return {
-      ok: false,
-      toolError: false,
-      findings: [],
-      reason: 'empty phpstan output',
-    };
+    base.reason = 'empty phpstan output';
+    base.discriminator = 'empty-output';
+    base.completenessReason = 'empty phpstan output';
+    return base;
   }
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return {
-      ok: false,
-      toolError: false,
-      findings: [],
-      reason: 'unrecognized phpstan output (not valid JSON)',
-    };
+    base.reason = 'unrecognized phpstan output (not valid JSON)';
+    base.discriminator = 'invalid-json';
+    base.completenessReason = base.reason;
+    return base;
   }
+
+  const reported = Number.isFinite(parsed?.errors) ? Number(parsed.errors) : null;
 
   /** @type {Record<string, Record<string, any>> | undefined} */
   let files = parsed?.files;
@@ -475,16 +1099,25 @@ export function parsePhpstanRun(stdout, repoRoot) {
     // `errors` array stays empty. A NON-EMPTY top-level `errors` array is a
     // tool-level/internal error (config, internal analysis error) — per-file
     // evidence is preserved but the run is NOT a clean completion.
+    base.shapeFamily = 'classic-2.3';
+    base.discriminator = 'files-map';
+    base.rawDiagnostics = rawClassicCount(files, base);
+    base.reportedErrors = Number.isFinite(parsed?.totals?.file_errors) ? Number(parsed.totals.file_errors) : null;
     const topErrors = Array.isArray(parsed?.errors) ? parsed.errors : [];
     if (topErrors.length > 0) {
-      return {
-        ok: false,
-        toolError: true,
-        findings: findingsFromFiles(files, repoRoot),
-        reason: `phpstan reported non-file errors: ${String(topErrors[0]).slice(0, 160)}`,
-      };
+      base.toolError = true;
+      base.findings = findingsFromFiles(files, repoRoot);
+      base.reason = `phpstan reported non-file errors: ${String(topErrors[0]).slice(0, 160)}`;
+      base.completeness = 'unknown';
+      base.completenessReason = 'tool-level errors present — diagnostic completeness not established';
+      return base;
     }
-    return { ok: true, toolError: false, findings: findingsFromFiles(files, repoRoot), reason: '' };
+    base.ok = true;
+    base.findings = findingsFromFiles(files, repoRoot);
+    const completeness = resolveCompleteness(base, 'classic totals.file_errors reconciliation');
+    base.completeness = completeness.completeness;
+    base.completenessReason = completeness.reason;
+    return base;
   }
 
   // phpstan 2.4 shape (empirically verified with the pinned 2.4.0 phar):
@@ -493,9 +1126,16 @@ export function parsePhpstanRun(stdout, repoRoot) {
   // `result: "failed"` WITHOUT `error_details` = tool-level failure.
   const details = parsed?.error_details;
   if (details && typeof details === 'object') {
+    base.shapeFamily = '2.4-json';
+    base.discriminator = 'error-details-field';
+    base.truncated = parsed?.truncated === true;
+    base.hint = typeof parsed?.hint === 'string' ? String(parsed.hint).slice(0, 160) : null;
     files = {};
     for (const [absPath, entries] of Object.entries(details)) {
-      if (!Array.isArray(entries)) continue;
+      if (!Array.isArray(entries)) {
+        base.malformedEntries += 1;
+        continue;
+      }
       files[absPath] = {
         errors: entries.length,
         messages: entries.map((entry) => ({
@@ -506,34 +1146,99 @@ export function parsePhpstanRun(stdout, repoRoot) {
         })),
       };
     }
-    return { ok: true, toolError: false, findings: findingsFromFiles(files, repoRoot), reason: '' };
+    base.rawDiagnostics = rawClassicCount(files, base);
+    base.reportedErrors = reported;
+    base.ok = true;
+    base.findings = findingsFromFiles(files, repoRoot);
+    if (base.truncated) {
+      base.completeness = 'truncated';
+      base.completenessReason = `phpstan truncated its output${base.hint ? ` (hint: ${base.hint})` : ''}`;
+    } else {
+      const completeness = resolveCompleteness(base, '2.4 errors-count reconciliation');
+      base.completeness = completeness.completeness;
+      base.completenessReason = completeness.reason;
+    }
+    return base;
   }
   if (parsed && typeof parsed === 'object' && 'result' in parsed) {
+    base.shapeFamily = '2.4-json';
     if (parsed.result === 'passed') {
-      return { ok: true, toolError: false, findings: [], reason: '' };
+      base.discriminator = 'result-passed';
+      base.ok = true;
+      base.rawDiagnostics = 0;
+      base.reportedErrors = reported ?? 0;
+      base.completeness = 'complete';
+      base.completenessReason = 'zero-diagnostic valid output (result passed)';
+      return base;
     }
     if (parsed.result === 'failed') {
-      return {
-        ok: false,
-        toolError: true,
-        findings: [],
-        reason: 'phpstan reported a failed run without per-file diagnostics',
-      };
+      base.discriminator = 'result-failed-no-details';
+      base.toolError = true;
+      base.reason = 'phpstan reported a failed run without per-file diagnostics';
+      base.completenessReason = base.reason;
+      return base;
     }
-    return {
-      ok: false,
-      toolError: false,
-      findings: [],
-      reason: `unrecognized phpstan result value: ${String(parsed.result).slice(0, 80)}`,
-    };
+    base.discriminator = 'unrecognized-structure';
+    base.reason = `unrecognized phpstan result value: ${String(parsed.result).slice(0, 80)}`;
+    base.completenessReason = base.reason;
+    return base;
   }
 
-  return {
-    ok: false,
-    toolError: false,
-    findings: [],
-    reason: 'unrecognized phpstan output structure',
-  };
+  base.discriminator = 'unrecognized-structure';
+  base.reason = 'unrecognized phpstan output structure';
+  base.completenessReason = base.reason;
+  return base;
+}
+
+/**
+ * Count the RAW diagnostic population (pre-filter, B04) and malformed
+ * entries for a `files` map.
+ * @param {Record<string, Record<string, any>>} files
+ * @param {{ malformedEntries: number }} out
+ * @returns {number} raw diagnostic count.
+ */
+function rawClassicCount(files, out) {
+  let raw = 0;
+  for (const file of Object.values(files)) {
+    const messages = file?.messages;
+    if (!Array.isArray(messages)) {
+      out.malformedEntries += 1;
+      continue;
+    }
+    for (const msg of messages) {
+      if (msg && typeof msg === 'object') raw += 1;
+      else out.malformedEntries += 1;
+    }
+  }
+  return raw;
+}
+
+/**
+ * B04 completeness conclusion: recognized structure + no malformed entries +
+ * a reported count anchor + equality with the RAW population. Marker absence
+ * is never evidence; equality alone is insufficient (structure/integrity
+ * already validated by the caller's shape handling).
+ * @param {{ rawDiagnostics: number | null; reportedErrors: number | null; malformedEntries: number }} facts
+ * @param {string} anchorDescription
+ * @returns {{ completeness: 'complete' | 'partial' | 'unknown'; reason: string | null }}
+ */
+function resolveCompleteness(facts, anchorDescription) {
+  if (facts.rawDiagnostics === null) {
+    return { completeness: 'unknown', reason: 'no raw diagnostic population evidence' };
+  }
+  if (facts.malformedEntries > 0) {
+    return { completeness: 'partial', reason: `${facts.malformedEntries} malformed diagnostic entries — structure invalid` };
+  }
+  if (facts.reportedErrors === null) {
+    return { completeness: 'unknown', reason: `no analyzer-reported count evidence (${anchorDescription})` };
+  }
+  if (facts.reportedErrors !== facts.rawDiagnostics) {
+    return {
+      completeness: 'partial',
+      reason: `count mismatch — analyzer reported ${facts.reportedErrors}, raw parsed population is ${facts.rawDiagnostics}`,
+    };
+  }
+  return { completeness: 'complete', reason: `${anchorDescription} reconciled (${facts.rawDiagnostics} diagnostics)` };
 }
 
 /**
