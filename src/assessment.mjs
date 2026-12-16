@@ -606,6 +606,11 @@ export function applyDockerContext(finding, repoRoot) {
  * @property {'complete' | 'partial' | 'truncated' | 'unknown'} completeness
  * @property {number | null} exitStatus
  * @property {string | null} signal — bounded lifecycle signal label (max 32 chars).
+ * @property {boolean} [malformedSignalObserved] - true = an observation was
+ *   received but could not be represented in the bounded signal domain
+ *   (signal stays null); false = the corrected implementation observed no
+ *   malformed signal; ABSENT on historical records (absence is never
+ *   normalized to false).
  * @property {number | null} budgetMs
  * @property {number | null} [reportedDiagnostics] - analyzer-reported count anchor (non-negative safe integer or null).
  * @property {number | null} [rawDiagnostics] - observed raw entries before filtering (null when not enumerable).

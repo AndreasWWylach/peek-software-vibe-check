@@ -458,7 +458,11 @@
           "type": ["string", "null"],
           "maxLength": 32,
           "pattern": "^SIG[A-Z0-9]{1,29}$",
-          "description": "Observed process outcome — a SYNTACTICALLY bounded signal label (no OS-recognition claim; conforming-but-unrecognized labels like SIGFAKE pass deliberately). Null = no signal observation."
+          "description": "Observed process outcome — a SYNTACTICALLY bounded signal label (no OS-recognition claim; conforming-but-unrecognized labels like SIGFAKE pass deliberately). Null = no REPRESENTABLE signal observation (either none observed, or an observed value rejected by the bounded syntactic domain — see malformedSignalObserved)."
+        },
+        "malformedSignalObserved": {
+          "type": "boolean",
+          "description": "True when a process signal observation was received but could not be represented within the bounded signal domain (signal stays null). False = the corrected implementation observed no malformed signal. ABSENT on historical evidence that does not establish the distinction — absence is never normalized to false."
         },
         "budgetMs": { "type": ["integer", "null"], "minimum": 0 },
         "reportedDiagnostics": {

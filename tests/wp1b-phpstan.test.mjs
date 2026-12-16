@@ -1402,6 +1402,141 @@ test('Option B: execution evidence survives normalization, report construction, 
   assert.equal(roundTripped.attempts[0].malformedDiagnostics, 0);
   assert.equal(roundTripped.attempts[0].toolErrors, 0);
   assert.equal(roundTripped.attempts[0].populationEnumerated, true);
+  // P01-A: historical absence of the marker is NEVER normalized to false.
+  assert.equal(
+    Object.hasOwn(roundTripped.attempts[0], 'malformedSignalObserved'),
+    false,
+    'historical evidence without the marker keeps it ABSENT through normalization, serialization and reading',
+  );
+});
+
+test('P01: a marked malformed observation survives normalization, schema validation, serialization and reading', async () => {
+  const evidence = makeExecutionEvidence({
+    launcher: null,
+    launcherVersionProbe: null,
+    outputShape: null,
+    executedIdentity: null,
+    attempts: [
+      {
+        ...COMPLETE_ATTEMPT(),
+        executionStatus: /** @type {'analyzer-failure'} */ ('analyzer-failure'),
+        completeness: /** @type {'partial'} */ ('partial'),
+        signal: null,
+        malformedSignalObserved: true,
+      },
+    ],
+    populationSelection: { attempt: 1, reason: 'initial-retained' },
+  });
+  assert.equal(evidence.attempts[0].malformedSignalObserved, true, 'the marker is persisted, not dropped');
+  const declared = executionRecord('phpstan', 'partially-completed', {
+    matches: 1,
+    completeness: 'partial',
+    semanticContext: 'unknown',
+    effectiveIdentity: deriveEffectiveIdentity(evidence),
+    executionEvidence: evidence,
+  });
+  const normalized = normalizeExecution(declared);
+  const report = /** @type {import('../src/types.mjs').Report} */ (/** @type {unknown} */ ({
+    schemaVersion: 2,
+    engine: { name: 'vibe-check', version: '0.1.0', commit: 'test' },
+    generatedAt: '2026-12-15T10:00:00Z',
+    riskScore: { total: 0, max: 350, tier: 'green', riskPercentage: 0 },
+    pillars: [],
+    findings: [],
+    dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
+    skippedProviders: [],
+    providerExecution: [normalized],
+  }));
+  const errors = validate(createValidator(), await loadSchema(REPORT_SCHEMA_V2_PATH), report);
+  assert.equal(errors.length, 0, `the marked record must validate: ${errors.map((e) => JSON.stringify(e)).join('; ')}`);
+  const read = normalizeForConsumers(JSON.parse(JSON.stringify(report)), 2);
+  const roundTripped = /** @type {ExecutionEvidence} */ (/** @type {unknown} */ (read.providerExecution?.[0]?.executionEvidence));
+  assert.equal(roundTripped.attempts[0].signal, null, 'the bounded null signal survives the chain');
+  assert.equal(roundTripped.attempts[0].malformedSignalObserved, true, 'the marker survives normalization, serialization and reading');
+});
+
+test('P01: attemptRecord marks observed-but-unrepresentable signals, never absent or conforming ones', () => {
+  const parsed = parsePhpstanRun(
+    JSON.stringify({ totals: { errors: 1, file_errors: 1 }, files: { '/repo/a.php': { errors: 1, messages: [{ message: 'Undefined method x.', line: 1, identifier: 'method.notFound' }] } }, errors: [] }),
+    '/repo',
+  );
+  const malformed = attemptRecord(1, { outcome: 'captured', status: null, signal: 'SIG-1', signalRecognized: false, elapsedMs: 0, parsed }, 300_000);
+  assert.equal(malformed.signal, null, 'the malformed value is bounded away');
+  assert.equal(malformed.malformedSignalObserved, true, 'the observation is MARKED, never dropped');
+  assert.equal(malformed.executionStatus, 'analyzer-failure', 'no successful execution from a malformed observation');
+
+  const conforming = attemptRecord(1, { outcome: 'captured', status: null, signal: 'SIGKILL', signalRecognized: true, elapsedMs: 0, parsed }, 300_000);
+  assert.equal(conforming.signal, 'SIGKILL', 'conforming labels persist verbatim');
+  assert.equal(conforming.malformedSignalObserved, false, 'conforming labels are not marked');
+
+  const absent = attemptRecord(1, { outcome: 'captured', status: 1, signal: null, signalRecognized: true, elapsedMs: 0, parsed }, 300_000);
+  assert.equal(absent.signal, null);
+  assert.equal(absent.malformedSignalObserved, false, 'a genuinely absent observation is not marked');
+});
+
+test('P01: contradictory constructor inputs are rejected with fixed messages', () => {
+  /** @param {import('../src/assessment.mjs').ExecutionAttemptEvidence} attempt */
+  const mk = (attempt) =>
+    makeExecutionEvidence({
+      launcher: null,
+      launcherVersionProbe: null,
+      outputShape: null,
+      executedIdentity: null,
+      attempts: [attempt],
+      populationSelection: { attempt: 1, reason: 'initial-retained' },
+    });
+  const markedBase = () => ({
+    ...COMPLETE_ATTEMPT(),
+    executionStatus: /** @type {'analyzer-failure'} */ ('analyzer-failure'),
+    completeness: /** @type {'partial'} */ ('partial'),
+    signal: null,
+    malformedSignalObserved: true,
+  });
+
+  assert.throws(
+    () => mk({ ...markedBase(), signal: 'SIGSEGV' }),
+    /null signal \(bounded away\)/,
+    'a marked observation cannot coexist with a persisted signal',
+  );
+  assert.throws(
+    () => mk({ ...markedBase(), executionStatus: /** @type {'ok'} */ ('ok') }),
+    /non-failing execution status/,
+    'a marked observation cannot coexist with a successful execution status',
+  );
+  assert.throws(
+    () =>
+      mk({
+        ...markedBase(),
+        executionStatus: /** @type {'analyzer-failure'} */ ('analyzer-failure'),
+        captureIntegrity: /** @type {'timeout'} */ ('timeout'),
+        completeness: /** @type {'unknown'} */ ('unknown'),
+      }),
+    /successful capture/,
+    'a marked observation requires a successful capture',
+  );
+  assert.throws(
+    () => mk({ ...COMPLETE_ATTEMPT(), malformedSignalObserved: /** @type {any} */ ('yes') }),
+    /must be a boolean when present/,
+    'a non-boolean marker is rejected',
+  );
+
+  // the consistent marked record is accepted and preserved.
+  const valid = mk(markedBase());
+  assert.equal(valid.attempts[0].malformedSignalObserved, true);
+  assert.equal(valid.attempts[0].signal, null);
+});
+
+test('P01: defense-in-depth — the marked record can never satisfy complete retrieval', () => {
+  // Every other dimension of COMPLETE_ATTEMPT() satisfies the predicate; the
+  // marker alone must block it (the constructor normally forbids this
+  // combination — the guard is locally enforced defense-in-depth).
+  const forged = { ...COMPLETE_ATTEMPT(), signal: null, malformedSignalObserved: true };
+  assert.equal(completeRetrievalSatisfied(forged), false, 'the marked observation blocks complete retrieval even with otherwise-perfect evidence');
+  const unmarked = { ...COMPLETE_ATTEMPT(), signal: null };
+  assert.equal(completeRetrievalSatisfied(unmarked), true, 'control: the same record without the marker satisfies the predicate');
+  const historicalAbsent = { ...COMPLETE_ATTEMPT(), signal: null };
+  delete /** @type {any} */ (historicalAbsent).malformedSignalObserved;
+  assert.equal(completeRetrievalSatisfied(historicalAbsent), true, 'historical absence is not a blocker — no evidence is manufactured');
 });
 
 test('Option B: historical reports without evidence read cleanly — nothing fabricated', async () => {

@@ -404,3 +404,71 @@ test('ORCH-18 (N01): SIGSEGV observation with independently valid diagnostics �
   assert.equal(result.findings.length, 1, 'independently valid findings survive');
   assert.ok((result.limitations ?? []).some((l) => /execution integrity: signal-terminated execution/.test(l)));
 });
+
+// ---------------------------------------------------------------------------
+// P01 — malformed signal observation persistence (bounded correction)
+// ---------------------------------------------------------------------------
+
+test('ORCH-P01-A: malformed INITIAL signal — bounded to null, marked, disclosed, findings survive', async () => {
+  const { calls, result } = await runScenario({ responses: [{ status: null, signal: 'SIG-1', stdout: CLASSIC_ONE }] });
+  assert.equal(calls.length, 1, 'no retry for a signal-terminated initial attempt');
+  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.executionEvidence?.attempts[0].signal, null, 'the malformed value is bounded away');
+  assert.equal(result.executionEvidence?.attempts[0].malformedSignalObserved, true, 'the observation is MARKED');
+  assert.equal(result.executionEvidence?.attempts[0].executionStatus, 'analyzer-failure');
+  assert.ok(
+    (result.limitations ?? []).some((l) => /attempt 1: unrecognized signal observation/.test(l)),
+    'attempt-specific bounded disclosure present for the initial attempt',
+  );
+  assert.equal(result.findings.length, 1, 'independently valid diagnostics survive');
+  assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: 1, reason: 'initial-retained' });
+});
+
+test('ORCH-P01-B: malformed RETRY signal — marked, disclosed, authority withheld, attempt-1 population preserved', async () => {
+  const { calls, result } = await runScenario({
+    responses: [
+      { status: 1, stdout: TRUNCATED_24 },
+      { status: 0, signal: 'SIG-1', stdout: COMPLETE_24 },
+    ],
+  });
+  assert.equal(calls.length, 2, 'the retry executes (strict admission)');
+  assert.equal(result.executionEvidence?.attempts[0].malformedSignalObserved, false, 'attempt 1 carried no malformed observation');
+  assert.equal(result.executionEvidence?.attempts[1].signal, null, 'the retry malformed value is bounded away');
+  assert.equal(result.executionEvidence?.attempts[1].malformedSignalObserved, true, 'the RETRY observation is marked');
+  assert.equal(result.executionEvidence?.attempts[1].executionStatus, 'analyzer-failure', 'no successful retry execution');
+  assert.ok(
+    (result.limitations ?? []).some((l) => /attempt 2: unrecognized signal observation/.test(l)),
+    'attempt-specific bounded disclosure present for the RETRY attempt',
+  );
+  assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: 1, reason: 'retry-rejected' }, 'no replacement authority from a malformed observation');
+  assert.equal(result.findings.length, 1, 'attempt-1 population preserved');
+});
+
+test('ORCH-P01-C: ABSENT observation — marker false, no disclosure', async () => {
+  const { result } = await runScenario({ responses: [{ status: 0, stdout: CLASSIC_ZERO }] });
+  assert.equal(result.executionEvidence?.attempts[0].signal, null);
+  assert.equal(result.executionEvidence?.attempts[0].malformedSignalObserved, false, 'explicitly false for newly constructed records');
+  assert.ok(
+    !(result.limitations ?? []).some((l) => /unrecognized signal observation/.test(l)),
+    'no disclosure for a genuinely absent observation',
+  );
+});
+
+test('ORCH-P01-D: OVERSIZED malformed initial signal — bounded, marked, disclosed', async () => {
+  const { result } = await runScenario({ responses: [{ status: null, signal: 'SIG' + 'X'.repeat(60), stdout: CLASSIC_ONE }] });
+  assert.equal(result.executionEvidence?.attempts[0].signal, null);
+  assert.equal(result.executionEvidence?.attempts[0].malformedSignalObserved, true);
+  assert.ok((result.limitations ?? []).some((l) => /attempt 1: unrecognized signal observation/.test(l)));
+  assert.equal(result.findings.length, 1);
+});
+
+test('ORCH-P01-E: CONFORMING signal label — persisted verbatim, marker false, no malformed disclosure', async () => {
+  const { result } = await runScenario({ responses: [{ status: null, signal: 'SIGFAKE', stdout: CLASSIC_ONE }] });
+  assert.equal(result.executionEvidence?.attempts[0].signal, 'SIGFAKE', 'conforming labels pass deliberately');
+  assert.equal(result.executionEvidence?.attempts[0].malformedSignalObserved, false);
+  assert.ok(
+    !(result.limitations ?? []).some((l) => /unrecognized signal observation/.test(l)),
+    'conforming labels are not disclosed as malformed',
+  );
+  assert.equal(result.findings.length, 1);
+});

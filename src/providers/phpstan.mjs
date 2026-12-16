@@ -282,6 +282,23 @@ export function makeExecutionEvidence({ launcher, launcherVersionProbe, outputSh
     if (attempt.signal !== null && !SIGNAL_OBSERVATION_RE.test(attempt.signal)) {
       throw new TypeError('attempt.signal is outside the bounded signal-observation domain');
     }
+    // P01: the malformed-observation marker is OPTIONAL (historical records
+    // lack it — absence is never normalized to false). When present it must
+    // be a boolean consistent with the persisted evidence.
+    if (attempt.malformedSignalObserved !== undefined && typeof attempt.malformedSignalObserved !== 'boolean') {
+      throw new TypeError('attempt.malformedSignalObserved must be a boolean when present');
+    }
+    if (attempt.malformedSignalObserved === true) {
+      if (attempt.signal !== null) {
+        throw new TypeError('a malformed signal observation must be persisted with a null signal (bounded away)');
+      }
+      if (attempt.executionStatus !== 'analyzer-failure') {
+        throw new TypeError('a malformed signal observation cannot coexist with a non-failing execution status');
+      }
+      if (attempt.captureIntegrity !== 'ok') {
+        throw new TypeError('a malformed signal observation requires a successful capture');
+      }
+    }
     if (attempt.budgetMs !== null && (!Number.isInteger(attempt.budgetMs) || attempt.budgetMs < 0)) {
       throw new TypeError('attempt.budgetMs must be a non-negative integer or null');
     }
@@ -738,9 +755,7 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
       const blockingLimitations = [...plan.limitations];
       /** @type {string[]} */
       const history = [];
-      if (first.signal !== null && !first.signalRecognized) {
-        history.push('unrecognized signal observation — process termination could not be excluded (bounded).');
-      }
+      discloseMalformedSignalObservation(1, first, history);
       /** @type {Finding[]} */
       let findings = [];
       /** @type {EvidencePopulationSelection} */
@@ -790,6 +805,7 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
             measureElapsed,
           });
           attempts.push(attemptRecord(2, second, retryPlan.remainingMs));
+          discloseMalformedSignalObservation(2, second, history);
           const authority = replacementAuthority(parsed1, second);
           const parsed2 = second.parsed;
           const decision = decidePopulation({
@@ -1052,6 +1068,11 @@ export function attemptRecord(attempt, outcome, budgetMs) {
     // cannot carry them); the termination fact survives via executionStatus
     // analyzer-failure + the classification reason + the run's disclosure.
     signal: sanitizeSignalObservation(outcome.signal).signal,
+    // P01: an observed-but-unrepresentable signal is bounded to null AND
+    // marked — `false` means the corrected implementation observed no
+    // malformed signal; historical records simply lack the field (absence is
+    // never normalized to false).
+    malformedSignalObserved: outcome.signal !== null && !sanitizeSignalObservation(outcome.signal).recognized,
     budgetMs,
     reportedDiagnostics: parsed?.reportedDiagnostics ?? null,
     rawDiagnostics: parsed?.rawDiagnostics ?? null,
@@ -1061,6 +1082,22 @@ export function attemptRecord(attempt, outcome, budgetMs) {
     toolErrors: parsed?.toolErrors ?? null,
     populationEnumerated: parsed?.populationEnumerated ?? false,
   };
+}
+
+/**
+ * P01 bounded disclosure: an observed-but-unrepresentable signal observation
+ * on EITHER attempt is disclosed explicitly with the attempt number. The
+ * sanitizer bounds the value to null; the attempt flag distinguishes the
+ * observation from a genuinely absent one. Conforming labels and absent
+ * observations produce no disclosure.
+ * @param {1 | 2} attemptNo
+ * @param {Awaited<ReturnType<typeof runPhpstanAttempt>>} outcome
+ * @param {string[]} history
+ */
+function discloseMalformedSignalObservation(attemptNo, outcome, history) {
+  if (outcome.signal !== null && !sanitizeSignalObservation(outcome.signal).recognized) {
+    history.push(`attempt ${attemptNo}: unrecognized signal observation — process termination could not be excluded (bounded).`);
+  }
 }
 
 /**
@@ -1243,6 +1280,9 @@ export function replacementAuthority(first, second) {
 export function completeRetrievalSatisfied(attempt) {
   if (attempt.captureIntegrity !== 'ok' || attempt.executionStatus !== 'ok' || attempt.completeness !== 'complete') return false;
   if (attempt.signal !== null) return false;
+  // P01 defense-in-depth: a marked unrepresentable observation can never
+  // satisfy complete retrieval, regardless of other evidence dimensions.
+  if (attempt.malformedSignalObserved === true) return false;
   if (attempt.exitStatus !== 0 && attempt.exitStatus !== 1) return false;
   if (attempt.shapeFamily === 'unknown') return false;
   if (attempt.populationEnumerated !== true) return false;
