@@ -36,6 +36,9 @@ test('C1/A01: exhaustive cross-product matrix — every status × signal cell ha
     [undefined, 'SIG-1', 'missing-status'],
     // status malformed × signal classes (null status never malformed — A01)
     [-1, null, 'malformed-status'],
+    [-1, undefined, 'malformed-status'],
+    [-1, 'SIG-1', 'malformed-status'],
+    [-1, 'SIGKILL', 'malformed-status'],
     [0.5, null, 'malformed-status'],
     [NaN, null, 'malformed-status'],
     [Infinity, null, 'malformed-status'],
@@ -73,6 +76,52 @@ test('C1/A01: exhaustive cross-product matrix — every status × signal cell ha
     const outcome = classifyProcessOutcome(status, signal);
     assert.equal(outcome.conclusion, expected, `cell status=${String(status)} signal=${String(signal)}`);
   }
+});
+
+test('C1/F02: complete 16-combination class matrix — explicit statusClass, signalClass, conclusion and successful', () => {
+  // One representative input per (statusClass × signalClass) cell. All four
+  // expected fields are stated independently of the implementation.
+  /** @type {Array<[unknown, unknown, import('../src/providers/execution-outcome.mjs').ObservationClass, import('../src/providers/execution-outcome.mjs').ObservationClass, ProcessConclusion, boolean]>} */
+  const cells = [
+    // status missing
+    [undefined, undefined, 'missing', 'missing', 'missing-status', false],
+    [undefined, null, 'missing', 'null', 'missing-status', false],
+    [undefined, 'SIG-1', 'missing', 'malformed', 'missing-status', false],
+    [undefined, 'SIGKILL', 'missing', 'valid', 'missing-status', false],
+    // status malformed
+    [NaN, undefined, 'malformed', 'missing', 'malformed-status', false],
+    [NaN, null, 'malformed', 'null', 'malformed-status', false],
+    [NaN, 'SIG-1', 'malformed', 'malformed', 'malformed-status', false],
+    [NaN, 'SIGKILL', 'malformed', 'valid', 'malformed-status', false],
+    // status null
+    [null, undefined, 'null', 'missing', 'missing-outcome-evidence', false],
+    [null, null, 'null', 'null', 'missing-outcome-evidence', false],
+    [null, 'SIG-1', 'null', 'malformed', 'malformed-signal', false],
+    [null, 'SIGKILL', 'null', 'valid', 'signal-terminated', false],
+    // status valid (0 / 1)
+    [0, undefined, 'valid', 'missing', 'missing-signal-observation', false],
+    [0, null, 'valid', 'null', 'zero-exit', true],
+    [1, 'SIG-1', 'valid', 'malformed', 'malformed-signal', false],
+    [1, 'SIGKILL', 'valid', 'valid', 'contradictory-outcome', false],
+  ];
+  for (const [status, signal, expectedStatusClass, expectedSignalClass, expectedConclusion, expectedSuccessful] of cells) {
+    const outcome = classifyProcessOutcome(status, signal);
+    assert.equal(outcome.statusClass, expectedStatusClass, `statusClass for status=${String(status)} signal=${String(signal)}`);
+    assert.equal(outcome.signalClass, expectedSignalClass, `signalClass for status=${String(status)} signal=${String(signal)}`);
+    assert.equal(outcome.conclusion, expectedConclusion, `conclusion for status=${String(status)} signal=${String(signal)}`);
+    assert.equal(outcome.successful, expectedSuccessful, `successful for status=${String(status)} signal=${String(signal)}`);
+  }
+});
+
+test('C1/F02: simultaneous malformed observations — neither malformed value is echoed', () => {
+  const outcome = classifyProcessOutcome(-1, 'SIG-1');
+  assert.equal(outcome.statusClass, 'malformed');
+  assert.equal(outcome.signalClass, 'malformed');
+  assert.equal(outcome.conclusion, 'malformed-status');
+  assert.equal(outcome.successful, false);
+  assert.equal(outcome.status, null, 'malformed status never echoed');
+  assert.equal(outcome.signal, null, 'malformed signal never echoed');
+  assert.ok(!outcome.reason.includes('-1'), 'reason carries no raw value');
 });
 
 test('C1/A01: successful is true ONLY for zero-exit — no invalid or contradictory observation succeeds', () => {
@@ -207,4 +256,37 @@ test('C1/C2-R06: retained + excluded partition reconciles BEFORE normalization a
   assert.equal(retainedExcludedPartitionReconciled({ validApplication: null, retained: 6, excluded: 1 }), false, 'unknown valid population refuses reconciliation');
   assert.equal(retainedExcludedPartitionReconciled({ validApplication: 7, retained: null, excluded: 1 }), false);
   assert.equal(retainedExcludedPartitionReconciled({ validApplication: 7, retained: 6, excluded: null }), false);
+});
+
+test('C1/F01: numerically invalid components refuse reconciliation — no coercion, rounding, clamping or defaulting', () => {
+  // Values that would reconcile under equality-only arithmetic but must be
+  // refused on the numeric domain (C1-F01).
+  assert.equal(admissionPartitionReconciled({ raw: 0, validApplication: -1, tooling: 1, malformed: 0 }), false, 'negative component with matching arithmetic');
+  assert.equal(admissionPartitionReconciled({ raw: 1, validApplication: 0.5, tooling: 0.5, malformed: 0 }), false, 'fractional components with matching arithmetic');
+  assert.equal(admissionPartitionReconciled({ raw: 1, validApplication: NaN, tooling: 1, malformed: 0 }), false, 'NaN component');
+  assert.equal(admissionPartitionReconciled({ raw: 1, validApplication: Infinity, tooling: 1, malformed: 0 }), false, 'positive Infinity');
+  assert.equal(admissionPartitionReconciled({ raw: 1, validApplication: -Infinity, tooling: 1, malformed: 0 }), false, 'negative Infinity');
+  assert.equal(admissionPartitionReconciled({ raw: 2 ** 53, validApplication: 2 ** 53, tooling: 0, malformed: 0 }), false, 'unsafe integers');
+  assert.equal(admissionPartitionReconciled({ raw: '2', validApplication: 2, tooling: 0, malformed: 0 }), false, 'non-number raw is not coerced');
+  assert.equal(admissionPartitionReconciled({ raw: 2, validApplication: 2, tooling: 0, malformed: {} }), false, 'non-number malformed is not coerced');
+  assert.equal(admissionPartitionReconciled({ raw: 2, validApplication: 2, tooling: 0 }), false, 'missing component refuses reconciliation');
+  assert.equal(admissionPartitionReconciled({ raw: 2, validApplication: 2, tooling: undefined, malformed: 0 }), false, 'undefined component refuses reconciliation');
+  assert.equal(admissionPartitionReconciled({ raw: Number.MAX_SAFE_INTEGER, validApplication: Number.MAX_SAFE_INTEGER, tooling: 1, malformed: 0 }), false, 'aggregate overflow refuses reconciliation');
+
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: 0, retained: -1, excluded: 1 }), false, 'negative retained with matching arithmetic');
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: 1, retained: 0.5, excluded: 0.5 }), false, 'fractional with matching arithmetic');
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: 1, retained: NaN, excluded: 1 }), false);
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: 1, retained: Infinity, excluded: 1 }), false);
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: 2 ** 53, retained: 2 ** 53, excluded: 0 }), false);
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: 2, retained: '2', excluded: 0 }), false);
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: 2, retained: 2 }), false, 'missing excluded refuses reconciliation');
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: 2, retained: undefined, excluded: 0 }), false);
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: Number.MAX_SAFE_INTEGER, retained: Number.MAX_SAFE_INTEGER, excluded: 1 }), false, 'aggregate overflow');
+});
+
+test('C1/F01: valid safe-integer boundary populations reconcile', () => {
+  assert.equal(admissionPartitionReconciled({ raw: Number.MAX_SAFE_INTEGER, validApplication: Number.MAX_SAFE_INTEGER, tooling: 0, malformed: 0 }), true);
+  assert.equal(admissionPartitionReconciled({ raw: 0, validApplication: 0, tooling: 0, malformed: 0 }), true, 'empty population');
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: Number.MAX_SAFE_INTEGER, retained: Number.MAX_SAFE_INTEGER, excluded: 0 }), true);
+  assert.equal(retainedExcludedPartitionReconciled({ validApplication: 0, retained: 0, excluded: 0 }), true, 'empty population');
 });

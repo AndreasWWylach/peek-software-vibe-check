@@ -149,39 +149,78 @@ export function classifyProcessOutcome(status, signal) {
 }
 
 /**
- * Accounting partition invariants (C2-R06, C1 foundation).
+ * Numeric-domain guard for accounting components (C1-F01): a component is
+ * countable only as a safe nonnegative integer. Null, missing, negative,
+ * fractional, NaN, Infinity and unsafe integers all refuse reconciliation —
+ * no coercion, rounding, clamping or defaulting to zero.
+ * @param {unknown} value
+ * @returns {value is number}
+ */
+export function isSafeNonNegativeInteger(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Accounting partition invariants (C2-R06, C1 foundation). Components arrive
+ * UNVALIDATED (`unknown`): null/undefined = unknown/missing, anything not a
+ * safe nonnegative integer refuses reconciliation (C1-F01).
  * @typedef {Object} PopulationPartition
- * @property {number | null} raw — raw enumerated entries (null = unknown).
- * @property {number | null} validApplication — admitted application observations.
- * @property {number | null} tooling — admitted tooling diagnostics.
- * @property {number | null} malformed — unparseable entries counted before coercion.
+ * @property {unknown} [raw] - raw enumerated entries.
+ * @property {unknown} [validApplication] - admitted application observations.
+ * @property {unknown} [tooling] - admitted tooling diagnostics.
+ * @property {unknown} [malformed] - unparseable entries counted before coercion.
  */
 
 /**
  * Is the admission partition fully enumerable and reconciled?
  * raw === validApplication + tooling + malformed — every raw entry accounted
- * for through exactly one mutually exclusive category. A null component means
- * the population is NOT fully enumerable: reconciliation is refused (false),
- * never defaulted to zero and never treated as success.
+ * for through exactly one mutually exclusive category.
+ *
+ * C1-F01: every component must be a safe nonnegative integer BEFORE any
+ * arithmetic; null/missing/malformed components refuse reconciliation
+ * (never defaulted to zero, never coerced), and the aggregate arithmetic
+ * must remain within the safe-integer domain. Reconciliation establishes
+ * NUMERICAL CONSISTENCY ONLY — individual-entry admission and the mutually
+ * exclusive classification of entries remain provider-specific obligations.
  * @param {PopulationPartition} partition
  * @returns {boolean}
  */
 export function admissionPartitionReconciled(partition) {
   const { raw, validApplication, tooling, malformed } = partition;
-  if (raw === null || validApplication === null || tooling === null || malformed === null) return false;
-  return raw === validApplication + tooling + malformed;
+  if (
+    !isSafeNonNegativeInteger(raw) ||
+    !isSafeNonNegativeInteger(validApplication) ||
+    !isSafeNonNegativeInteger(tooling) ||
+    !isSafeNonNegativeInteger(malformed)
+  ) {
+    return false;
+  }
+  const accounted = validApplication + tooling + malformed;
+  if (!Number.isSafeInteger(accounted)) return false;
+  return raw === accounted;
 }
 
 /**
  * Is the downstream partition of valid application observations reconciled
  * BEFORE normalization and deduplication?
- * validApplication === retained + excluded. Unknown components refuse
- * reconciliation (false) — unknown populations remain unknown.
- * @param {{ validApplication: number | null; retained: number | null; excluded: number | null }} partition
+ * validApplication === retained + excluded.
+ *
+ * C1-F01: the same safe-nonnegative-integer domain applies — unknown,
+ * missing and numerically invalid components refuse reconciliation, and the
+ * aggregate must remain within the safe-integer domain.
+ * @param {{ validApplication?: unknown; retained?: unknown; excluded?: unknown }} partition
  * @returns {boolean}
  */
 export function retainedExcludedPartitionReconciled(partition) {
   const { validApplication, retained, excluded } = partition;
-  if (validApplication === null || retained === null || excluded === null) return false;
-  return validApplication === retained + excluded;
+  if (
+    !isSafeNonNegativeInteger(validApplication) ||
+    !isSafeNonNegativeInteger(retained) ||
+    !isSafeNonNegativeInteger(excluded)
+  ) {
+    return false;
+  }
+  const accounted = retained + excluded;
+  if (!Number.isSafeInteger(accounted)) return false;
+  return validApplication === accounted;
 }
