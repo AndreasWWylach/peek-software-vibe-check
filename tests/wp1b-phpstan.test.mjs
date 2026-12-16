@@ -16,14 +16,20 @@ import {
   PHPSTAN_RETRY_MIN_BUDGET_MS,
   classifyAttemptIntegrity,
   classifySemanticContext,
+  completeRetrievalSatisfied,
   computeExecutedIdentity,
   decidePopulation,
   deriveEffectiveIdentity,
+  deriveProviderOutcome,
+  familyOfVersion,
+  initialRetryEligible,
   makeExecutionEvidence,
   parsePhpstanRun,
   planPhpstanRetry,
   replacementAuthority,
+  replacementAuthoritySatisfied,
   sanitizePhpstanVersion,
+  SUPPORTED_SIGNALS,
 } from '../src/providers/phpstan.mjs';
 
 /** @typedef {import('../src/assessment.mjs').ExecutionEvidence} ExecutionEvidence */
@@ -164,7 +170,7 @@ test('E01: arbitrary output cannot enter persisted evidence through string-value
         ],
         populationSelection: { attempt: null, reason: 'no-valid-evidence' },
       }),
-    /bounded supported signal label/,
+    /supported process-lifecycle signal vocabulary/,
   );
   // launcher path must be bounded
   assert.throws(
@@ -289,18 +295,13 @@ test('E02/E03: population selection references reality', () => {
 // B02 — effective identity: evidence vs conclusions
 // ---------------------------------------------------------------------------
 
-test('B02/F01: identity requires POSITIVE execution evidence — launcher attributes never stand in', () => {
+test('B02/R06: identity is NEVER established from launcher/probe/shape agreement — unresolved triple', () => {
   const executed = computeExecutedIdentity(
     { path: '/usr/local/bin/phpstan', provenance: 'path' },
     { version: '2.3.1', status: 'ok' },
     { family: 'classic-2.3', discriminator: 'files-map' },
-    false, // the provider has no positive execution-specific evidence
   );
-  assert.deepEqual(
-    executed,
-    { version: null, provenance: 'unknown', unresolved: { version: true, provenance: true } },
-    'absence of a delegation signal is neutral — identity stays unresolved',
-  );
+  assert.deepEqual(executed, { version: null, provenance: 'unknown', unresolved: { version: true, provenance: true } });
   const triple = deriveEffectiveIdentity(
     makeExecutionEvidence({
       launcher: { path: '/usr/local/bin/phpstan', provenance: 'path' },
@@ -314,63 +315,31 @@ test('B02/F01: identity requires POSITIVE execution evidence — launcher attrib
   assert.deepEqual(triple, { binary: null, version: null, provenance: 'unknown' }, 'unresolved identity yields no effective triple');
 });
 
-test('B02/F01: consistent POSITIVE evidence establishes path provenance', () => {
-  const executed = computeExecutedIdentity(
-    { path: '/usr/local/bin/phpstan', provenance: 'path' },
-    { version: '2.3.1', status: 'ok' },
-    { family: 'classic-2.3', discriminator: 'files-map' },
-    true,
-  );
-  assert.deepEqual(executed, { version: '2.3.1', provenance: 'path', unresolved: { version: false, provenance: false } });
-  const triple = deriveEffectiveIdentity(VALID_EVIDENCE());
-  assert.deepEqual(triple, { binary: '/usr/local/bin/phpstan', version: '2.3.1', provenance: 'path' });
-});
-
-test('B02/F01: unsupported version families stay unknown even with positive evidence', () => {
-  const executed = computeExecutedIdentity(
-    { path: '/usr/local/bin/phpstan', provenance: 'path' },
-    { version: '2.5.0', status: 'ok' },
-    { family: 'classic-2.3', discriminator: 'files-map' },
-    true,
-  );
-  assert.deepEqual(executed, { version: null, provenance: 'unknown', unresolved: { version: true, provenance: true } });
-});
-
-test('B02: contradictory launcher/output-family evidence never verifies', () => {
-  const executed = computeExecutedIdentity(
-    { path: '/usr/local/bin/phpstan', provenance: 'path' },
-    { version: '2.3.1', status: 'ok' },
-    { family: '2.4-json', discriminator: 'error-details-field' },
-    true,
-  );
-  assert.equal(executed.provenance, 'unknown');
+test('B02/R06: launcher/probe/shape remain preserved evidence components, never stand-ins', () => {
   const evidence = makeExecutionEvidence({
     launcher: { path: '/usr/local/bin/phpstan', provenance: 'path' },
     launcherVersionProbe: { version: '2.3.1', status: 'ok' },
-    outputShape: { family: '2.4-json', discriminator: 'error-details-field' },
-    executedIdentity: executed,
+    outputShape: { family: 'classic-2.3', discriminator: 'files-map' },
+    executedIdentity: { version: null, provenance: 'unknown', unresolved: { version: true, provenance: true } },
     attempts: VALID_EVIDENCE().attempts,
     populationSelection: { attempt: 1, reason: 'initial-retained' },
   });
-  const triple = deriveEffectiveIdentity(evidence);
-  assert.deepEqual(triple, { binary: null, version: null, provenance: 'unknown' }, 'launcher attributes never substitute for unresolved identity');
+  assert.equal(evidence.launcher?.path, '/usr/local/bin/phpstan');
+  assert.equal(evidence.launcherVersionProbe?.version, '2.3.1');
+  assert.equal(evidence.outputShape?.family, 'classic-2.3');
+  assert.deepEqual(deriveEffectiveIdentity(evidence), { binary: null, version: null, provenance: 'unknown' });
 });
 
-test('B02: recognizable output family alone (no version/provenance) never verifies', () => {
-  const executed = computeExecutedIdentity(null, { version: null, status: 'failed' }, { family: 'classic-2.3', discriminator: 'files-map' }, true);
-  assert.equal(executed.provenance, 'unknown');
-  assert.equal(executed.unresolved.version, true);
-  const triple = deriveEffectiveIdentity(
-    makeExecutionEvidence({
-      launcher: null,
-      launcherVersionProbe: { version: null, status: 'failed' },
-      outputShape: { family: 'classic-2.3', discriminator: 'files-map' },
-      executedIdentity: executed,
-      attempts: VALID_EVIDENCE().attempts,
-      populationSelection: { attempt: 1, reason: 'initial-retained' },
-    }),
-  );
-  assert.deepEqual(triple, { binary: null, version: null, provenance: 'unknown' });
+test('R06: familyOfVersion — exact minor-version boundaries, never prefix bucketing', () => {
+  assert.equal(familyOfVersion('2.3'), 'classic-2.3');
+  assert.equal(familyOfVersion('2.3.1'), 'classic-2.3');
+  assert.equal(familyOfVersion('2.3.10'), 'classic-2.3', '2.3.10 is the 2.3 minor family');
+  assert.equal(familyOfVersion('2.30.1'), null, '2.30.x must NOT match 2.3.x');
+  assert.equal(familyOfVersion('2.4'), '2.4-json');
+  assert.equal(familyOfVersion('2.4.0'), '2.4-json');
+  assert.equal(familyOfVersion('2.40.0'), null, '2.40.x must NOT match 2.4.x');
+  assert.equal(familyOfVersion('2.5.0'), null);
+  assert.equal(familyOfVersion('3.0.0'), null);
 });
 
 // ---------------------------------------------------------------------------
@@ -721,7 +690,7 @@ test('C04/D04: the evidence constructor enforces the selection table including a
         attempts: [good, { ...good, attempt: 2, completeness: 'partial' }],
         populationSelection: { attempt: 2, reason: 'retry-accepted' },
       }),
-    /successful, complete second attempt/,
+    /satisfying replacement authority/,
   );
   assert.throws(
     () =>
@@ -733,7 +702,7 @@ test('C04/D04: the evidence constructor enforces the selection table including a
         attempts: [good, { ...good, attempt: 2, exitStatus: 2 }],
         populationSelection: { attempt: 2, reason: 'retry-accepted' },
       }),
-    /contract-conform exit status/,
+    /contract-conform exit/,
   );
 });
 
@@ -795,7 +764,9 @@ test('C06: enumerated accounting must reconcile; D03 lets reported/tool-error co
       }),
     /does not reconcile/,
   );
-  // D03: enumeration failure does NOT force every accounting field to null.
+  // D03: enumeration failure does NOT force every accounting field to null —
+  // the reconciliation quantities are null, while independently known
+  // reportedDiagnostics and toolErrors survive. A LEGITIMATE partial state.
   const partial = makeExecutionEvidence({
     launcher: null,
     launcherVersionProbe: null,
@@ -804,6 +775,8 @@ test('C06: enumerated accounting must reconcile; D03 lets reported/tool-error co
     attempts: [
       {
         ...attempts[0],
+        completeness: 'partial',
+        executionStatus: 'tool-error',
         populationEnumerated: false,
         rawDiagnostics: null,
         retainedDiagnostics: null,
@@ -818,6 +791,23 @@ test('C06: enumerated accounting must reconcile; D03 lets reported/tool-error co
   assert.equal(partial.attempts[0].reportedDiagnostics, 12);
   assert.equal(partial.attempts[0].toolErrors, 2);
   assert.equal(partial.attempts[0].rawDiagnostics, null);
+  assert.equal(partial.attempts[0].completeness, 'partial');
+});
+
+test('C06/D03: non-enumerated populations cannot carry purported reconciliation totals', () => {
+  const attempts = VALID_EVIDENCE().attempts;
+  assert.throws(
+    () =>
+      makeExecutionEvidence({
+        launcher: null,
+        launcherVersionProbe: null,
+        outputShape: null,
+        executedIdentity: null,
+        attempts: [{ ...attempts[0], populationEnumerated: false, completeness: 'partial', executionStatus: 'tool-error' }],
+        populationSelection: { attempt: 1, reason: 'initial-retained' },
+      }),
+    /must be null when the population is not enumerated/,
+  );
 });
 
 test('D02: malformed entries inside enumerable arrays are counted, never fatal; non-enumerable containers stay unflagged', () => {
@@ -839,6 +829,365 @@ test('D02: malformed entries inside enumerable arrays are counted, never fatal; 
 });
 
 // ---------------------------------------------------------------------------
+// R02/E01/E06 — authoritative-conclusion constructor invariants
+// ---------------------------------------------------------------------------
+
+/** A complete-conformant attempt record (passes completeRetrievalSatisfied). */
+const COMPLETE_ATTEMPT = () => VALID_EVIDENCE().attempts[0];
+
+test('E01: completeRetrievalSatisfied — the shared predicate for complete retrieval', () => {
+  const attempt = COMPLETE_ATTEMPT();
+  assert.equal(completeRetrievalSatisfied(attempt), true);
+  // reported/raw equality is REQUIRED (E01)
+  assert.equal(completeRetrievalSatisfied({ ...attempt, reportedDiagnostics: 2 }), false);
+  // raw-population reconciliation is REQUIRED
+  assert.equal(completeRetrievalSatisfied({ ...attempt, rawDiagnostics: 2 }), false);
+  // measured-zero tool errors are REQUIRED — null is never a zero
+  assert.equal(completeRetrievalSatisfied({ ...attempt, toolErrors: null }), false);
+  // zero malformed entries REQUIRED
+  assert.equal(completeRetrievalSatisfied({ ...attempt, malformedDiagnostics: 1, retainedDiagnostics: 0, rawDiagnostics: 1 }), false);
+  // contract-conform exit evidence REQUIRED
+  assert.equal(completeRetrievalSatisfied({ ...attempt, exitStatus: null }), false);
+  assert.equal(completeRetrievalSatisfied({ ...attempt, exitStatus: 0 }), false, 'exit 0 with a non-empty population');
+  assert.equal(completeRetrievalSatisfied({ ...attempt, signal: 'SIGKILL' }), false);
+  assert.equal(completeRetrievalSatisfied({ ...attempt, shapeFamily: 'unknown' }), false);
+  assert.equal(completeRetrievalSatisfied({ ...attempt, captureIntegrity: 'timeout' }), false);
+});
+
+test('R02: contradictory complete states are rejected — the constructor validates the authoritative conclusion', () => {
+  /** @param {Partial<import('../src/assessment.mjs').ExecutionAttemptEvidence>} over */
+  const mk = (over) =>
+    makeExecutionEvidence({
+      launcher: null,
+      launcherVersionProbe: null,
+      outputShape: null,
+      executedIdentity: null,
+      attempts: [{ ...COMPLETE_ATTEMPT(), ...over }],
+      populationSelection: { attempt: 1, reason: 'initial-retained' },
+    });
+  assert.throws(() => mk({ populationEnumerated: false, completeness: 'complete', rawDiagnostics: null, retainedDiagnostics: null, excludedDiagnostics: null, malformedDiagnostics: null }), /complete retrieval requires/);
+  assert.throws(() => mk({ reportedDiagnostics: null }), /complete retrieval requires/);
+  assert.throws(() => mk({ malformedDiagnostics: 1, retainedDiagnostics: 0, rawDiagnostics: 1 }), /complete retrieval requires/);
+  assert.throws(() => mk({ toolErrors: null }), /complete retrieval requires/);
+  assert.throws(() => mk({ signal: 'SIGKILL' }), /complete retrieval requires/);
+  assert.throws(() => mk({ exitStatus: 0 }), /complete retrieval requires/, 'exit 0 with a non-empty population');
+  assert.throws(() => mk({ shapeFamily: 'unknown' }), /complete retrieval requires/);
+  // failed capture cannot establish ANY diagnostic-retrieval conclusion
+  assert.throws(() => mk({ captureIntegrity: 'timeout', executionStatus: 'analyzer-failure', completeness: 'partial' }), /failed capture cannot establish/);
+  // asserted provenance requires a RESOLVED flag (both directions)
+  assert.throws(
+    () =>
+      makeExecutionEvidence({
+        launcher: null,
+        launcherVersionProbe: null,
+        outputShape: null,
+        executedIdentity: { version: '2.3.1', provenance: 'path', unresolved: { version: false, provenance: true } },
+        attempts: [COMPLETE_ATTEMPT()],
+        populationSelection: { attempt: 1, reason: 'initial-retained' },
+      }),
+    /asserts a provenance value while flagging it unresolved/,
+  );
+});
+
+test('E06: a second attempt requires a legitimately truncated successful first attempt', () => {
+  /** @type {import('../src/assessment.mjs').ExecutionAttemptEvidence} */
+  const good = /** @type {any} */ (COMPLETE_ATTEMPT());
+  /** @type {import('../src/assessment.mjs').ExecutionAttemptEvidence} */
+  const truncated = /** @type {any} */ ({ ...good, completeness: 'truncated' });
+  assert.throws(
+    () =>
+      makeExecutionEvidence({
+        launcher: null,
+        launcherVersionProbe: null,
+        outputShape: null,
+        executedIdentity: null,
+        attempts: [good, { ...good, attempt: 2 }],
+        populationSelection: { attempt: 2, reason: 'retry-accepted' },
+      }),
+    /second attempt requires a first attempt that was a legitimately truncated successful execution/,
+  );
+  // legitimately truncated first attempt + satisfying second = accepted
+  const evidence = makeExecutionEvidence({
+    launcher: null,
+    launcherVersionProbe: null,
+    outputShape: null,
+    executedIdentity: null,
+    attempts: [truncated, { ...good, attempt: 2 }],
+    populationSelection: { attempt: 2, reason: 'retry-accepted' },
+  });
+  assert.equal(replacementAuthoritySatisfied('classic-2.3', evidence.attempts[1]), true);
+});
+
+test('E06: retry-rejected requires a second attempt that does NOT satisfy replacement authority', () => {
+  /** @type {import('../src/assessment.mjs').ExecutionAttemptEvidence} */
+  const good = /** @type {any} */ (COMPLETE_ATTEMPT());
+  /** @type {import('../src/assessment.mjs').ExecutionAttemptEvidence} */
+  const truncated = /** @type {any} */ ({ ...good, completeness: 'truncated' });
+  assert.throws(
+    () =>
+      makeExecutionEvidence({
+        launcher: null,
+        launcherVersionProbe: null,
+        outputShape: null,
+        executedIdentity: null,
+        attempts: [truncated, { ...good, attempt: 2 }],
+        populationSelection: { attempt: 1, reason: 'retry-rejected' },
+      }),
+    /does not satisfy replacement authority/,
+  );
+  // a genuinely failed second attempt makes retry-rejected consistent
+  makeExecutionEvidence({
+    launcher: null,
+    launcherVersionProbe: null,
+    outputShape: null,
+    executedIdentity: null,
+    attempts: [truncated, { ...good, attempt: 2, completeness: 'partial' }],
+    populationSelection: { attempt: 1, reason: 'retry-rejected' },
+  });
+});
+
+test('E06/R08: initialRetryEligible — legitimate truncation only, never a general analyzer-failure retry', () => {
+  const truncatedParsed = parsePhpstanRun(
+    JSON.stringify({
+      tool: 'phpstan',
+      result: 'failed',
+      errors: 819,
+      truncated: true,
+      error_details: { '/repo/a.php': [{ message: 'x', line: 1, identifier: 'method.notFound' }] },
+    }),
+    '/repo',
+  );
+  const ok = classifyAttemptIntegrity({ captureOutcome: { outcome: 'captured' }, exitStatus: 1, signal: null, parsed: truncatedParsed });
+  assert.equal(initialRetryEligible(ok, 1, null, truncatedParsed), true);
+  // signal-terminated initial execution carrying truncated JSON is NOT eligible
+  const killed = classifyAttemptIntegrity({ captureOutcome: { outcome: 'captured' }, exitStatus: null, signal: 'SIGKILL', parsed: truncatedParsed });
+  assert.equal(initialRetryEligible(killed, null, 'SIGKILL', truncatedParsed), false);
+  // contract-violating exit is NOT eligible
+  assert.equal(initialRetryEligible(ok, 2, null, truncatedParsed), false);
+  // no truncation marker — never eligible
+  assert.equal(initialRetryEligible(ok, 1, null, completeParsed()), false);
+  // failed capture — never eligible
+  const failed = classifyAttemptIntegrity({ captureOutcome: { outcome: 'failed', captureIntegrity: 'timeout' }, exitStatus: null, signal: null, parsed: null });
+  assert.equal(initialRetryEligible(failed, null, null, truncatedParsed), false);
+});
+
+test('E01/E03: deriveProviderOutcome — status and completeness from the authoritative conclusion', () => {
+  const complete = /** @type {ReturnType<typeof classifyAttemptIntegrity>} */ ({ captureIntegrity: 'ok', executionStatus: 'ok', completeness: 'complete', reason: null });
+  const partial = /** @type {ReturnType<typeof classifyAttemptIntegrity>} */ ({ captureIntegrity: 'ok', executionStatus: 'ok', completeness: 'partial', reason: null });
+  const unknown = /** @type {ReturnType<typeof classifyAttemptIntegrity>} */ ({ captureIntegrity: 'ok', executionStatus: 'analyzer-failure', completeness: 'unknown', reason: null });
+
+  // clean complete with no open limitations reaches the registry default (null)
+  assert.deepEqual(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', limitations: [] }), {
+    status: null,
+    completeness: 'complete',
+  });
+  // partial/truncated/unknown NEVER establish completed provider status
+  assert.equal(deriveProviderOutcome({ conclusion: partial, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', limitations: [] }).status, 'partially-completed');
+  const unknownLimitations = /** @type {string[]} */ ([]);
+  assert.equal(deriveProviderOutcome({ conclusion: unknown, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', limitations: unknownLimitations }).status, 'partially-completed');
+  assert.ok(unknownLimitations.some((l) => /completeness not established/.test(l)), 'unknown completeness is disclosed');
+  // E03: complete diagnostic retrieval does NOT establish semantic context
+  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: true, semanticContext: 'unknown', limitations: ['semantic context unknown: …'] }).status, 'partially-completed');
+  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: true, semanticContext: 'incomplete', limitations: [] }).status, 'partially-completed');
+  // no framework markers ⇒ semantic context is not claimed and does not block completion
+  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', limitations: [] }).status, null);
+  // any open limitation blocks the completed default
+  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', limitations: ['x'] }).status, 'partially-completed');
+});
+
+// ---------------------------------------------------------------------------
+// R05 — supported signal vocabulary
+// ---------------------------------------------------------------------------
+
+test('R05: signal vocabulary — every supported lifecycle signal accepted, invented ones rejected', () => {
+  for (const signal of SUPPORTED_SIGNALS) {
+    const evidence = makeExecutionEvidence({
+      launcher: null,
+      launcherVersionProbe: null,
+      outputShape: null,
+      executedIdentity: null,
+      attempts: [{ ...COMPLETE_ATTEMPT(), signal, exitStatus: null, executionStatus: 'analyzer-failure', completeness: 'unknown' }],
+      populationSelection: { attempt: 1, reason: 'initial-retained' },
+    });
+    assert.equal(evidence.attempts[0].signal, signal);
+  }
+  for (const signal of ['SIGFAKE', 'SIG-1', 'SIG' + 'X'.repeat(40)]) {
+    assert.throws(
+      () =>
+        makeExecutionEvidence({
+          launcher: null,
+          launcherVersionProbe: null,
+          outputShape: null,
+          executedIdentity: null,
+          attempts: [{ ...COMPLETE_ATTEMPT(), signal, exitStatus: null, executionStatus: 'analyzer-failure', completeness: 'unknown' }],
+          populationSelection: { attempt: 1, reason: 'initial-retained' },
+        }),
+      /supported process-lifecycle signal vocabulary/,
+      `invented signal ${signal} must be rejected`,
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R07/R09/E04 — structural admission and consumed-field validation
+// ---------------------------------------------------------------------------
+
+test('R07-1: classic missing the tool-error channel is NEVER complete', () => {
+  const parsed = parsePhpstanRun(JSON.stringify({ totals: { errors: 0, file_errors: 0 }, files: {} }), '/repo');
+  assert.equal(parsed.toolErrors, null);
+  assert.equal(parsed.completeness, 'unknown');
+  assert.match(parsed.completenessReason ?? '', /tool-error channel not observed/);
+});
+
+test('R07-2/3: 2.4 details without result or with an unsupported result — valid entries preserved, no completeness', () => {
+  const missing = parsePhpstanRun(
+    JSON.stringify({ errors: 2, error_details: { '/repo/a.php': [{ message: 'x', line: 1, identifier: 'method.notFound' }] } }),
+    '/repo',
+  );
+  assert.equal(missing.ok, false);
+  assert.match(missing.reason, /without the required result field/);
+  assert.equal(missing.completeness, 'unknown');
+  assert.equal(missing.findings.length, 1, 'independently valid entries preserved');
+
+  const unsupported = parsePhpstanRun(
+    JSON.stringify({ result: 'ok', errors: 1, error_details: { '/repo/a.php': [{ message: 'x', line: 1, identifier: 'method.notFound' }] } }),
+    '/repo',
+  );
+  assert.equal(unsupported.ok, false);
+  assert.match(unsupported.reason, /contradictory 2.4 output/);
+  assert.equal(unsupported.findings.length, 1);
+});
+
+test('R07-4/5: passed with error_details (even null) or a truncation field never establishes completeness', () => {
+  const nullDetails = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'passed', errors: 0, error_details: null }), '/repo');
+  assert.equal(nullDetails.ok, false, 'evidence-insufficient combination — uncertainty preserved (E04)');
+  assert.equal(nullDetails.completeness, 'unknown');
+
+  const truncation = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'passed', errors: 0, truncated: 'yes' }), '/repo');
+  assert.equal(truncation.ok, false);
+  assert.equal(truncation.completeness, 'unknown');
+
+  const truncationTrue = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'passed', errors: 0, truncated: true }), '/repo');
+  assert.equal(truncationTrue.ok, false);
+  assert.equal(truncationTrue.completeness, 'unknown');
+});
+
+test('R07-6/7: cross-shape discriminators in classic output are contradictions with preserved evidence', () => {
+  const withDetails = parsePhpstanRun(
+    JSON.stringify({
+      totals: { errors: 1, file_errors: 1 },
+      files: { '/repo/a.php': { errors: 1, messages: [{ message: 'x', line: 1, identifier: 'method.notFound' }] } },
+      errors: [],
+      error_details: {},
+    }),
+    '/repo',
+  );
+  assert.equal(withDetails.ok, false);
+  assert.match(withDetails.reason, /contradictory classic output/);
+  assert.equal(withDetails.findings.length, 1, 'independently valid evidence preserved');
+
+  const withTruncation = parsePhpstanRun(
+    JSON.stringify({
+      totals: { errors: 1, file_errors: 1 },
+      files: { '/repo/a.php': { errors: 1, messages: [{ message: 'x', line: 1, identifier: 'method.notFound' }] } },
+      errors: [],
+      truncated: 'yes',
+    }),
+    '/repo',
+  );
+  assert.equal(withTruncation.ok, false);
+  assert.match(withTruncation.reason, /contradictory classic output/);
+  assert.equal(withTruncation.findings.length, 1);
+});
+
+test('R09: consumed diagnostic fields are validated BEFORE coercion — malformed counted, never coerced', () => {
+  // numeric identifier is malformed (never String()-coerced into an identifier)
+  const numericId = parsePhpstanRun(
+    JSON.stringify({
+      totals: { errors: 1, file_errors: 1 },
+      files: { '/repo/a.php': { errors: 1, messages: [{ message: 'Undefined method Foo::bar().', line: 3, identifier: 42 }] } },
+      errors: [],
+    }),
+    '/repo',
+  );
+  assert.equal(numericId.rawDiagnostics, 1);
+  assert.equal(numericId.malformedDiagnostics, 1, 'non-string identifier is malformed');
+  assert.equal(numericId.retainedDiagnostics, 0);
+  assert.equal(numericId.findings.length, 0, 'never coerced into a finding');
+
+  // string line is malformed (never silently dropped)
+  const stringLine = parsePhpstanRun(
+    JSON.stringify({
+      totals: { errors: 1, file_errors: 1 },
+      files: { '/repo/a.php': { errors: 1, messages: [{ message: 'Undefined method Foo::bar().', line: '3', identifier: 'method.notFound' }] } },
+      errors: [],
+    }),
+    '/repo',
+  );
+  assert.equal(stringLine.malformedDiagnostics, 1);
+  assert.equal(stringLine.findings.length, 0);
+
+  // empirically supported nullable/absent values stay VALID (E04/E05)
+  const nullable = parsePhpstanRun(
+    JSON.stringify({
+      totals: { errors: 2, file_errors: 2 },
+      files: {
+        '/repo/a.php': {
+          errors: 2,
+          messages: [
+            { message: 'Undefined method Foo::bar().', line: null, identifier: 'method.notFound', tip: 'learn more', ignorable: true },
+            { message: 'Undefined class Baz.', line: 1 }, // identifier ABSENT
+          ],
+        },
+      },
+      errors: [],
+    }),
+    '/repo',
+  );
+  assert.equal(nullable.malformedDiagnostics, 0, 'nullable line and absent identifier are legitimate');
+  assert.equal(nullable.retainedDiagnostics, 1, 'entry with a nullable line is retained');
+  assert.equal(nullable.excludedDiagnostics, 1, 'entry without an identifier and without a message-derived fallback is excluded');
+  assert.equal(nullable.findings.length, 1);
+});
+
+test('R04: constructor/schema bounds agree — safe-integer maximum, exitStatus minimum', () => {
+  const attempts = VALID_EVIDENCE().attempts;
+  // Number.MAX_SAFE_INTEGER is accepted; 2^53 is rejected (constructor).
+  makeExecutionEvidence({
+    launcher: null,
+    launcherVersionProbe: null,
+    outputShape: null,
+    executedIdentity: null,
+    attempts: [{ ...attempts[0], rawDiagnostics: Number.MAX_SAFE_INTEGER, retainedDiagnostics: Number.MAX_SAFE_INTEGER - 1, excludedDiagnostics: 1, reportedDiagnostics: Number.MAX_SAFE_INTEGER }],
+    populationSelection: { attempt: 1, reason: 'initial-retained' },
+  });
+  assert.throws(
+    () =>
+      makeExecutionEvidence({
+        launcher: null,
+        launcherVersionProbe: null,
+        outputShape: null,
+        executedIdentity: null,
+        attempts: [{ ...attempts[0], reportedDiagnostics: 2 ** 53 }],
+        populationSelection: { attempt: 1, reason: 'initial-retained' },
+      }),
+    /non-negative safe integer/,
+  );
+  assert.throws(
+    () =>
+      makeExecutionEvidence({
+        launcher: null,
+        launcherVersionProbe: null,
+        outputShape: null,
+        executedIdentity: null,
+        attempts: [{ ...attempts[0], exitStatus: -1 }],
+        populationSelection: { attempt: 1, reason: 'initial-retained' },
+      }),
+    /non-negative integer/,
+  );
+});
+
+// ---------------------------------------------------------------------------
 // MT7/MT8 — mutation-counterexample fixtures (must FAIL against the mutated behavior)
 // ---------------------------------------------------------------------------
 
@@ -847,7 +1196,6 @@ test('MT7: executed identity is never established from launcher attributes alone
     { path: '/usr/local/bin/phpstan', provenance: 'path' },
     { version: '2.3.1', status: 'ok' },
     { family: 'classic-2.3', discriminator: 'files-map' },
-    false,
   );
   assert.deepEqual(executed, { version: null, provenance: 'unknown', unresolved: { version: true, provenance: true } });
 });

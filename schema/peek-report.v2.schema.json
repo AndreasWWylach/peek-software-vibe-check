@@ -453,37 +453,65 @@
           "enum": ["ok", "timeout", "incomplete-capture", "buffer-exhausted", "spawn-failed"]
         },
         "completeness": { "enum": ["complete", "partial", "truncated", "unknown"] },
-        "exitStatus": { "type": ["integer", "null"] },
-        "signal": { "type": ["string", "null"], "maxLength": 32 },
+        "exitStatus": { "type": ["integer", "null"], "minimum": 0, "maximum": 9007199254740991 },
+        "signal": {
+          "type": ["string", "null"],
+          "maxLength": 32,
+          "enum": [
+            "SIGTERM",
+            "SIGKILL",
+            "SIGINT",
+            "SIGHUP",
+            "SIGQUIT",
+            "SIGABRT",
+            "SIGALRM",
+            "SIGUSR1",
+            "SIGUSR2",
+            "SIGPIPE",
+            "SIGXCPU",
+            "SIGXFSZ",
+            "SIGVTALRM",
+            "SIGPROF",
+            "SIGWINCH",
+            "SIGIO",
+            null
+          ]
+        },
         "budgetMs": { "type": ["integer", "null"], "minimum": 0 },
         "reportedDiagnostics": {
           "type": ["integer", "null"],
           "minimum": 0,
+          "maximum": 9007199254740991,
           "description": "Analyzer-reported diagnostic count anchor (non-negative safe integer). Null = unknown — never fabricated zero."
         },
         "rawDiagnostics": {
           "type": ["integer", "null"],
           "minimum": 0,
+          "maximum": 9007199254740991,
           "description": "Observed raw diagnostic entries before scanner filtering. Null when the population cannot be enumerated."
         },
         "retainedDiagnostics": {
           "type": ["integer", "null"],
           "minimum": 0,
+          "maximum": 9007199254740991,
           "description": "Retained valid entries after the scanner filter, BEFORE deduplication. Never downstream registry matches."
         },
         "excludedDiagnostics": {
           "type": ["integer", "null"],
           "minimum": 0,
+          "maximum": 9007199254740991,
           "description": "Intentionally excluded valid entries (scanner filter)."
         },
         "malformedDiagnostics": {
           "type": ["integer", "null"],
           "minimum": 0,
+          "maximum": 9007199254740991,
           "description": "Malformed diagnostic entries counted before any coercion. Null only when the population cannot be enumerated."
         },
         "toolErrors": {
           "type": ["integer", "null"],
           "minimum": 0,
+          "maximum": 9007199254740991,
           "description": "Tool-level errors, separately accounted — never mixed into the per-file population."
         },
         "populationEnumerated": {
