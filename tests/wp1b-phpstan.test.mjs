@@ -14,6 +14,8 @@ import { REPORT_SCHEMA_V2_PATH, normalizeForConsumers } from '../src/report-read
 import { executionRecord, normalizeExecution } from '../src/assessment.mjs';
 import {
   PHPSTAN_RETRY_MIN_BUDGET_MS,
+  SIGNAL_OBSERVATION_RE,
+  attemptRecord,
   classifyAttemptIntegrity,
   classifySemanticContext,
   completeRetrievalSatisfied,
@@ -29,7 +31,7 @@ import {
   replacementAuthority,
   replacementAuthoritySatisfied,
   sanitizePhpstanVersion,
-  SUPPORTED_SIGNALS,
+  sanitizeSignalObservation,
 } from '../src/providers/phpstan.mjs';
 
 /** @typedef {import('../src/assessment.mjs').ExecutionEvidence} ExecutionEvidence */
@@ -170,7 +172,7 @@ test('E01: arbitrary output cannot enter persisted evidence through string-value
         ],
         populationSelection: { attempt: null, reason: 'no-valid-evidence' },
       }),
-    /supported process-lifecycle signal vocabulary/,
+    /bounded signal-observation domain/,
   );
   // launcher path must be bounded
   assert.throws(
@@ -467,7 +469,7 @@ test('B04: 2.4 complete / mismatch / malformed / tool-error / passed-zero', () =
     }),
     '/repo',
   );
-  assert.equal(complete.completeness, 'complete');
+  assert.equal(complete.completeness, 'unknown', 'F05/N04 Option A: no observable tool-error channel — completeness unknown');
   assert.equal(complete.rawDiagnostics, 2);
 
   const mismatch = parsePhpstanRun(
@@ -479,7 +481,7 @@ test('B04: 2.4 complete / mismatch / malformed / tool-error / passed-zero', () =
     }),
     '/repo',
   );
-  assert.equal(mismatch.completeness, 'partial');
+  assert.equal(mismatch.completeness, 'unknown');
 
   const malformed = parsePhpstanRun(
     JSON.stringify({
@@ -499,7 +501,7 @@ test('B04: 2.4 complete / mismatch / malformed / tool-error / passed-zero', () =
   assert.equal(toolError.completeness, 'unknown');
 
   const passed = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'passed', errors: 0 }), '/repo');
-  assert.equal(passed.completeness, 'complete');
+  assert.equal(passed.completeness, 'unknown', 'F05/N04 Option A: passed output carries no observable tool-error channel');
   assert.equal(passed.rawDiagnostics, 0);
 });
 
@@ -971,47 +973,74 @@ test('E06/R08: initialRetryEligible — legitimate truncation only, never a gene
   assert.equal(initialRetryEligible(failed, null, null, truncatedParsed), false);
 });
 
-test('E01/E03: deriveProviderOutcome — status and completeness from the authoritative conclusion', () => {
+test('F02/E01/E03: deriveProviderOutcome — CONTRACT tests with synthetic complete conclusions (not empirical format verification)', () => {
   const complete = /** @type {ReturnType<typeof classifyAttemptIntegrity>} */ ({ captureIntegrity: 'ok', executionStatus: 'ok', completeness: 'complete', reason: null });
   const partial = /** @type {ReturnType<typeof classifyAttemptIntegrity>} */ ({ captureIntegrity: 'ok', executionStatus: 'ok', completeness: 'partial', reason: null });
   const unknown = /** @type {ReturnType<typeof classifyAttemptIntegrity>} */ ({ captureIntegrity: 'ok', executionStatus: 'analyzer-failure', completeness: 'unknown', reason: null });
 
-  // clean complete with no open limitations reaches the registry default (null)
-  assert.deepEqual(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', limitations: [] }), {
+  // F02-1: complete recovery with informational history and NO unresolved
+  // blocking limitations reaches completed status (registry default).
+  // Informational history is caller-appended and never passed here.
+  assert.deepEqual(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', blockingLimitations: [] }), {
     status: null,
     completeness: 'complete',
+    note: null,
   });
-  // partial/truncated/unknown NEVER establish completed provider status
-  assert.equal(deriveProviderOutcome({ conclusion: partial, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', limitations: [] }).status, 'partially-completed');
-  const unknownLimitations = /** @type {string[]} */ ([]);
-  assert.equal(deriveProviderOutcome({ conclusion: unknown, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', limitations: unknownLimitations }).status, 'partially-completed');
-  assert.ok(unknownLimitations.some((l) => /completeness not established/.test(l)), 'unknown completeness is disclosed');
-  // E03: complete diagnostic retrieval does NOT establish semantic context
-  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: true, semanticContext: 'unknown', limitations: ['semantic context unknown: …'] }).status, 'partially-completed');
-  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: true, semanticContext: 'incomplete', limitations: [] }).status, 'partially-completed');
-  // no framework markers ⇒ semantic context is not claimed and does not block completion
-  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', limitations: [] }).status, null);
-  // any open limitation blocks the completed default
-  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', limitations: ['x'] }).status, 'partially-completed');
+  // F02-2: the same complete recovery with unresolved required framework
+  // context remains partially-completed (E03).
+  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: true, semanticContext: 'unknown', blockingLimitations: [] }).status, 'partially-completed');
+  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: true, semanticContext: 'incomplete', blockingLimitations: [] }).status, 'partially-completed');
+  // F02-3: genuine unresolved blocking limitations prevent completion.
+  assert.equal(deriveProviderOutcome({ conclusion: complete, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', blockingLimitations: ['coverage gap'] }).status, 'partially-completed');
+  // partial/truncated/unknown conclusions NEVER establish completed status.
+  assert.equal(deriveProviderOutcome({ conclusion: partial, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', blockingLimitations: [] }).status, 'partially-completed');
+  const unknownOutcome = deriveProviderOutcome({ conclusion: unknown, findings: [], hasFrameworkMarkers: false, semanticContext: 'unknown', blockingLimitations: [] });
+  assert.equal(unknownOutcome.status, 'partially-completed');
+  assert.ok(unknownOutcome.note !== null && /completeness not established/.test(unknownOutcome.note), 'unknown completeness is disclosed');
 });
 
 // ---------------------------------------------------------------------------
-// R05 — supported signal vocabulary
+// F01 — signal observation domain
 // ---------------------------------------------------------------------------
 
-test('R05: signal vocabulary — every supported lifecycle signal accepted, invented ones rejected', () => {
-  for (const signal of SUPPORTED_SIGNALS) {
+/**
+ * A signal-terminated attempt (non-complete) built from the complete base.
+ * @param {string} signal
+ * @returns {import('../src/assessment.mjs').ExecutionAttemptEvidence}
+ */
+const signalAttempt = (signal) =>
+  /** @type {import('../src/assessment.mjs').ExecutionAttemptEvidence} */ (/** @type {any} */ ({ ...COMPLETE_ATTEMPT(), signal, exitStatus: null, executionStatus: 'analyzer-failure', completeness: 'partial' }));
+
+test('F01: signal observation domain — syntactic contract; SIGSEGV with valid diagnostics persists', () => {
+  const evidence = makeExecutionEvidence({
+    launcher: null,
+    launcherVersionProbe: null,
+    outputShape: null,
+    executedIdentity: null,
+    attempts: [signalAttempt('SIGSEGV')],
+    populationSelection: { attempt: 1, reason: 'initial-retained' },
+  });
+  assert.equal(evidence.attempts[0].signal, 'SIGSEGV', 'the observation is persisted verbatim — no fabricated absence');
+  assert.equal(evidence.attempts[0].executionStatus, 'analyzer-failure');
+  assert.equal(completeRetrievalSatisfied(evidence.attempts[0]), false, 'signal-terminated execution never establishes complete retrieval');
+});
+
+test('F01: syntactically conforming but unrecognized labels pass deliberately (no OS-recognition claim)', () => {
+  for (const signal of ['SIGFAKE', 'SIGSEGV', 'SIGKILL', 'SIGPWR']) {
     const evidence = makeExecutionEvidence({
       launcher: null,
       launcherVersionProbe: null,
       outputShape: null,
       executedIdentity: null,
-      attempts: [{ ...COMPLETE_ATTEMPT(), signal, exitStatus: null, executionStatus: 'analyzer-failure', completeness: 'unknown' }],
+      attempts: [signalAttempt(signal)],
       populationSelection: { attempt: 1, reason: 'initial-retained' },
     });
     assert.equal(evidence.attempts[0].signal, signal);
   }
-  for (const signal of ['SIGFAKE', 'SIG-1', 'SIG' + 'X'.repeat(40)]) {
+});
+
+test('F01: malformed and oversized observations are rejected with the fixed message', () => {
+  for (const signal of ['SIG-1', 'sigterm', 'SIG', 'SIG' + 'X'.repeat(30), 'arbitrary']) {
     assert.throws(
       () =>
         makeExecutionEvidence({
@@ -1019,13 +1048,131 @@ test('R05: signal vocabulary — every supported lifecycle signal accepted, inve
           launcherVersionProbe: null,
           outputShape: null,
           executedIdentity: null,
-          attempts: [{ ...COMPLETE_ATTEMPT(), signal, exitStatus: null, executionStatus: 'analyzer-failure', completeness: 'unknown' }],
+          attempts: [signalAttempt(signal)],
           populationSelection: { attempt: 1, reason: 'initial-retained' },
         }),
-      /supported process-lifecycle signal vocabulary/,
-      `invented signal ${signal} must be rejected`,
+      /bounded signal-observation domain/,
+      `malformed observation ${signal} must be rejected`,
     );
   }
+  // the helper bounds malformed observations safely (null + recognized=false).
+  assert.deepEqual(sanitizeSignalObservation('SIG-1'), { signal: null, recognized: false });
+  assert.deepEqual(sanitizeSignalObservation('SIGSEGV'), { signal: 'SIGSEGV', recognized: true });
+  assert.deepEqual(sanitizeSignalObservation(null), { signal: null, recognized: true });
+  assert.equal(SIGNAL_OBSERVATION_RE.test('SIGFAKE'), true, 'the contract is purely syntactic — no invented-label claim');
+});
+
+// ---------------------------------------------------------------------------
+// F04 — shared-contract closure
+// ---------------------------------------------------------------------------
+
+test('F04: equivalence battery — completeRetrievalSatisfied(attemptRecord(...)) ⟺ classified complete ∧ ok', () => {
+  /** @type {Array<{ name: string; stdout: string; exitStatus: number | null; signal?: string | null }>} */
+  const cases = [
+    { name: 'classic complete nonzero', stdout: JSON.stringify({ totals: { errors: 1, file_errors: 1 }, files: { '/repo/a.php': { errors: 1, messages: [{ message: 'Undefined method x.', line: 1, identifier: 'method.notFound' }] } }, errors: [] }), exitStatus: 1 },
+    { name: 'classic complete zero', stdout: JSON.stringify({ totals: { errors: 0, file_errors: 0 }, files: {}, errors: [] }), exitStatus: 0 },
+    { name: 'unknown tool-error accounting', stdout: JSON.stringify({ totals: { errors: 0, file_errors: 0 }, files: {} }), exitStatus: 0 },
+    { name: 'malformed population', stdout: JSON.stringify({ totals: { errors: 1, file_errors: 1 }, files: [] }), exitStatus: 1 },
+    { name: 'contradictory execution evidence', stdout: JSON.stringify({ totals: { errors: 1, file_errors: 1 }, result: 'failed', files: {} }), exitStatus: 1 },
+    { name: 'unsupported output shape', stdout: '<html>fatal error</html>', exitStatus: 1 },
+    { name: 'signal termination', stdout: JSON.stringify({ totals: { errors: 1, file_errors: 1 }, files: { '/repo/a.php': { errors: 1, messages: [{ message: 'x', line: 1, identifier: 'method.notFound' }] } }, errors: [] }), exitStatus: null, signal: 'SIGSEGV' },
+    { name: 'count mismatch', stdout: JSON.stringify({ totals: { errors: 5, file_errors: 5 }, files: { '/repo/a.php': { errors: 1, messages: [{ message: 'x', line: 1, identifier: 'method.notFound' }] } }, errors: [] }), exitStatus: 1 },
+    { name: '2.4 details with unknown tool errors', stdout: JSON.stringify({ tool: 'phpstan', result: 'failed', errors: 1, error_details: { '/repo/a.php': [{ message: 'x', line: 1, identifier: 'method.notFound' }] } }), exitStatus: 1 },
+  ];
+  for (const c of cases) {
+    const parsed = parsePhpstanRun(c.stdout, '/repo');
+    const signal = c.signal ?? null;
+    const classification = classifyAttemptIntegrity({ captureOutcome: { outcome: 'captured' }, exitStatus: c.exitStatus, signal, parsed });
+    const outcome = { outcome: /** @type {'captured'} */ ('captured'), status: c.exitStatus, signal, signalRecognized: true, elapsedMs: 0, parsed };
+    const attempt = attemptRecord(1, outcome, 0);
+    const expected = classification.completeness === 'complete' && classification.executionStatus === 'ok';
+    assert.equal(completeRetrievalSatisfied(attempt), expected, `equivalence violation for ${c.name}`);
+  }
+});
+
+test('F04: replacement authority depends on the complete-retrieval consistency contract, not a bare label', () => {
+  const good = /** @type {import('../src/assessment.mjs').ExecutionAttemptEvidence} */ (COMPLETE_ATTEMPT());
+  // A complete LABEL with unknown tool-error accounting must NOT satisfy authority.
+  assert.equal(replacementAuthoritySatisfied('classic-2.3', { ...good, toolErrors: null }), false);
+  assert.equal(replacementAuthoritySatisfied('classic-2.3', { ...good, reportedDiagnostics: null }), false);
+  assert.equal(replacementAuthoritySatisfied('classic-2.3', { ...good, populationEnumerated: false, rawDiagnostics: null, retainedDiagnostics: null, excludedDiagnostics: null, malformedDiagnostics: null }), false);
+  assert.equal(replacementAuthoritySatisfied('classic-2.3', good), true);
+});
+
+test('F04: initial retry eligibility requires the AUTHORITATIVE classified truncation', () => {
+  const truncatedParsed = parsePhpstanRun(
+    JSON.stringify({
+      tool: 'phpstan',
+      result: 'failed',
+      errors: 819,
+      truncated: true,
+      error_details: { '/repo/a.php': [{ message: 'x', line: 1, identifier: 'method.notFound' }] },
+    }),
+    '/repo',
+  );
+  const ok = classifyAttemptIntegrity({ captureOutcome: { outcome: 'captured' }, exitStatus: 1, signal: null, parsed: truncatedParsed });
+  assert.equal(ok.completeness, 'truncated');
+  assert.equal(initialRetryEligible(ok, 1, null, truncatedParsed), true);
+  // a parsed truncation marker with a NON-truncated classified conclusion is never eligible
+  const forged = /** @type {ReturnType<typeof classifyAttemptIntegrity>} */ ({ captureIntegrity: 'ok', executionStatus: 'ok', completeness: 'unknown', reason: null });
+  assert.equal(initialRetryEligible(forged, 1, null, truncatedParsed), false, 'the parsed marker alone never establishes eligibility');
+});
+
+test('F04: exitStatus constructor and schema safe-integer bounds agree', () => {
+  const attempts = VALID_EVIDENCE().attempts;
+  // a NON-complete attempt: the bound check must apply independently of the
+  // complete-retrieval predicate.
+  /** @type {import('../src/assessment.mjs').ExecutionAttemptEvidence} */
+  const partialAttempt = /** @type {any} */ ({ ...attempts[0], completeness: 'partial' });
+  assert.throws(
+    () =>
+      makeExecutionEvidence({
+        launcher: null,
+        launcherVersionProbe: null,
+        outputShape: null,
+        executedIdentity: null,
+        attempts: [{ ...partialAttempt, exitStatus: 2 ** 53 }],
+        populationSelection: { attempt: 1, reason: 'initial-retained' },
+      }),
+    /non-negative safe integer/,
+  );
+  makeExecutionEvidence({
+    launcher: null,
+    launcherVersionProbe: null,
+    outputShape: null,
+    executedIdentity: null,
+    attempts: [{ ...partialAttempt, exitStatus: Number.MAX_SAFE_INTEGER }],
+    populationSelection: { attempt: 1, reason: 'initial-retained' },
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F05/N04 — strict tool-error accounting under Option A
+// ---------------------------------------------------------------------------
+
+test('F05/N04: unmeasured tool-error counts stay null across ALL 2.4-json branches', () => {
+  const details = parsePhpstanRun(
+    JSON.stringify({ tool: 'phpstan', result: 'failed', errors: 2, error_details: { '/repo/a.php': [{ message: 'x', line: 1, identifier: 'method.notFound' }, { message: 'y', line: 2, identifier: 'class.notFound' }] } }),
+    '/repo',
+  );
+  assert.equal(details.toolErrors, null);
+  assert.equal(details.completeness, 'unknown', 'no observable tool-error channel ⇒ no completeness');
+  assert.equal(details.findings.length, 2, 'independently valid diagnostics preserved');
+
+  const passed = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'passed', errors: 0 }), '/repo');
+  assert.equal(passed.toolErrors, null);
+  assert.equal(passed.completeness, 'unknown');
+
+  const failedNoDetails = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'failed', errors: 3 }), '/repo');
+  assert.equal(failedNoDetails.toolError, true, 'observed tool-failure CLASS');
+  assert.equal(failedNoDetails.toolErrors, null, 'UNMEASURED count — never a fabricated one');
+
+  // classic MEASURED channel stays exact.
+  const classicTool = parsePhpstanRun(
+    JSON.stringify({ totals: { errors: 1, file_errors: 1 }, files: { '/repo/a.php': { errors: 1, messages: [{ message: 'x', line: 1, identifier: 'method.notFound' }] } }, errors: ['a', 'b'] }),
+    '/repo',
+  );
+  assert.equal(classicTool.toolErrors, 2, 'classic top-level errors array is the exact measured count');
 });
 
 // ---------------------------------------------------------------------------
@@ -1183,7 +1330,7 @@ test('R04: constructor/schema bounds agree — safe-integer maximum, exitStatus 
         attempts: [{ ...attempts[0], exitStatus: -1 }],
         populationSelection: { attempt: 1, reason: 'initial-retained' },
       }),
-    /non-negative integer/,
+    /non-negative safe integer/,
   );
 });
 
@@ -1204,7 +1351,7 @@ test('MT8: a passed run with a non-zero error anchor is never accepted as comple
   const parsed = parsePhpstanRun(JSON.stringify({ tool: 'phpstan', result: 'passed', errors: 5 }), '/repo');
   assert.equal(parsed.ok, true);
   assert.notEqual(parsed.completeness, 'complete');
-  assert.equal(parsed.completeness, 'partial');
+  assert.equal(parsed.completeness, 'unknown', 'F05/N04: no observable tool-error channel — completeness unknown, never complete');
 });
 
 // ---------------------------------------------------------------------------

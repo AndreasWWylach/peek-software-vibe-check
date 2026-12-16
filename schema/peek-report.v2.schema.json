@@ -457,25 +457,8 @@
         "signal": {
           "type": ["string", "null"],
           "maxLength": 32,
-          "enum": [
-            "SIGTERM",
-            "SIGKILL",
-            "SIGINT",
-            "SIGHUP",
-            "SIGQUIT",
-            "SIGABRT",
-            "SIGALRM",
-            "SIGUSR1",
-            "SIGUSR2",
-            "SIGPIPE",
-            "SIGXCPU",
-            "SIGXFSZ",
-            "SIGVTALRM",
-            "SIGPROF",
-            "SIGWINCH",
-            "SIGIO",
-            null
-          ]
+          "pattern": "^SIG[A-Z0-9]{1,29}$",
+          "description": "Observed process outcome — a SYNTACTICALLY bounded signal label (no OS-recognition claim; conforming-but-unrecognized labels like SIGFAKE pass deliberately). Null = no signal observation."
         },
         "budgetMs": { "type": ["integer", "null"], "minimum": 0 },
         "reportedDiagnostics": {

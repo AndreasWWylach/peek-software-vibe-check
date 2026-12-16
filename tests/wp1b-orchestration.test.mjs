@@ -65,11 +65,11 @@ async function runScenario({ responses, stack = {}, measureElapsed }) {
     writeFileSync(join(root, 'src', 'a.php'), '<?php\n', 'utf8');
     if (stack.symfony) mkdirSync(join(root, 'vendor', 'phpstan', 'phpstan-symfony'), { recursive: true });
 
-    /** @type {Array<{ command: string; args: string[]; timeoutMs: number }>} */
+    /** @type {Array<{ command: string; args: string[]; timeoutMs: number; cwd: string }>} */
     const calls = [];
     /** @type {typeof import('../src/proc.mjs').runCommandCapture} */
     const attemptRunner = /** @type {typeof import('../src/proc.mjs').runCommandCapture} */ (async (command, args, opts) => {
-      calls.push({ command, args: [...args], timeoutMs: opts?.timeoutMs ?? 0 });
+      calls.push({ command, args: [...args], timeoutMs: opts?.timeoutMs ?? 0, cwd: opts?.cwd ?? '' });
       const next = responses.shift();
       if (!next) throw new Error('no scripted response left');
       if (next.throw !== undefined) throw next.throw;
@@ -94,17 +94,19 @@ async function runScenario({ responses, stack = {}, measureElapsed }) {
     const result = await orchestrator(/** @type {any} */ ({ languages: ['php'], exclude: [] }), /** @type {any} */ (ctx));
     /** @type {{ status?: string; completeness?: string; findings: any[]; limitations?: string[]; semanticContext?: any; effectiveIdentity?: any; executionEvidence?: any }} */
     const record = /** @type {any} */ (result);
-    return { calls, result: record };
+    return { calls, result: record, root };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }
 
 test('ORCH-01: valid complete zero-diagnostic run', async () => {
-  const { calls, result } = await runScenario({ responses: [{ status: 0, stdout: CLASSIC_ZERO }] });
+  const { calls, result, root } = await runScenario({ responses: [{ status: 0, stdout: CLASSIC_ZERO }] });
   assert.equal(calls.length, 1, 'exactly one analysis-attempt invocation');
+  assert.equal(calls[0].command, 'phpstan');
   assert.ok(calls[0].args.includes('analyse'));
   assert.equal(calls[0].timeoutMs, 300_000, 'full cumulative budget for attempt 1');
+  assert.equal(calls[0].cwd, root, 'F06: the observed cwd is the resolved application root');
   assert.equal(result.status, undefined, 'clean complete conclusion reaches the registry completed-* default');
   assert.equal(result.completeness, 'complete');
   assert.equal(result.findings.length, 0);
@@ -112,16 +114,21 @@ test('ORCH-01: valid complete zero-diagnostic run', async () => {
   assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: 1, reason: 'initial-retained' });
 });
 
-test('ORCH-02: valid complete non-empty diagnostic run — persisted through the registry/report chain', async () => {
+test('ORCH-02: valid complete non-empty diagnostic run — persisted through the registry/report chain (ACTUAL provider outcome consumed)', async () => {
   const { calls, result } = await runScenario({ responses: [{ status: 1, stdout: CLASSIC_ONE }] });
   assert.equal(calls.length, 1);
   assert.equal(result.completeness, 'complete');
   assert.equal(result.findings.length, 1);
   assert.equal(result.executionEvidence?.attempts[0].rawDiagnostics, 1);
 
-  // Persistence through the registry/report chain.
-  const declared = executionRecord('phpstan', result.findings.length > 0 ? 'completed-with-findings' : 'completed-without-findings', {
+  // F06: the persistence chain consumes the ACTUAL provider outcome —
+  // status, completeness, semantic context, limitations, effective identity
+  // and evidence are all taken from the returned record, never assigned
+  // independently.
+  const outcomeStatus = result.status ?? (result.findings.length > 0 ? 'completed-with-findings' : 'completed-without-findings');
+  const declared = executionRecord('phpstan', /** @type {any} */ (outcomeStatus), {
     matches: result.findings.length,
+    limitations: result.limitations ?? [],
     completeness: result.completeness,
     semanticContext: result.semanticContext,
     effectiveIdentity: result.effectiveIdentity,
@@ -143,6 +150,7 @@ test('ORCH-02: valid complete non-empty diagnostic run — persisted through the
   assert.equal(errors.length, 0, `report must validate: ${errors.map((e) => JSON.stringify(e)).join('; ')}`);
   const read = normalizeForConsumers(JSON.parse(JSON.stringify(report)), 2);
   assert.equal(read.providerExecution?.[0]?.executionEvidence?.attempts[0].rawDiagnostics, 1);
+  assert.equal(read.providerExecution?.[0]?.status, 'completed-with-findings');
 });
 
 test('ORCH-03: missing count anchor — completion withheld', async () => {
@@ -255,20 +263,30 @@ test('ORCH-10: failed capture — failed status, no selection', async () => {
   assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: null, reason: 'no-valid-evidence' });
 });
 
-test('ORCH-11: eligible truncation with successful replacement — two invocations, accepted', async () => {
-  const { calls, result } = await runScenario({
+test('ORCH-11 (F02 Option A): eligible truncation — the retry EXECUTES, strict admission withholds replacement authority', async () => {
+  const { calls, result, root } = await runScenario({
     responses: [
       { status: 1, stdout: TRUNCATED_24 },
       { status: 1, stdout: COMPLETE_24 },
     ],
   });
-  assert.equal(calls.length, 2, 'successful retry = exactly two analysis-attempt invocations');
+  // F06: the retry genuinely EXECUTED — two invocations, bounded -v, same
+  // scope/context (identical neon/appRoot), full remaining budget.
+  assert.equal(calls.length, 2, 'the eligible retry executes — exactly two analysis-attempt invocations');
   assert.ok(calls[1].args.includes('-v'), 'the retry is the bounded -v invocation');
   assert.equal(calls[1].timeoutMs, 300_000, 'retry budget = remaining cumulative budget (deterministic measure)');
-  assert.equal(result.completeness, 'complete');
-  assert.equal(result.findings.length, 2, 'the complete retry population replaces the truncated sample');
-  assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: 2, reason: 'retry-accepted' });
-  assert.equal(result.executionEvidence?.attempts[1].budgetMs, calls[1].timeoutMs, 'persisted retry budget matches the observed budget');
+  assert.equal(calls[1].cwd, calls[0].cwd, 'compatible scope/context: identical cwd');
+  assert.equal(calls[1].cwd, root);
+  assert.equal(calls[1].args.slice(0, -1).join('\u0000'), calls[0].args.join('\u0000'), 'identical invocation except -v');
+  // Option A: unknown tool-error accounting prevents replacement authority —
+  // successful retry EXECUTION is distinct from ACCEPTED replacement.
+  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.completeness, 'truncated', 'the original truncated conclusion is authoritative');
+  assert.equal(result.findings.length, 1, 'original valid population retained');
+  assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: 1, reason: 'retry-rejected' });
+  assert.equal(result.executionEvidence?.attempts.length, 2, 'both attempts persisted');
+  assert.ok((result.limitations ?? []).some((l) => /did not establish replacement authority/.test(l)), 'rejection disclosed');
+  assert.ok((result.limitations ?? []).some((l) => /complete-retrieval consistency contract/.test(l)), 'the strict-admission reason is disclosed');
 });
 
 test('ORCH-12: ineligible truncation (remaining budget below threshold) — exactly one invocation', async () => {
@@ -296,7 +314,7 @@ test('ORCH-13: rejected replacement preserves original evidence', async () => {
   assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: 1, reason: 'retry-rejected' });
 });
 
-test('ORCH-14 (E02/E03): successful retry with unresolved semantic context — two invocations, partial completion preserved', async () => {
+test('ORCH-14 (F02/F06): strict admission with unresolved semantic context — retry executes, replacement withheld, semantic limitation preserved', async () => {
   const { calls, result } = await runScenario({
     stack: { symfony: true },
     responses: [
@@ -304,14 +322,12 @@ test('ORCH-14 (E02/E03): successful retry with unresolved semantic context — t
       { status: 1, stdout: COMPLETE_24 },
     ],
   });
-  assert.equal(calls.length, 2, 'successful retry = exactly two analysis-attempt invocations');
-  assert.equal(result.completeness, 'complete', 'diagnostic retrieval is complete');
-  assert.equal(result.findings.length, 2);
-  assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: 2, reason: 'retry-accepted' });
+  assert.equal(calls.length, 2, 'the eligible retry executes');
+  assert.equal(result.completeness, 'truncated', 'Option A: replacement authority withheld');
+  assert.equal(result.findings.length, 1, 'original valid population retained');
+  assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: 1, reason: 'retry-rejected' });
   assert.equal(result.semanticContext, 'unknown');
   assert.ok((result.limitations ?? []).some((l) => /semantic context unknown: extension selected and included/.test(l)), 'semantic-context limitation preserved');
-  // E03: complete retrieval does NOT establish semantic context — the
-  // partially-completed status survives a successful retry.
   assert.equal(result.status, 'partially-completed');
 });
 
@@ -323,4 +339,68 @@ test('ORCH-15 (mandatory): signal-terminated initial attempt carrying truncated 
   assert.equal(result.findings.length, 1, 'original evidence preserved');
   assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: 1, reason: 'retry-not-eligible' });
   assert.ok((result.limitations ?? []).some((l) => /not retry-eligible/.test(l)));
+});
+
+test('ORCH-16 (F06): eligible retry with non-zero elapsed time and a REDUCED eligible remaining budget', async () => {
+  let n = 0;
+  const measureElapsed = () => (n++ === 0 ? 100_000 : 0);
+  const { calls, result, root } = await runScenario({
+    responses: [
+      { status: 1, stdout: TRUNCATED_24 },
+      { status: 1, stdout: COMPLETE_24 },
+    ],
+    measureElapsed,
+  });
+  // 100 000 ms elapsed ⇒ 200 000 ms remaining ⇒ the retry runs with the
+  // reduced remaining budget, independently observed AND persisted.
+  assert.equal(calls.length, 2, 'the eligible retry executes under the reduced remaining budget');
+  assert.equal(calls[0].timeoutMs, 300_000);
+  assert.equal(calls[1].timeoutMs, 200_000, 'retry timeout = remaining cumulative budget (300 000 − 100 000)');
+  assert.equal(result.executionEvidence?.attempts[1].budgetMs, 200_000, 'persisted retry budget matches the observed budget');
+  assert.equal(calls[1].cwd, calls[0].cwd);
+  assert.equal(calls[1].cwd, root);
+  assert.equal(calls[1].args.slice(0, -1).join('\u0000'), calls[0].args.join('\u0000'), 'compatible analysis scope and context across attempts');
+  // Option A: the retry executed but replacement authority is withheld.
+  assert.deepEqual(result.executionEvidence?.populationSelection, { attempt: 1, reason: 'retry-rejected' });
+  assert.equal(result.findings.length, 1, 'original valid population retained');
+});
+
+test('ORCH-17 (F06): partially-completed provider outcome consumed by the persistence chain', async () => {
+  const { result } = await runScenario({ responses: [{ status: null, signal: 'SIGKILL', stdout: CLASSIC_ONE }] });
+  assert.equal(result.status, 'partially-completed');
+  const declared = executionRecord('phpstan', /** @type {any} */ (result.status), {
+    matches: result.findings.length,
+    limitations: result.limitations ?? [],
+    completeness: /** @type {any} */ (result.completeness),
+    semanticContext: result.semanticContext,
+    effectiveIdentity: result.effectiveIdentity,
+    executionEvidence: result.executionEvidence,
+  });
+  const normalized = normalizeExecution(declared);
+  const report = /** @type {import('../src/types.mjs').Report} */ (/** @type {unknown} */ ({
+    schemaVersion: 2,
+    engine: { name: 'vibe-check', version: '0.1.0', commit: 'test' },
+    generatedAt: '2026-12-15T10:00:00Z',
+    riskScore: { total: 0, max: 350, tier: 'green', riskPercentage: 0 },
+    pillars: [],
+    findings: [],
+    dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
+    skippedProviders: [],
+    providerExecution: [normalized],
+  }));
+  const errors = validate(createValidator(), await loadSchema(REPORT_SCHEMA_V2_PATH), report);
+  assert.equal(errors.length, 0, `partially-completed report must validate: ${errors.map((e) => JSON.stringify(e)).join('; ')}`);
+  const read = normalizeForConsumers(JSON.parse(JSON.stringify(report)), 2);
+  assert.equal(read.providerExecution?.[0]?.status, 'partially-completed');
+  assert.equal(read.providerExecution?.[0]?.executionEvidence?.attempts[0].signal, 'SIGKILL', 'the signal observation survives the chain');
+});
+
+test('ORCH-18 (N01): SIGSEGV observation with independently valid diagnostics — findings survive, no fabricated absence', async () => {
+  const { calls, result } = await runScenario({ responses: [{ status: null, signal: 'SIGSEGV', stdout: CLASSIC_ONE }] });
+  assert.equal(calls.length, 1);
+  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.executionEvidence?.attempts[0].signal, 'SIGSEGV', 'the observation is persisted verbatim');
+  assert.equal(result.executionEvidence?.attempts[0].executionStatus, 'analyzer-failure', 'signal termination never establishes successful execution');
+  assert.equal(result.findings.length, 1, 'independently valid findings survive');
+  assert.ok((result.limitations ?? []).some((l) => /execution integrity: signal-terminated execution/.test(l)));
 });

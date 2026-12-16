@@ -100,29 +100,30 @@ const EVIDENCE_STRING_MAX = 64;
 const LAUNCHER_PATH_MAX = 4096;
 
 /**
- * R05/E05: the bounded process-lifecycle signal vocabulary the engine can
- * actually observe and report (WP1-A lifecycle + reportable POSIX
- * termination signals). Invented or oversized signals are rejected with a
- * fixed message; the schema carries the same vocabulary.
+ * F01/N01: the OBSERVED-signal contract — purely SYNTACTIC. A label matching
+ * this shape is persisted verbatim as an observed process outcome; it does
+ * NOT establish OS recognition or semantic validity (a conforming but
+ * invented label like SIGFAKE passes deliberately and is documented as such).
+ * The engine's ACTIVE signal-delivery vocabulary is a separate concern owned
+ * by src/proc.mjs (untouched). Total length ≤ 32 via 29 payload chars + SIG.
+ * Schema and constructor carry the IDENTICAL contract.
  */
-export const SUPPORTED_SIGNALS = new Set([
-  'SIGTERM',
-  'SIGKILL',
-  'SIGINT',
-  'SIGHUP',
-  'SIGQUIT',
-  'SIGABRT',
-  'SIGALRM',
-  'SIGUSR1',
-  'SIGUSR2',
-  'SIGPIPE',
-  'SIGXCPU',
-  'SIGXFSZ',
-  'SIGVTALRM',
-  'SIGPROF',
-  'SIGWINCH',
-  'SIGIO',
-]);
+export const SIGNAL_OBSERVATION_RE = /^SIG[A-Z0-9]{1,29}$/;
+
+/**
+ * Bounded observation handling (F01): malformed/oversized observations are
+ * normalized to null (the schema cannot carry them) — the termination fact
+ * is NOT lost: it is carried by the classified executionStatus
+ * (analyzer-failure) and the fixed classification reason, never by an
+ * exception that aborts provider result construction.
+ * @param {unknown} raw
+ * @returns {{ signal: string | null; recognized: boolean }}
+ */
+export function sanitizeSignalObservation(raw) {
+  if (raw === null || raw === undefined) return { signal: null, recognized: true };
+  if (typeof raw === 'string' && SIGNAL_OBSERVATION_RE.test(raw)) return { signal: raw, recognized: true };
+  return { signal: null, recognized: false };
+}
 
 /** Controlled structural discriminator labels (E01) — never raw output. */
 const DISCRIMINATOR_LABELS = new Set([
@@ -275,11 +276,11 @@ export function makeExecutionEvidence({ launcher, launcherVersionProbe, outputSh
     if (attempt.captureIntegrity !== 'ok' && attempt.completeness !== 'unknown') {
       throw new TypeError('a failed capture cannot establish diagnostic completeness');
     }
-    if (attempt.exitStatus !== null && (!Number.isInteger(attempt.exitStatus) || attempt.exitStatus < 0)) {
-      throw new TypeError('attempt.exitStatus must be a non-negative integer or null');
+    if (attempt.exitStatus !== null && (!Number.isInteger(attempt.exitStatus) || attempt.exitStatus < 0 || attempt.exitStatus > Number.MAX_SAFE_INTEGER)) {
+      throw new TypeError('attempt.exitStatus must be a non-negative safe integer or null');
     }
-    if (attempt.signal !== null && !SUPPORTED_SIGNALS.has(attempt.signal)) {
-      throw new TypeError('attempt.signal is outside the supported process-lifecycle signal vocabulary');
+    if (attempt.signal !== null && !SIGNAL_OBSERVATION_RE.test(attempt.signal)) {
+      throw new TypeError('attempt.signal is outside the bounded signal-observation domain');
     }
     if (attempt.budgetMs !== null && (!Number.isInteger(attempt.budgetMs) || attempt.budgetMs < 0)) {
       throw new TypeError('attempt.budgetMs must be a non-negative integer or null');
@@ -730,8 +731,16 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
       /** @type {ExecutionAttemptEvidence[]} */
       const attempts = [attemptRecord(1, first, PHPSTAN_TIMEOUT_MS)];
 
+      // F03: BLOCKING limitations (unresolved coverage consequences) vs
+      // INFORMATIONAL history (recovery notes, disclosures). Both are
+      // persisted; only blocking limitations can prevent completion.
       /** @type {string[]} */
-      const limitations = [...plan.limitations];
+      const blockingLimitations = [...plan.limitations];
+      /** @type {string[]} */
+      const history = [];
+      if (first.signal !== null && !first.signalRecognized) {
+        history.push('unrecognized signal observation — process termination could not be excluded (bounded).');
+      }
       /** @type {Finding[]} */
       let findings = [];
       /** @type {EvidencePopulationSelection} */
@@ -767,7 +776,7 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
           findings = parsed1.findings;
           declaredStatus = 'partially-completed';
           populationSelection = { attempt: 1, reason: 'retry-not-eligible' };
-          limitations.push(
+          history.push(
             `phpstan truncated its output${parsed1.hint ? ` (hint: ${parsed1.hint})` : ''}; ${retryPlan.reason} — original evidence preserved.`,
           );
         } else {
@@ -797,14 +806,14 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
               signal: second.signal,
               parsed: parsed2,
             });
-            limitations.push(
+            history.push(
               `phpstan truncation recovered by the bounded -v retry (${retryPlan.remainingMs} ms remaining budget).`,
             );
           } else {
             findings = parsed1.findings;
             declaredStatus = 'partially-completed';
             populationSelection = { attempt: 1, reason: 'retry-rejected' };
-            limitations.push(
+            history.push(
               `phpstan truncated its output; the -v retry did not establish replacement authority (${authority.reason}) — original evidence preserved.`,
             );
           }
@@ -816,7 +825,7 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
         findings = parsed1.findings;
         declaredStatus = 'partially-completed';
         populationSelection = { attempt: 1, reason: 'retry-not-eligible' };
-        limitations.push(
+        history.push(
           `phpstan truncated its output but the initial execution is not retry-eligible (${firstClassification.reason ?? 'execution integrity failure'}) — original evidence preserved.`,
         );
       } else {
@@ -825,16 +834,16 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
           findings = parsed1.findings;
           populationSelection = { attempt: 1, reason: 'initial-retained' };
           if (parsed1.toolError) {
-            limitations.push(`${parsed1.reason} (exit ${first.status ?? 'n/a'})`);
+            history.push(`${parsed1.reason} (exit ${first.status ?? 'n/a'})`);
           } else if (firstClassification.executionStatus !== 'ok') {
             // C02/D01: successful capture with analyzer failure is
             // legitimate — findings are retained, completeness is capped
             // by the classifier and the deviation is disclosed.
-            limitations.push(
+            history.push(
               `execution integrity: ${firstClassification.reason ?? 'analyzer failure'} — findings retained with capped completeness.`,
             );
           } else if (parsed1.completeness !== 'complete') {
-            limitations.push(
+            history.push(
               `phpstan completeness '${parsed1.completeness}'${parsed1.completenessReason ? `: ${parsed1.completenessReason}` : ''}.`,
             );
           }
@@ -889,11 +898,12 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
       // provider completeness, selected-attempt completeness, limitations and
       // final status cannot contradict each other by construction.
       if (declaredStatus === 'failed') {
+        const failedLimitations = [...blockingLimitations, ...history];
         return {
           findings,
           status: 'failed',
           reason: failureReason,
-          limitations: limitations.length > 0 ? limitations : undefined,
+          limitations: failedLimitations.length > 0 ? failedLimitations : undefined,
           completeness: selectedConclusion.completeness,
           semanticContext,
           effectiveIdentity,
@@ -905,8 +915,10 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
         findings,
         hasFrameworkMarkers: appVendored.any,
         semanticContext,
-        limitations,
+        blockingLimitations,
       });
+      const limitations = [...blockingLimitations, ...history];
+      if (outcome.note !== null) limitations.push(outcome.note);
       if (semanticNote !== null) limitations.push(semanticNote);
       const record = {
         findings,
@@ -1018,7 +1030,7 @@ export function familyOfVersion(version) {
  * @param {number} budgetMs
  * @returns {ExecutionAttemptEvidence}
  */
-function attemptRecord(attempt, outcome, budgetMs) {
+export function attemptRecord(attempt, outcome, budgetMs) {
   const parsed = outcome.parsed;
   const classification = classifyAttemptIntegrity({
     captureOutcome:
@@ -1036,7 +1048,10 @@ function attemptRecord(attempt, outcome, budgetMs) {
     captureIntegrity: classification.captureIntegrity,
     completeness: classification.completeness,
     exitStatus: outcome.status,
-    signal: outcome.signal,
+    // F01: malformed/oversized observations are bounded to null (the schema
+    // cannot carry them); the termination fact survives via executionStatus
+    // analyzer-failure + the classification reason + the run's disclosure.
+    signal: sanitizeSignalObservation(outcome.signal).signal,
     budgetMs,
     reportedDiagnostics: parsed?.reportedDiagnostics ?? null,
     rawDiagnostics: parsed?.rawDiagnostics ?? null,
@@ -1063,6 +1078,7 @@ async function runPhpstanAttempt({ args, appRoot, budgetMs, repoRoot, runner, me
       outcome: /** @type {'captured'} */ ('captured'),
       status,
       signal,
+      signalRecognized: sanitizeSignalObservation(signal).recognized,
       elapsedMs,
       parsed: parsePhpstanRun(stdout, repoRoot),
     };
@@ -1099,13 +1115,18 @@ export function classifyAttemptIntegrity({ captureOutcome, exitStatus, signal, p
   }
   const captureIntegrity = /** @type {CaptureIntegrity} */ ('ok');
 
-  // Signal termination: capture succeeded, the analyzer did not complete.
+  // Signal termination (F01): capture succeeded, the analyzer did not
+  // complete. ANY observed signal — recognized crash/termination labels AND
+  // syntactically conforming-but-unrecognized labels — prevents successful
+  // execution. Malformed observations are bounded here (never a thrown
+  // constructor error) and disclosed in the reason.
   if (signal !== null) {
+    const recognized = SIGNAL_OBSERVATION_RE.test(signal);
     return {
       captureIntegrity,
       executionStatus: 'analyzer-failure',
       completeness: parsed && parsed.completeness === 'complete' ? 'partial' : (parsed?.completeness ?? 'unknown'),
-      reason: 'signal-terminated execution',
+      reason: recognized ? 'signal-terminated execution' : 'unrecognized signal observation — process termination cannot be excluded',
     };
   }
 
@@ -1188,14 +1209,15 @@ export function replacementAuthority(first, second) {
   if (classification.captureIntegrity !== 'ok' || classification.executionStatus !== 'ok') {
     return { ok: false, reason: classification.reason ?? 'retry execution integrity not established' };
   }
-  if (parsed2.completeness !== 'complete') {
+  // F04: live authority delegates to the SAME predicate the constructor
+  // verifies — the complete-retrieval consistency contract over the actual
+  // attempt evidence, never a caller-supplied completeness label.
+  const attempt2Evidence = attemptRecord(2, second, 0);
+  if (!replacementAuthoritySatisfied(first.shapeFamily, attempt2Evidence)) {
     return {
       ok: false,
-      reason: `retry completeness is '${parsed2.completeness}'${parsed2.completenessReason ? ` (${parsed2.completenessReason})` : ''}`,
+      reason: `retry retrieval is '${parsed2.completeness}'${parsed2.completenessReason ? ` (${parsed2.completenessReason})` : ''} — the complete-retrieval consistency contract is not satisfied`,
     };
-  }
-  if (parsed2.shapeFamily !== first.shapeFamily) {
-    return { ok: false, reason: 'retry output shape family changed' };
   }
   return { ok: true, reason: '' };
 }
@@ -1253,10 +1275,10 @@ export function completeRetrievalSatisfied(attempt) {
  * @returns {boolean}
  */
 export function replacementAuthoritySatisfied(firstShapeFamily, second) {
-  if (second.captureIntegrity !== 'ok' || second.executionStatus !== 'ok') return false;
-  if (second.completeness !== 'complete') return false;
+  // F04: replacement authority depends on the COMPLETE-RETRIEVAL consistency
+  // contract (the shared predicate), never on a bare completeness label.
+  if (!completeRetrievalSatisfied(second)) return false;
   if (second.shapeFamily !== firstShapeFamily) return false;
-  if (!(second.exitStatus === 0 || second.exitStatus === 1)) return false;
   return true;
 }
 
@@ -1273,9 +1295,12 @@ export function replacementAuthoritySatisfied(firstShapeFamily, second) {
  * @returns {boolean}
  */
 export function initialRetryEligible(classification, exitStatus, signal, parsed) {
-  if (parsed === null || parsed.truncated !== true) return false;
+  // F04: the gate is the AUTHORITATIVE CLASSIFIED truncation — the parsed
+  // marker alone never establishes eligibility.
+  if (classification.completeness !== 'truncated') return false;
   if (classification.captureIntegrity !== 'ok' || classification.executionStatus !== 'ok') return false;
   if (signal !== null) return false;
+  if (parsed === null || parsed.truncated !== true) return false;
   if (!exitContractConform(parsed, exitStatus).conform) return false;
   return true;
 }
@@ -1294,21 +1319,36 @@ export function initialRetryEligible(classification, exitStatus, signal, parsed)
  * @param {{ conclusion: ReturnType<typeof classifyAttemptIntegrity>; findings: Finding[]; hasFrameworkMarkers: boolean; semanticContext: 'adequate' | 'incomplete' | 'unknown'; limitations: string[] }} input
  * @returns {{ status: 'partially-completed' | null; completeness: 'complete' | 'partial' | 'truncated' | 'unknown' }}
  */
-export function deriveProviderOutcome({ conclusion, findings, hasFrameworkMarkers, semanticContext, limitations }) {
+/**
+ * R01/E01/E03/F02/F03 authoritative provider-outcome derivation: the final
+ * provider status and completeness come from the SELECTED attempt's
+ * classified conclusion. Complete diagnostic retrieval NEVER establishes
+ * adequate semantic context (E03): where required framework context is
+ * incomplete or unresolved, the partially-completed status survives.
+ * `blockingLimitations` carry unresolved CONSEQUENCES (plan-level coverage
+ * gaps); informational history is appended by the caller and NEVER blocks
+ * completion.
+ * `null` status = the registry's completed-* default (only for a clean
+ * complete conclusion without blocking limitations).
+ * @param {{ conclusion: ReturnType<typeof classifyAttemptIntegrity>; findings: Finding[]; hasFrameworkMarkers: boolean; semanticContext: 'adequate' | 'incomplete' | 'unknown'; blockingLimitations: string[] }} input
+ * @returns {{ status: 'partially-completed' | null; completeness: 'complete' | 'partial' | 'truncated' | 'unknown'; note: string | null }}
+ */
+export function deriveProviderOutcome({ conclusion, findings, hasFrameworkMarkers, semanticContext, blockingLimitations }) {
   const completeness = conclusion.completeness;
   if (completeness !== 'complete') {
-    if (completeness === 'unknown') {
-      limitations.push('diagnostic completeness not established — provider completion withheld.');
-    }
-    return { status: 'partially-completed', completeness };
+    return {
+      status: 'partially-completed',
+      completeness,
+      note: completeness === 'unknown' ? 'diagnostic completeness not established — provider completion withheld.' : null,
+    };
   }
   if (hasFrameworkMarkers && semanticContext !== 'adequate') {
-    return { status: 'partially-completed', completeness };
+    return { status: 'partially-completed', completeness, note: null };
   }
-  if (limitations.length > 0) {
-    return { status: 'partially-completed', completeness };
+  if (blockingLimitations.length > 0) {
+    return { status: 'partially-completed', completeness, note: null };
   }
-  return { status: null, completeness };
+  return { status: null, completeness, note: null };
 }
 
 /**
@@ -1587,10 +1627,9 @@ export function parsePhpstanRun(stdout, repoRoot) {
     base.shapeFamily = '2.4-json';
     base.discriminator = 'error-details-field';
     base.reportedDiagnostics = safeDiagnosticCount(parsed?.errors);
-    // Contract-bounded tool-error measurement (E04): in the supported 2.4
-    // output contract the tool-error representation is `result:'failed'`
-    // WITHOUT `error_details` — mutually exclusive with this shape.
-    base.toolErrors = 0;
+    // F05/N04 Option A: the 2.4 details shape carries NO observable
+    // tool-error channel — toolErrors stays NULL (unknown), never an
+    // unsupported zero-count assumption.
 
     if (isPlainObject(detailsValue)) {
       const account = account24Details(/** @type {Record<string, unknown>} */ (detailsValue));
@@ -1613,6 +1652,10 @@ export function parsePhpstanRun(stdout, repoRoot) {
     // 'failed' and a boolean-or-absent truncation flag. Anything else is a
     // contradiction — valid entries preserved, no completeness, no retry
     // authority.
+    // F05/N04 Option A: the details shape carries NO observable tool-error
+    // channel (official 2.4.0 is classic-only; the shape's provenance is an
+    // unverifiable vendor capture) — toolErrors stays NULL (unknown).
+    base.toolErrors = null;
     if (parsed?.result === undefined) {
       base.ok = false;
       base.reason = '2.4 error_details without the required result field';
@@ -1661,7 +1704,9 @@ export function parsePhpstanRun(stdout, repoRoot) {
       base.retainedDiagnostics = 0;
       base.excludedDiagnostics = 0;
       base.malformedDiagnostics = 0;
-      base.toolErrors = 0;
+      // F05/N04 Option A: passed output carries NO observable tool-error
+      // channel — no unsupported zero-count assumption in ANY branch.
+      base.toolErrors = null;
       // E04: the empirically captured 2.4 passed output is exactly
       // {tool, result:'passed', errors:0}. Presence of error_details (ANY
       // value, including null) or truncated (ANY value) is an evidence-
@@ -1674,22 +1719,25 @@ export function parsePhpstanRun(stdout, repoRoot) {
         return base;
       }
       base.ok = true;
+      // F05/N04 Option A: passed output carries NO observable tool-error
+      // channel — completeness is UNKNOWN in every branch, never 'complete'
+      // and never a fabricated 'partial'.
+      base.completeness = 'unknown';
       if (errorsAnchor === null) {
-        base.completeness = 'unknown';
         base.completenessReason = 'no analyzer-reported count evidence (2.4 errors anchor missing)';
       } else if (errorsAnchor !== 0) {
-        base.completeness = 'partial';
         base.completenessReason = `contradictory 2.4 output (result passed with ${errorsAnchor} reported errors)`;
       } else {
-        base.completeness = 'complete';
-        base.completenessReason = 'zero-diagnostic valid output (result passed, anchor 0)';
+        base.completenessReason = 'zero-diagnostic valid output (result passed, anchor 0) — no observable tool-error channel';
       }
       return base;
     }
     if (parsed.result === 'failed') {
       base.discriminator = 'result-failed-no-details';
       base.toolError = true;
-      base.toolErrors = 1;
+      // F05/N04: observed tool-failure CLASS with an UNMEASURED count — the
+      // output carries no number; null, never a fabricated one.
+      base.toolErrors = null;
       base.reportedDiagnostics = safeDiagnosticCount(parsed?.errors);
       base.populationEnumerated = false;
       base.reason = 'phpstan reported a failed run without per-file diagnostics';
