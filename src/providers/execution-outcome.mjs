@@ -1,0 +1,187 @@
+// This file is part of vibe-check — the open-source, local deep-scan engine from peek.software (https://peek.software) that audits AI-generated SaaS apps.
+// SPDX-License-Identifier: Apache-2.0
+
+// @ts-check
+/**
+ * @fileoverview WP1-C shared execution-outcome contract (C1, Revision 3 +
+ * amendments A01/A05/A06).
+ *
+ * One bounded, pure foundation consumed by the external provider checkpoints
+ * (C2–C7): a deterministic classifier for the RAW process observation pair
+ * (exit status, signal) returned by `runCommandCapture`, plus the diagnostic
+ * accounting vocabulary and partition invariants (Revision 3 §5.1, C2-R06).
+ *
+ * Contract boundaries:
+ * - The classifier classifies PROCESS OBSERVATIONS ONLY. It never asserts the
+ *   presence or absence of application findings, never infers completeness and
+ *   never manufactures diagnostic populations. Provider interpretation stays
+ *   in the provider modules.
+ * - Signal-label syntax establishes REPRESENTABILITY only — it is not, and
+ *   never claims to be, independent verification that an OS signal was
+ *   actually delivered.
+ * - Malformed observation values are NEVER echoed (not even bounded excerpts);
+ *   only the fixed class label and reason are produced.
+ * - No invalid or contradictory observation may produce a successful process
+ *   conclusion (`successful` is true ONLY for `zero-exit`).
+ */
+
+/** Signal-label syntax contract (schema `peek-report.v2.schema.json`, maxLength 32, pattern `^SIG[A-Z0-9]{1,29}$`). */
+export const SIGNAL_LABEL_RE = /^SIG[A-Z0-9]{1,29}$/;
+
+/**
+ * The diagnostic population vocabulary (Revision 3 §5.1 / C2-R06). For an
+ * enumerable raw stream, every raw entry lands in EXACTLY ONE admission
+ * category: valid-application | tooling | malformed. valid-application
+ * partitions further into retained + intentionally-excluded, reconciled
+ * BEFORE normalization and deduplication. Separately obtained
+ * stderr/tool-level diagnostics are a DIFFERENT stream and never enter JSON
+ * population equations. Unknown populations stay null — never inferred.
+ * @type {readonly ['raw', 'valid-application', 'tooling', 'malformed', 'excluded', 'retained']}
+ */
+export const DIAGNOSTIC_POPULATIONS = /** @type {readonly ['raw', 'valid-application', 'tooling', 'malformed', 'excluded', 'retained']} */ (Object.freeze(['raw', 'valid-application', 'tooling', 'malformed', 'excluded', 'retained']));
+
+/**
+ * @typedef {'missing' | 'malformed' | 'null' | 'valid'} ObservationClass
+ * @typedef {'zero-exit' | 'non-zero-exit' | 'signal-terminated' | 'contradictory-outcome' | 'malformed-status' | 'malformed-signal' | 'missing-status' | 'missing-signal-observation' | 'missing-outcome-evidence'} ProcessConclusion
+ */
+
+/**
+ * Fixed, bounded reason texts (C2-R08/A06: controlled classifications — no
+ * raw observation content, no stderr, no free-form text).
+ * @type {Record<ProcessConclusion, string>}
+ */
+const REASONS = /** @type {Record<ProcessConclusion, string>} */ ({
+  'zero-exit': 'process exited with status 0 and no signal observation',
+  'non-zero-exit': 'process exited with a non-zero status and no signal observation',
+  'signal-terminated': 'null exit status with a signal observation (label syntax establishes representability only — not OS signal delivery)',
+  'contradictory-outcome': 'non-null exit status accompanied by a valid signal observation — contradictory process outcome',
+  'malformed-status': 'process status observation is outside the supported domain (value never echoed)',
+  'malformed-signal': 'signal observation is outside the supported domain (value never echoed)',
+  'missing-status': 'no process status observation',
+  'missing-signal-observation': 'exit status observed without a signal observation — process outcome not established',
+  'missing-outcome-evidence': 'no exit status and no signal observation',
+});
+
+/**
+ * Classify one status observation (A01: missing, malformed, null and valid
+ * are DISTINCT classes; a legitimate null status never lands in malformed).
+ * Valid = a safe nonnegative integer. Fractional, NaN, Infinity, out-of-range
+ * and non-primitive values are malformed — and never echoed.
+ * @param {unknown} status
+ * @returns {ObservationClass}
+ */
+export function classifyStatusObservation(status) {
+  if (status === undefined) return 'missing';
+  if (status === null) return 'null';
+  if (typeof status !== 'number' || !Number.isSafeInteger(status) || status < 0) return 'malformed';
+  return 'valid';
+}
+
+/**
+ * Classify one signal observation. Valid = a string matching the bounded
+ * syntactic label contract. Undefined = missing; null = genuinely absent;
+ * everything else (non-strings, labels outside the domain, non-primitives)
+ * = malformed and never echoed.
+ * @param {unknown} signal
+ * @returns {ObservationClass}
+ */
+export function classifySignalObservation(signal) {
+  if (signal === undefined) return 'missing';
+  if (signal === null) return 'null';
+  if (typeof signal === 'string' && SIGNAL_LABEL_RE.test(signal)) return 'valid';
+  return 'malformed';
+}
+
+/**
+ * A bounded process-outcome conclusion over the raw (status, signal) pair.
+ * @typedef {Object} ProcessOutcome
+ * @property {ProcessConclusion} conclusion — the single deterministic classification.
+ * @property {ObservationClass} statusClass — the status observation class (simultaneous facts preserved).
+ * @property {ObservationClass} signalClass — the signal observation class (simultaneous facts preserved).
+ * @property {number | null} status — the validated safe nonnegative integer, or null when not valid (malformed values never echoed).
+ * @property {string | null} signal — the bounded label when valid, else null.
+ * @property {boolean} successful — true ONLY for `zero-exit`; invalid or contradictory observations are never successful.
+ * @property {string} reason — fixed bounded text (never raw observation content).
+ */
+
+/**
+ * The exhaustive, mutually exclusive process-outcome classifier
+ * (Revision 3 §5.2, amendment A01). Evaluation is a deterministic mapping of
+ * the 4 × 4 (statusClass × signalClass) cross product; every input
+ * combination produces exactly one conclusion. Simultaneous invalid
+ * observations are preserved via the class fields.
+ * @param {unknown} status
+ * @param {unknown} signal
+ * @returns {ProcessOutcome}
+ */
+export function classifyProcessOutcome(status, signal) {
+  const statusClass = classifyStatusObservation(status);
+  const signalClass = classifySignalObservation(signal);
+
+  /** @type {ProcessConclusion} */
+  let conclusion;
+  if (statusClass === 'missing') {
+    conclusion = 'missing-status';
+  } else if (statusClass === 'malformed') {
+    conclusion = 'malformed-status';
+  } else if (statusClass === 'null') {
+    if (signalClass === 'valid') conclusion = 'signal-terminated';
+    else if (signalClass === 'malformed') conclusion = 'malformed-signal';
+    else conclusion = 'missing-outcome-evidence'; // signal null or missing
+  } else {
+    // statusClass === 'valid'
+    if (signalClass === 'valid') conclusion = 'contradictory-outcome';
+    else if (signalClass === 'malformed') conclusion = 'malformed-signal';
+    else if (signalClass === 'missing') conclusion = 'missing-signal-observation';
+    else if (status === 0) conclusion = 'zero-exit';
+    else conclusion = 'non-zero-exit';
+  }
+
+  return {
+    conclusion,
+    statusClass,
+    signalClass,
+    status: statusClass === 'valid' ? /** @type {number} */ (status) : null,
+    signal: signalClass === 'valid' ? /** @type {string} */ (signal) : null,
+    successful: conclusion === 'zero-exit',
+    reason: REASONS[conclusion],
+  };
+}
+
+/**
+ * Accounting partition invariants (C2-R06, C1 foundation).
+ * @typedef {Object} PopulationPartition
+ * @property {number | null} raw — raw enumerated entries (null = unknown).
+ * @property {number | null} validApplication — admitted application observations.
+ * @property {number | null} tooling — admitted tooling diagnostics.
+ * @property {number | null} malformed — unparseable entries counted before coercion.
+ */
+
+/**
+ * Is the admission partition fully enumerable and reconciled?
+ * raw === validApplication + tooling + malformed — every raw entry accounted
+ * for through exactly one mutually exclusive category. A null component means
+ * the population is NOT fully enumerable: reconciliation is refused (false),
+ * never defaulted to zero and never treated as success.
+ * @param {PopulationPartition} partition
+ * @returns {boolean}
+ */
+export function admissionPartitionReconciled(partition) {
+  const { raw, validApplication, tooling, malformed } = partition;
+  if (raw === null || validApplication === null || tooling === null || malformed === null) return false;
+  return raw === validApplication + tooling + malformed;
+}
+
+/**
+ * Is the downstream partition of valid application observations reconciled
+ * BEFORE normalization and deduplication?
+ * validApplication === retained + excluded. Unknown components refuse
+ * reconciliation (false) — unknown populations remain unknown.
+ * @param {{ validApplication: number | null; retained: number | null; excluded: number | null }} partition
+ * @returns {boolean}
+ */
+export function retainedExcludedPartitionReconciled(partition) {
+  const { validApplication, retained, excluded } = partition;
+  if (validApplication === null || retained === null || excluded === null) return false;
+  return validApplication === retained + excluded;
+}
