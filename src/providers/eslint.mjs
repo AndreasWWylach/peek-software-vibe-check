@@ -5,27 +5,35 @@
 /**
  * @fileoverview ESLint provider — language-native linter (QA-pillar hygiene).
  *
- * WP1-C C2 (Revision 3 §4.1 + amendment A03): execution integrity over the
- * accepted C1 process-outcome and accounting contracts. The provider
- * distinguishes process outcome, diagnostic admission, analysis completeness
- * and semantic context; never equates a zero exit with completeness, never
- * equates valid JSON with complete output, and never lets a configuration or
- * tooling failure masquerade as a clean lint (C1-F06).
+ * WP1-C C2 correction round (C2-F01…F06) over the accepted C1 contracts:
+ *  - raw process observations pass through UNCHANGED (missing ≠ null ≠
+ *    malformed ≠ valid; C2-F01);
+ *  - per-file AND aggregate reconciliation, C1 partition predicates consumed
+ *    verbatim (C2-F02);
+ *  - duplicate and malformed file records never discard independently
+ *    admissible diagnostics; non-enumerable populations stay unknown
+ *    (C2-F03);
+ *  - field-level admission rules from the captured ESLint 9 JSON contract —
+ *    malformed values are classified, never coerced (C2-F04);
+ *  - submitted targets, evidenced records and successfully analyzed files are
+ *    distinct; skips are never inferred from missing evidence (C2-F05);
+ *  - identity and version-probe evidence are classified by the shared C1
+ *    outcome contract at actual evidentiary strength (C2-F06).
  *
  * Admission is PARSE-BASED: valid per-file messages are admitted regardless
  * of the exit class; the exit class constrains execution outcome and
- * completeness claims, never admission (C-R03).
- *
- * TypeScript scope (REG-023): a TypeScript repo with its own flat config
- * (`eslint.config.{js,mjs,cjs}`) is linted with that config; TS repos without
- * one fall back to the shipped core config (JS-family files only). JS-only
- * repos always use the shipped config. The config provenance is persisted.
+ * completeness claims, never admission.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commandAvailable, resolveBinary, runCommandCapture } from '../proc.mjs';
-import { classifyProcessOutcome, isSafeNonNegativeInteger } from './execution-outcome.mjs';
+import {
+  admissionPartitionReconciled,
+  classifyProcessOutcome,
+  isSafeNonNegativeInteger,
+  retainedExcludedPartitionReconciled,
+} from './execution-outcome.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').RunContext} RunContext */
@@ -39,18 +47,21 @@ const ESLINT_CONFIG = fileURLToPath(new URL('../../rules/eslint/eslint.config.mj
 const REPO_CONFIG_NAMES = ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs'];
 
 /**
- * Tooling rule-definition diagnostic (captured against ESLint 9.39.5):
- * `Definition for rule 'no-such-rule' was not found.` — a severity-2,
- * ruleId-bearing message inside otherwise valid JSON. It counts toward
- * `errorCount` but is NOT an application observation.
+ * Captured ESLint 9 JSON contract constants (C2-F04 — field-level admission
+ * from the ACTUAL analyzer contract, no speculative requirements):
+ * - `ruleId`: null for fatal parse errors, otherwise a non-empty rule
+ *   identifier (`no-unused-vars`, scoped `@scope/rule`).
+ * - `severity`: 1 (warning) or 2 (error) exactly.
+ * - `fatal`: optional boolean, true only with `severity: 2` and `ruleId: null`.
+ * - `line`/`column`: optional positive integers.
+ * - `message`: required string (fatal messages carry the parse diagnostic).
  */
+const RULE_ID_RE = /^[A-Za-z0-9@/.-]{1,200}$/;
 const RULE_DEFINITION_MESSAGE_RE = /^Definition for rule '([^']*)' was not found\.?$/;
-
-/** Bounded rule-id echo for tooling limitations (never free-form content). */
-const SAFE_RULE_ID_RE = /^[A-Za-z0-9/@.-]{1,80}$/;
-
-/** Bounded ESLint version token (probe evidence, never raw text). */
+const SAFE_TOOLING_RULE_ID_RE = /^[A-Za-z0-9/@.-]{1,80}$/;
 const VERSION_TOKEN_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?$/;
+const VERSION_TOKEN_MAX = 40;
+const MESSAGE_TEXT_MAX = 300;
 
 /**
  * The repo's own ESLint flat config, when present.
@@ -65,27 +76,18 @@ export function repoEslintConfig(repoRoot) {
   return null;
 }
 
-/**
- * Does the config list one of the JS-family languages (case-insensitive)?
- * @param {import('../types.mjs').ScanConfig} config
- * @returns {boolean}
- */
+/** @param {import('../types.mjs').ScanConfig} config */
 function isJsFamily(config) {
   return (config.languages ?? []).some((language) =>
     ['javascript', 'js', 'typescript'].includes(language.toLowerCase()),
   );
 }
 
-/**
- * Has TypeScript been detected (drives the repo-config selection)?
- * @param {import('../types.mjs').ScanConfig} config
- * @returns {boolean}
- */
+/** @param {import('../types.mjs').ScanConfig} config */
 function hasTypeScript(config) {
   return (config.languages ?? []).some((language) => language.toLowerCase() === 'typescript');
 }
 
-/** Map ESLint severity numbers (2 = error, 1 = warning) to our enum. */
 const SEVERITY = /** @type {Record<number, Severity>} */ ({
   2: 'medium',
   1: 'low',
@@ -94,43 +96,51 @@ const SEVERITY = /** @type {Record<number, Severity>} */ ({
 /** @typedef {import('../types.mjs').ScanConfig} ScanConfig */
 
 /**
- * One admitted application observation (legacy parse-shape, absolute path).
+ * One admitted application observation (legacy parse-shape, raw filePath).
  * @typedef {{ file: string; ruleId: string; severity: Severity; line: number | null; column: number | null; message: string }} EslintMessageItem
  */
 
 /**
  * The full C2 admission analysis of `eslint --format json` output.
  * @typedef {Object} EslintAnalysis
- * @property {boolean} parsed — the top-level structure was a JSON array.
- * @property {string | null} reason — why parsing failed, when it did.
- * @property {EslintMessageItem[]} application — admitted application observations.
- * @property {Array<{ file: string; ruleId: string | null; line: number | null; column: number | null }>} tooling — rule-definition diagnostics (bounded metadata only).
- * @property {number} rawMessages — total message entries seen.
- * @property {number} fatalMessages — fatal parse errors (`fatal:true`, ruleId null).
- * @property {number} malformedMessages — structurally invalid message entries.
- * @property {number} malformedFileRecords — non-object or filePath-less file entries.
- * @property {string[]} duplicateFiles — file records with a repeated filePath.
- * @property {string[]} evidencedFiles — repo-relative files evidenced by a file record.
- * @property {number} submittedCount — submitted target count.
- * @property {string[]} missingSubmitted — submitted targets NOT evidenced by any file record.
- * @property {{ errors: number; warnings: number; fatals: number } | null} anchors — analyzer-reported counters (null when any counter is not a safe nonnegative integer).
- * @property {{ errors: number; warnings: number; fatals: number }} derived — derived message partitions.
- * @property {{ errors: boolean; warnings: boolean; fatals: boolean } | null} reconciled — anchor-vs-derived reconciliation (null when anchors unavailable).
+ * @property {boolean} parsed
+ * @property {string | null} reason
+ * @property {EslintMessageItem[]} application
+ * @property {Array<{ file: string; ruleId: string | null; line: number | null; column: number | null }>} tooling
+ * @property {number} rawMessages
+ * @property {number} fatalMessages
+ * @property {number} toolingMessages
+ * @property {number} malformedMessages
+ * @property {number} malformedFileRecords
+ * @property {string[]} duplicateFiles
+ * @property {string[]} evidencedFiles
+ * @property {string[]} successfullyAnalyzedFiles
+ * @property {number} submittedCount
+ * @property {string[]} missingSubmitted — submitted FILE targets not evidenced by any record.
+ * @property {number} directoryTargets — submitted directory targets (coverage prefix-evidenced, never fully verifiable).
+ * @property {boolean} enumerable — every file record had an enumerable messages array.
+ * @property {boolean} perFileReconciled — per-file anchors reconcile with per-file derived partitions.
+ * @property {boolean} contradictoryCounters — a reported fatalErrorCount exceeds its errorCount.
+ * @property {{ errors: number; warnings: number; fatals: number } | null} anchors
+ * @property {{ errors: number; warnings: number; fatals: number }} derived
+ * @property {{ errors: boolean; warnings: boolean; fatals: boolean } | null} reconciled
+ * @property {{ raw: number; validApplication: number; tooling: number; malformed: number; retained: number; excluded: number } | null} partition
+ * @property {boolean} partitionReconciled
  */
 
 /**
- * Pure C2 admission analysis over `eslint --format json` output (A03):
- * validates top-level, per-file and per-message structures; partitions
- * messages into application / tooling / fatal / malformed; reconciles the
- * analyzer-reported counters against the derived partitions. Fatal messages
- * are a SUBSET of the error population (`fatalErrorCount ⊆ errorCount`), not
- * an additional population (C-R01/A03).
+ * Pure C2 admission analysis (C2-F02…F05). Message entries are enumerated
+ * from EVERY file record — including duplicate and otherwise imperfect
+ * records — so independently admissible diagnostics are never discarded
+ * because a sibling record is duplicated or malformed. Populations that
+ * cannot be enumerated stay unknown (partition null), never invented.
  * @param {string} stdout
  * @param {string} repoRoot
- * @param {string[]} submittedFiles — repo-relative submitted targets.
+ * @param {Array<{ path: string; directory: boolean }>} submitted
  * @returns {EslintAnalysis}
  */
-export function analyzeEslintOutput(stdout, repoRoot, submittedFiles) {
+export function analyzeEslintOutput(stdout, repoRoot, submitted) {
+  const submittedFiles = submitted.map((entry) => entry.path);
   const text = String(stdout ?? '').trim();
   /** @type {EslintAnalysis} */
   const analysis = {
@@ -140,15 +150,23 @@ export function analyzeEslintOutput(stdout, repoRoot, submittedFiles) {
     tooling: [],
     rawMessages: 0,
     fatalMessages: 0,
+    toolingMessages: 0,
     malformedMessages: 0,
     malformedFileRecords: 0,
     duplicateFiles: [],
     evidencedFiles: [],
+    successfullyAnalyzedFiles: [],
     submittedCount: submittedFiles.length,
     missingSubmitted: [],
+    directoryTargets: 0,
+    enumerable: true,
+    perFileReconciled: true,
+    contradictoryCounters: false,
     anchors: null,
     derived: { errors: 0, warnings: 0, fatals: 0 },
     reconciled: null,
+    partition: null,
+    partitionReconciled: false,
   };
   if (!text) {
     analysis.reason = 'eslint produced no output';
@@ -170,93 +188,169 @@ export function analyzeEslintOutput(stdout, repoRoot, submittedFiles) {
   analysis.parsed = true;
 
   const seen = new Set();
+  const perRecordStats = new Map();
   let anchorErrors = 0;
   let anchorWarnings = 0;
   let anchorFatals = 0;
-  let anchorsReliable = true;
+  let anchorsAvailable = true;
 
   for (const entry of parsed) {
+    // Structural file-record validation (C2-F04): non-object entries and
+    // records without a valid filePath are malformed records — their message
+    // contribution is unknown, never invented.
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
       analysis.malformedFileRecords += 1;
+      analysis.enumerable = false;
       continue;
     }
     const record = /** @type {Record<string, unknown>} */ (entry);
-    const filePath = typeof record.filePath === 'string' ? record.filePath : null;
+    const filePath = typeof record.filePath === 'string' && record.filePath.length > 0 ? record.filePath : null;
     if (filePath === null) {
       analysis.malformedFileRecords += 1;
+      analysis.enumerable = false;
       continue;
     }
     const file = repoRelative(filePath, repoRoot);
-    if (seen.has(file)) {
-      analysis.duplicateFiles.push(file);
-      continue;
+    if (seen.has(file)) analysis.duplicateFiles.push(file);
+    else {
+      seen.add(file);
+      analysis.evidencedFiles.push(file);
     }
-    seen.add(file);
-    analysis.evidencedFiles.push(file);
 
     const messages = Array.isArray(record.messages) ? record.messages : null;
     if (messages === null) {
-      // A file record without a messages array is structurally invalid.
+      // A file record without an enumerable messages array: the population it
+      // represents is unknown (C2-F03), never defaulted to zero.
       analysis.malformedFileRecords += 1;
+      analysis.enumerable = false;
       continue;
     }
+
+    /** @type {{ errors: number; warnings: number; fatals: number; malformed: number; fatal: number }} */
+    const stats = { errors: 0, warnings: 0, fatals: 0, malformed: 0, fatal: 0 };
 
     for (const message of messages) {
       analysis.rawMessages += 1;
       if (message === null || typeof message !== 'object' || Array.isArray(message)) {
         analysis.malformedMessages += 1;
+        stats.malformed += 1;
         continue;
       }
       const m = /** @type {Record<string, unknown>} */ (message);
+
+      // Severity: exactly 1|2 (C2-F04).
       const severity = m.severity;
       if (typeof severity !== 'number' || (severity !== 1 && severity !== 2)) {
         analysis.malformedMessages += 1;
+        stats.malformed += 1;
         continue;
       }
-      if (severity === 2) analysis.derived.errors += 1;
-      else analysis.derived.warnings += 1;
 
-      const ruleId = typeof m.ruleId === 'string' && m.ruleId.length > 0 ? m.ruleId : null;
-      const fatal = m.fatal === true;
+      // Fatal marker semantics: optional boolean; true requires severity 2
+      // AND a null ruleId (captured contract). Violations are classified
+      // malformed, never coerced into valid evidence.
+      const fatalValue = m.fatal;
+      const fatal = fatalValue === true;
+      if (fatalValue !== undefined && typeof fatalValue !== 'boolean') {
+        analysis.malformedMessages += 1;
+        stats.malformed += 1;
+        continue;
+      }
+      if (fatal && (severity !== 2 || m.ruleId !== null)) {
+        analysis.malformedMessages += 1;
+        stats.malformed += 1;
+        continue;
+      }
+
+      // Rule identifier: null (fatal) or a bounded identifier (C2-F04).
+      const ruleIdRaw = m.ruleId;
+      const ruleId = typeof ruleIdRaw === 'string' && ruleIdRaw.length > 0 ? ruleIdRaw : null;
+      if (ruleIdRaw !== null && ruleIdRaw !== undefined && ruleId === null) {
+        analysis.malformedMessages += 1;
+        stats.malformed += 1;
+        continue;
+      }
+      if (ruleId !== null && !RULE_ID_RE.test(ruleId)) {
+        analysis.malformedMessages += 1;
+        stats.malformed += 1;
+        continue;
+      }
+
+      // Message text: required string, bounded (C2-F04/A06).
+      const messageTextRaw = m.message;
+      if (typeof messageTextRaw !== 'string') {
+        analysis.malformedMessages += 1;
+        stats.malformed += 1;
+        continue;
+      }
+      const messageText = messageTextRaw.slice(0, MESSAGE_TEXT_MAX);
+
+      // Optional coordinates: absent/null = unknown; present values must be
+      // positive integers (fractional values are classified, never coerced).
+      const lineRaw = m.line;
+      const columnRaw = m.column;
+      const lineOk = lineRaw === undefined || lineRaw === null || (typeof lineRaw === 'number' && Number.isSafeInteger(lineRaw) && lineRaw > 0);
+      const columnOk = columnRaw === undefined || columnRaw === null || (typeof columnRaw === 'number' && Number.isSafeInteger(columnRaw) && columnRaw > 0);
+      if (!lineOk || !columnOk) {
+        analysis.malformedMessages += 1;
+        stats.malformed += 1;
+        continue;
+      }
+
+      // Partition into derived error/warning populations.
+      if (severity === 2) {
+        analysis.derived.errors += 1;
+        stats.errors += 1;
+      } else {
+        analysis.derived.warnings += 1;
+        stats.warnings += 1;
+      }
+
       if (fatal) {
-        // Fatal parse error: tooling population, subset of the error count.
+        // Fatal parse error: tooling population, a SUBSET of the error count,
+        // counted exactly once (C2-F02). Never a finding.
         analysis.fatalMessages += 1;
         analysis.derived.fatals += 1;
+        stats.fatals += 1;
+        stats.fatal += 1;
         continue;
       }
       if (ruleId === null) {
+        // A non-fatal message without a rule id has no supported semantic —
+        // classified malformed (unknown diagnostic class), never admitted.
         analysis.malformedMessages += 1;
+        stats.malformed += 1;
         continue;
       }
-      const messageText = typeof m.message === 'string' ? m.message : '';
       if (RULE_DEFINITION_MESSAGE_RE.test(messageText)) {
         // Rule-definition diagnostic within a valid JSON population: tooling,
-        // not an application observation. Bounded metadata only (A06) — the
-        // rule id is persisted only when it matches the bounded pattern, and
-        // the free-form message is never persisted.
-        const safeRuleId = SAFE_RULE_ID_RE.test(ruleId) ? ruleId : null;
+        // not an application observation (A03). Bounded metadata only (A06).
+        const safeRuleId = SAFE_TOOLING_RULE_ID_RE.test(ruleId) ? ruleId : null;
+        analysis.toolingMessages += 1;
         analysis.tooling.push({
           file,
           ruleId: safeRuleId,
-          line: typeof m.line === 'number' && m.line > 0 ? m.line : null,
-          column: typeof m.column === 'number' && m.column > 0 ? m.column : null,
+          line: typeof lineRaw === 'number' && lineRaw > 0 ? lineRaw : null,
+          column: typeof columnRaw === 'number' && columnRaw > 0 ? columnRaw : null,
         });
         continue;
       }
-      // Application observation (raw filePath preserved for the legacy
-      // parse contract; the provider normalizes at finding build time).
+      // Application observation (raw filePath preserved for the legacy parse
+      // contract; the provider normalizes at finding build time).
       analysis.application.push({
         file: filePath,
         ruleId,
         severity: SEVERITY[severity],
-        line: typeof m.line === 'number' && m.line > 0 ? m.line : null,
-        column: typeof m.column === 'number' && m.column > 0 ? m.column : null,
+        line: typeof lineRaw === 'number' && lineRaw > 0 ? lineRaw : null,
+        column: typeof columnRaw === 'number' && columnRaw > 0 ? columnRaw : null,
         message: messageText,
       });
     }
 
-    // Analyzer-reported counters (independent anchors): validated as safe
-    // nonnegative integers — otherwise the anchors are unreliable (unknown).
+    perRecordStats.set(file, stats);
+
+    // Per-record anchors (C2-F02): reconciled INDEPENDENTLY per file. Missing
+    // or invalid counters make the anchors unavailable (unknown), never zero.
     const errorCount = record.errorCount;
     const warningCount = record.warningCount;
     const fatalErrorCount = record.fatalErrorCount;
@@ -264,23 +358,72 @@ export function analyzeEslintOutput(stdout, repoRoot, submittedFiles) {
       anchorErrors += errorCount;
       anchorWarnings += warningCount;
       anchorFatals += fatalErrorCount;
-      // A fatal count exceeding the error count is a contradictory anchor.
-      if (fatalErrorCount > errorCount) anchorsReliable = false;
+      if (fatalErrorCount > errorCount) analysis.contradictoryCounters = true;
+      if (errorCount !== stats.errors || warningCount !== stats.warnings || fatalErrorCount !== stats.fatals) {
+        analysis.perFileReconciled = false;
+      }
     } else {
-      anchorsReliable = false;
+      anchorsAvailable = false;
     }
   }
 
-  if (anchorsReliable) {
+  if (anchorsAvailable) {
     analysis.anchors = { errors: anchorErrors, warnings: anchorWarnings, fatals: anchorFatals };
+    // Aggregate AND per-file reconciliation must both hold (C2-F02).
+    const aggregateOk = anchorErrors === analysis.derived.errors && anchorWarnings === analysis.derived.warnings && anchorFatals === analysis.derived.fatals;
     analysis.reconciled = {
-      errors: anchorErrors === analysis.derived.errors,
-      warnings: anchorWarnings === analysis.derived.warnings,
-      fatals: anchorFatals === analysis.derived.fatals && anchorFatals <= anchorErrors,
+      errors: aggregateOk && analysis.perFileReconciled,
+      warnings: aggregateOk && analysis.perFileReconciled,
+      fatals: aggregateOk && analysis.perFileReconciled && !analysis.contradictoryCounters,
     };
   }
 
-  analysis.missingSubmitted = submittedFiles.filter((file) => !seen.has(file));
+  // C1 partition predicates consumed verbatim (C2-F02/C2-F03): raw =
+  // validApplication + tooling + malformed over the enumerable population,
+  // and validApplication = retained + excluded BEFORE normalization and
+  // deduplication. Non-enumerable populations stay unknown.
+  if (analysis.enumerable) {
+    const validApplication = analysis.application.length;
+    const tooling = analysis.fatalMessages + analysis.toolingMessages;
+    analysis.partition = {
+      raw: analysis.rawMessages,
+      validApplication,
+      tooling,
+      malformed: analysis.malformedMessages,
+      retained: validApplication,
+      excluded: 0,
+    };
+    analysis.partitionReconciled =
+      admissionPartitionReconciled({
+        raw: analysis.rawMessages,
+        validApplication,
+        tooling,
+        malformed: analysis.malformedMessages,
+      }) && retainedExcludedPartitionReconciled({ validApplication, retained: validApplication, excluded: 0 });
+  }
+
+  // Successfully analyzed files (C2-F05): an evidenced, enumerable record
+  // with zero fatal and zero malformed messages. Fatal or malformed records
+  // are never proof of successful analysis.
+  analysis.successfullyAnalyzedFiles = analysis.evidencedFiles.filter((file) => {
+    const stats = perRecordStats.get(file);
+    return stats !== undefined && stats.fatal === 0 && stats.malformed === 0;
+  });
+
+  // Submitted-target coverage (C2-F05): FILE targets must be evidenced by a
+  // record (the captured contract evidences clean files); DIRECTORY targets
+  // are prefix-covered by any evidenced file beneath them but their full
+  // coverage can never be independently verified from evidence alone.
+  analysis.directoryTargets = submitted.filter((entry) => entry.directory).length;
+  analysis.missingSubmitted = submitted
+    .filter((entry) => {
+      if (entry.directory) return false;
+      if (seen.has(entry.path)) return false;
+      // A directory-covered file is not missing — but only exact file
+      // evidence satisfies the completeness proposition.
+      return ![...seen].some((file) => file.startsWith(`${entry.path}/`));
+    })
+    .map((entry) => entry.path);
   return analysis;
 }
 
@@ -299,7 +442,7 @@ function repoRelative(location, repoRoot) {
 
 /**
  * Legacy parse contract (parsers fixtures): admitted APPLICATION
- * observations only, with absolute file paths. Fatal and tooling messages are
+ * observations only, with raw file paths. Fatal and tooling messages are
  * never returned here. Non-JSON / empty input → [].
  * @param {string} stdout
  * @returns {EslintMessageItem[]}
@@ -336,8 +479,8 @@ function toFinding(item, repoRoot) {
 
 /**
  * An informational tooling record (D02): non-scoring, distinguishable and
- * safe under the remediation contracts (advisory ⇒ review-class prompts,
- * never mandatory fixes). Carries bounded metadata only — no message text.
+ * safe under the remediation contracts. Bounded metadata only — no message
+ * text.
  * @param {{ file: string; ruleId: string | null; line: number | null; column: number | null }} item
  * @returns {Finding}
  */
@@ -370,17 +513,22 @@ function toToolingFinding(item) {
 
 /**
  * Probe the analyzer's own declared version in the analysis invocation
- * context (same cwd). Bounded token only; probe failures stay unresolved.
- * @param {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status: number | null; stdout: string }>} probeRunner
+ * context. The probe outcome is classified by the shared C1 contract —
+ * raw observations pass through unchanged (C2-F01/F06): only a zero-exit
+ * conclusion is accepted; missing or contradictory observations never count
+ * as a successful declaration. The whole token is bounded.
+ * @param {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }>} probeRunner
  * @param {string} cwd
  * @returns {Promise<string | null>}
  */
 async function probeEslintVersion(probeRunner, cwd) {
   try {
-    const { status, stdout } = await probeRunner('eslint', ['--version'], { cwd });
-    if (status !== 0) return null;
-    const match = String(stdout).trim().match(VERSION_TOKEN_RE);
-    return match ? match[0] : null;
+    const capture = await probeRunner('eslint', ['--version'], { cwd });
+    const outcome = classifyProcessOutcome(capture.status, capture.signal);
+    if (outcome.conclusion !== 'zero-exit') return null;
+    const token = String(capture.stdout ?? '').trim();
+    if (token.length > VERSION_TOKEN_MAX || !VERSION_TOKEN_RE.test(token)) return null;
+    return token;
   } catch {
     return null;
   }
@@ -388,16 +536,15 @@ async function probeEslintVersion(probeRunner, cwd) {
 
 /**
  * Create the ESLint provider over injectable runner seams (production uses
- * `runCommandCapture`; deterministic fixtures inject scripted runners — the
- * WP1-B orchestration pattern). The default export below is the registry
- * instance; the provider graph shape is unchanged.
- * @param {{ attemptRunner?: (command: string, args: string[], opts: { cwd?: string; timeoutMs?: number }) => Promise<{ status: number | null; stdout: string; stderr?: string; signal?: string | null }>; probeRunner?: (command: string, args: string[], opts: { cwd?: string }) => Promise<{ status: number | null; stdout: string }> }} [deps]
+ * `runCommandCapture`; deterministic fixtures inject scripted runners). The
+ * default export below is the registry instance.
+ * @param {{ attemptRunner?: (command: string, args: string[], opts: { cwd?: string; timeoutMs?: number }) => Promise<{ status?: number | null; stdout?: string; stderr?: string; signal?: string | null }>; probeRunner?: (command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }> }} [deps]
  * @returns {Provider}
  */
 export function createEslintProvider(deps = {}) {
   const attemptRunner =
     deps.attemptRunner ??
-    /** @type {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status: number | null; stdout: string; stderr?: string; signal?: string | null }>} */ (runCommandCapture);
+    /** @type {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }>} */ (runCommandCapture);
   const probeRunner = deps.probeRunner ?? attemptRunner;
 
   /** @type {Provider} */
@@ -413,8 +560,6 @@ export function createEslintProvider(deps = {}) {
         return [];
       }
 
-      // TypeScript repos use their own flat config (REG-023); everyone else
-      // gets the shipped deterministic core config. Provenance is persisted.
       const repoConfig = hasTypeScript(config) ? repoEslintConfig(ctx.repoRoot) : null;
       const configArg = repoConfig ?? ESLINT_CONFIG;
       const configProvenance = repoConfig
@@ -426,19 +571,26 @@ export function createEslintProvider(deps = {}) {
         ['--config', configArg, '--format', 'json', '--no-warn-ignored', ...targets],
         { cwd: ctx.repoRoot },
       );
-      // C1 contract: the raw (status, signal) pair is classified by the shared
-      // process-outcome classifier — the outcome never asserts findings.
-      const outcome = classifyProcessOutcome(capture.status, capture.signal ?? null);
-      const exitStatus = outcome.status; // validated safe nonnegative integer or null
+      // C1 contract (C2-F01): raw observations pass through UNCHANGED —
+      // missing ≠ null ≠ malformed ≠ valid.
+      const outcome = classifyProcessOutcome(capture.status, capture.signal);
+      const exitStatus = outcome.status;
 
-      const submitted = targets.map((target) => repoRelative(target, ctx.repoRoot));
-      const analysis = analyzeEslintOutput(capture.stdout, ctx.repoRoot, submitted);
+      const submitted = targets.map((target) => {
+        let directory = false;
+        try {
+          directory = statSync(target).isDirectory();
+        } catch {
+          directory = false;
+        }
+        return { path: repoRelative(target, ctx.repoRoot), directory };
+      });
+      const analysis = analyzeEslintOutput(capture.stdout ?? '', ctx.repoRoot, submitted);
       const version = await probeEslintVersion(probeRunner, ctx.repoRoot);
       const launcher = resolveBinary('eslint');
 
-      // A03: the invocation-compatible outcome classes are the documented
-      // ESLint contract (exit 0/1/2 with a null signal). Any other non-zero
-      // exit is UNSUPPORTED and never establishes complete analysis.
+      // Invocation-compatible outcomes (A03): the documented ESLint contract
+      // is exit 0/1/2 with a null signal observation.
       const compatible =
         outcome.conclusion === 'zero-exit' ||
         (outcome.conclusion === 'non-zero-exit' && exitStatus !== null && (exitStatus === 1 || exitStatus === 2));
@@ -457,16 +609,7 @@ export function createEslintProvider(deps = {}) {
       const toolingFindings = analysis.tooling.map((item) => toToolingFinding(item));
       const allFindings = [...findings, ...toolingFindings];
 
-      // C1/C2 accounting: population partitions reconciled before
-      // normalization/deduplication. valid-application = retained (no
-      // intentional exclusions in the eslint admission).
-      const partitionReconciled =
-        analysis.reconciled !== null &&
-        analysis.reconciled.errors &&
-        analysis.reconciled.warnings &&
-        analysis.reconciled.fatals;
-
-        if (!analysis.parsed) {
+      if (!analysis.parsed) {
         declaredStatus = 'failed';
         completeness = 'unknown';
         if (configFailureClass) {
@@ -480,54 +623,84 @@ export function createEslintProvider(deps = {}) {
           limitations.push(`eslint produced no parseable output (${analysis.reason})`);
         }
       } else {
-        // Parse-based admission succeeded. Establish what the evidence shows.
         /** @type {string[]} */
         const incompleteness = [];
         if (!compatible) incompleteness.push(`invocation outcome: ${outcome.reason}`);
         if (unsupportedExit) incompleteness.push(`unsupported exit status ${exitStatus}`);
         if (configFailureClass) incompleteness.push('configuration/tooling failure class (exit 2)');
         if (analysis.fatalMessages > 0) incompleteness.push(`${analysis.fatalMessages} fatal parse error(s) — files not fully analyzed`);
-        if (analysis.tooling.length > 0) incompleteness.push(`${analysis.tooling.length} rule-definition diagnostic(s) — those rules did not run`);
+        if (analysis.toolingMessages > 0) incompleteness.push(`${analysis.toolingMessages} rule-definition diagnostic(s) — those rules did not run`);
         if (analysis.malformedMessages > 0) incompleteness.push(`${analysis.malformedMessages} malformed message entrie(s)`);
         if (analysis.malformedFileRecords > 0) incompleteness.push(`${analysis.malformedFileRecords} malformed file record(s)`);
         if (analysis.duplicateFiles.length > 0) incompleteness.push(`${analysis.duplicateFiles.length} duplicate file record(s)`);
-        if (analysis.missingSubmitted.length > 0) incompleteness.push(`${analysis.missingSubmitted.length} submitted target(s) not evidenced in the lint output`);
-        if (analysis.reconciled !== null && !partitionReconciled) incompleteness.push('analyzer counters do not reconcile with the admitted message partitions');
-        if (analysis.reconciled === null) incompleteness.push('analyzer counters unavailable — reconciliation not verifiable');
+        if (analysis.missingSubmitted.length > 0) incompleteness.push(`${analysis.missingSubmitted.length} submitted target(s) not evidenced — no skip inference`);
+        if (analysis.contradictoryCounters) incompleteness.push('contradictory reported counters');
+        if (analysis.reconciled !== null && (!analysis.reconciled.errors || !analysis.reconciled.warnings || !analysis.reconciled.fatals)) {
+          incompleteness.push(analysis.perFileReconciled ? 'aggregate counters do not reconcile with the admitted message partitions' : 'per-file counters do not reconcile with the admitted message partitions');
+        }
+        if (!analysis.partitionReconciled && analysis.partition !== null) incompleteness.push('admission partitions do not reconcile');
+        if (analysis.partition === null) incompleteness.push('diagnostic population not fully enumerable');
 
-        if (incompleteness.length === 0) {
-          // A03 positive bounded completeness proposition — ALL conditions:
-          // capture ok (by construction), compatible outcome, parsed array,
-          // zero malformed/duplicate/fatal/tooling, every submitted target
-          // evidenced, counters reconciled.
+        const coverageUnverifiable = analysis.directoryTargets > 0;
+        if (incompleteness.length === 0 && analysis.reconciled !== null && analysis.partitionReconciled && !coverageUnverifiable) {
+          // A03 positive bounded completeness proposition — ALL conditions hold.
           completeness = 'complete';
-        } else {
+        } else if (incompleteness.length > 0) {
+          // Established incompleteness or contradictory evidence.
           completeness = 'partial';
           declaredStatus = 'partially-completed';
           semanticContext = 'incomplete';
           for (const note of incompleteness) limitations.push(`eslint ${note}`);
+        } else if (coverageUnverifiable) {
+          // Directory targets: coverage is prefix-evidenced but full coverage
+          // can never be independently verified from evidence alone (C2-F05).
+          completeness = 'unknown';
+          declaredStatus = 'partially-completed';
+          limitations.push('eslint directory target coverage not independently verifiable');
+        } else {
+          // No incompleteness established, but the completeness proposition
+          // cannot be VERIFIED (unavailable counters) — unresolved stays
+          // unresolved; it is never reported as complete (C2-F02).
+          completeness = 'unknown';
+          declaredStatus = 'partially-completed';
+          limitations.push('eslint reconciliation not verifiable (reported counters unavailable)');
         }
         limitations.push(`eslint config provenance: ${configProvenance}${semanticContext === 'incomplete' ? ' — analysis incomplete' : ''}`);
       }
+
+      // Identity (C2-F06): launcher resolution and version declaration are
+      // distinct evidence layers; failures are disclosed separately and no
+      // exact executed-identity claim is made.
+      if (launcher.path === null) limitations.push('eslint identity: launcher not resolved');
+      else if (version === null) limitations.push('eslint identity: version declaration unavailable');
 
       const effectiveIdentity = {
         binary: launcher.path,
         version,
         provenance: /** @type {'path' | 'project-local' | 'declared' | 'unknown'} */ (launcher.path ? 'path' : 'unknown'),
       };
-      // A05: identity evidence is recorded at its actual strength. The version
-      // probe is a separate invocation; no claim of exact executed identity is
-      // made, and an unavailable declaration stays honestly disclosed.
-      if (version === null) limitations.push('eslint identity: launcher resolved, version declaration unavailable');
+
+      // Target/file population semantics (C2-F05): eligibleFiles is only a
+      // reliable numeric proposition when every submitted target is an
+      // existing FILE; directory targets make it unknown. Skips are never
+      // inferred from missing evidence — skippedFiles stays null.
+      let eligibleFiles = /** @type {number | null} */ (null);
+      try {
+        if (submitted.length > 0 && targets.every((target) => statSync(target).isFile())) {
+          eligibleFiles = submitted.length;
+        }
+      } catch {
+        eligibleFiles = null;
+      }
 
       return {
         findings: allFindings,
         status: declaredStatus ?? undefined,
         limitations: limitations.length > 0 ? limitations : undefined,
         counts: {
-          eligibleFiles: submitted.length,
-          analyzedFiles: analysis.parsed ? analysis.evidencedFiles.length : null,
-          skippedFiles: analysis.parsed ? analysis.missingSubmitted.length : null,
+          eligibleFiles,
+          analyzedFiles: analysis.parsed ? analysis.successfullyAnalyzedFiles.length : null,
+          skippedFiles: null,
           executedRules: null,
         },
         completeness,
