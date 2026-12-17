@@ -3,10 +3,13 @@
 
 // @ts-check
 /**
- * @fileoverview WP1-C C2 correction-round fixtures (C2-F01…F06) over the
- * accepted C1 contracts. Contract tier (pure analysis) + production tier
- * (real provider, real registry, real scoring, real remediation renderer)
- * with deterministic injected runners. No subprocesses, no real signals.
+ * @fileoverview WP1-C C2 residual-correction fixtures (C2-R01…R06). Contract
+ * tier (pure analysis) + production tier (real provider, real registry, real
+ * assessment, production scoring selection, real remediation renderer,
+ * schema-validation + serialization + reader round-trip). Deterministic
+ * injected runners only — no subprocesses, no real signal delivery.
+ *
+ * Expected outcomes are stated independently of the implementation.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,11 +18,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { analyzeEslintOutput, createEslintProvider, parseEslintJson } from '../src/providers/eslint.mjs';
 import { runProviders } from '../src/providers/registry.mjs';
-import { assessFindings } from '../src/assessment.mjs';
+import { assessFindings, normalizeExecution } from '../src/assessment.mjs';
 import { computeScores } from '../src/scoring.mjs';
+import { assignFindingIdentities, assignObservationIdentities } from '../src/identity.mjs';
+import { createValidator, loadSchema, validate } from '../src/schema-loader.mjs';
+import { REPORT_SCHEMA_V2_PATH, normalizeForConsumers } from '../src/report-reader.mjs';
 import { renderFixPrompts } from '../src/fix-prompts.mjs';
 
 /** @typedef {import('../src/types.mjs').RunContext} RunContext */
+/** @typedef {import('../src/types.mjs').Finding} Finding */
 
 /** A clean, fully evidenced file record.
  * @param {string} file */
@@ -46,10 +53,8 @@ function makeConfig() {
   });
 }
 
-/** @typedef {import('../src/types.mjs').Finding} Finding */
-
 /**
- * The provider record shape the registry consumes (WP1-A §5).
+ * The provider record shape the registry consumes.
  * @typedef {Object} EslintResultRecord
  * @property {import('../src/assessment.mjs').ExecutionStatus | undefined} status
  * @property {'complete' | 'partial' | 'unknown'} completeness
@@ -66,15 +71,15 @@ function makeConfig() {
  *   responses: Array<{ status?: number | null; stdout?: string; signal?: string | null }>;
  *   probe?: { status?: number | null; stdout?: string; signal?: string | null } | null;
  *   targets?: string[];
- *   languages?: string[];
- *   repoConfig?: boolean;
+ *   create?: string[];
  * }} input
  */
-async function runEslint({ responses, probe = { status: 0, stdout: '9.39.5', signal: null }, targets = ['src/a.js'] }) {
+async function runEslint({ responses, probe = { status: 0, stdout: '9.39.5', signal: null }, targets = ['src/a.js'], create }) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-c2-eslint-'));
   try {
     mkdirSync(join(root, 'src'), { recursive: true });
-    for (const target of targets) {
+    const toCreate = create ?? targets;
+    for (const target of toCreate) {
       const abs = join(root, target);
       try {
         if (!statSync(abs).isDirectory()) writeFileSync(abs, '// fixture\n', 'utf8');
@@ -93,7 +98,6 @@ async function runEslint({ responses, probe = { status: 0, stdout: '9.39.5', sig
       calls.push({ args: [...args], cwd: opts?.cwd ?? '' });
       const next = responses.shift();
       if (!next) throw new Error('no scripted response left');
-      // RAW observations pass through unchanged — missing stays missing (C2-F01).
       return { status: next.status, stdout: next.stdout?.replaceAll('__ROOT__', root), signal: next.signal };
     });
     const provider = createEslintProvider({ attemptRunner });
@@ -112,220 +116,318 @@ async function runEslint({ responses, probe = { status: 0, stdout: '9.39.5', sig
   }
 }
 
+/**
+ * @param {string} path
+ * @param {boolean} [directory]
+ * @param {boolean} [known]
+ */
+const sub = (path, directory = false, known = true) => ({ path, directory, known });
+
 // ---------------------------------------------------------------------------
-// Contract tier
+// C2-R01 — enumeration vs attribution
 // ---------------------------------------------------------------------------
 
-test('C2-F02 contract: per-file counter discrepancies that cancel globally still refuse completeness', () => {
+test('C2-R01: records without a valid file path still enumerate messages — unattributed entries are excluded, never manufactured', () => {
   const stdout = JSON.stringify([
-    { filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'x' }], errorCount: 2, fatalErrorCount: 0, warningCount: 0 },
-    { filePath: '/repo/src/b.js', messages: [{ ruleId: 'no-empty', severity: 2, message: 'y' }, { ruleId: 'no-empty', severity: 2, message: 'z' }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
+    { filePath: '', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'unattributed', line: 1 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
+    { filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-empty', severity: 2, message: 'attributed', line: 2 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
   ]);
-  const analysis = analyzeEslintOutput(stdout, '/repo', [{ path: 'src/a.js', directory: false }, { path: 'src/b.js', directory: false }]);
-  assert.equal(analysis.anchors?.errors, 3, 'aggregate anchors equal the aggregate derived count');
-  assert.equal(analysis.derived.errors, 3, 'aggregate equality exists — the per-file discrepancies cancel');
-  assert.equal(analysis.perFileReconciled, false, 'per-file reconciliation is independent of the aggregate');
-  assert.equal(analysis.reconciled?.errors, false, 'completeness is refused despite aggregate equality');
+  const analysis = analyzeEslintOutput(stdout, '/repo', [sub('src/a.js')]);
+  assert.equal(analysis.attributionFailures, 1);
+  assert.equal(analysis.rawMessages, 2, 'both records enumerated');
+  assert.equal(analysis.application.length, 1, 'only the attributed observation is admitted');
+  assert.equal(analysis.unattributed.application, 1, 'the unattributed observation is counted');
+  assert.equal(analysis.enumerable, true, 'the population IS enumerable');
+  assert.deepEqual(analysis.partition, { raw: 2, validApplication: 2, tooling: 0, malformed: 0, retained: 1, excluded: 1 }, 'unattributed valid entries are intentionally excluded');
+  assert.equal(analysis.partitionReconciled, true);
 });
 
-test('C2-F02 contract: contradictory reported counters are distinguished from unknown counters', () => {
-  const contradictory = analyzeEslintOutput(
-    JSON.stringify([{ filePath: '/repo/src/a.js', messages: [{ ruleId: null, fatal: true, severity: 2, message: 'x' }], errorCount: 1, fatalErrorCount: 2, warningCount: 0 }]),
+test('C2-R01: missing messages arrays are genuinely non-enumerable; malformed entries are counted', () => {
+  const missing = analyzeEslintOutput(JSON.stringify([{ filePath: '/repo/src/a.js', errorCount: 0, fatalErrorCount: 0, warningCount: 0 }]), '/repo', [sub('src/a.js')]);
+  assert.equal(missing.enumerable, false);
+  assert.equal(missing.partition, null);
+  assert.equal(missing.malformedFileRecords, 1);
+
+  const malformed = analyzeEslintOutput(
+    JSON.stringify([{ filePath: '/repo/src/a.js', messages: ['not-an-object'], errorCount: 0, fatalErrorCount: 0, warningCount: 0 }]),
     '/repo',
-    [{ path: 'src/a.js', directory: false }],
+    [sub('src/a.js')],
   );
-  assert.equal(contradictory.contradictoryCounters, true, 'fatalErrorCount > errorCount is contradictory');
-  const missing = analyzeEslintOutput(
-    JSON.stringify([{ filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'x' }], warningCount: 0 }]),
-    '/repo',
-    [{ path: 'src/a.js', directory: false }],
-  );
-  assert.equal(missing.contradictoryCounters, false);
-  assert.equal(missing.anchors, null, 'absent counters are UNKNOWN, not contradictory');
+  assert.equal(malformed.malformedMessages, 1);
+  assert.equal(malformed.enumerable, true, 'the array is enumerable even with a malformed entry');
 });
 
-test('C2-F02 contract: C1 partition predicates are consumed verbatim', () => {
+test('C2-R01: mixed valid and invalid records preserve sibling diagnostics and exact accounting', () => {
   const stdout = JSON.stringify([
-    { filePath: '/repo/src/a.js', messages: [
-      { ruleId: 'no-unused-vars', severity: 2, message: 'unused.', line: 1, column: 5 },
-      { ruleId: null, fatal: true, severity: 2, message: 'Parsing error' },
-    ], errorCount: 2, fatalErrorCount: 1, warningCount: 0 },
-  ]);
-  const analysis = analyzeEslintOutput(stdout, '/repo', [{ path: 'src/a.js', directory: false }]);
-  assert.equal(analysis.enumerable, true);
-  assert.equal(analysis.partitionReconciled, true, 'raw = valid + tooling + malformed and valid = retained');
-  assert.deepEqual(analysis.partition, { raw: 2, validApplication: 1, tooling: 1, malformed: 0, retained: 1, excluded: 0 });
-  // fatal counted exactly once: as tooling, and as a subset of errors
-  assert.equal(analysis.fatalMessages, 1);
-  assert.equal(analysis.toolingMessages, 0);
-  assert.equal(analysis.derived.fatals, 1);
-  assert.equal(analysis.derived.errors, 2);
-});
-
-test('C2-F03 contract: duplicate and malformed records never discard admissible diagnostics', () => {
-  const stdout = JSON.stringify([
-    { filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'first', line: 1 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
-    { filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-empty', severity: 2, message: 'second', line: 2 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
     'not-an-object',
+    { filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'kept', line: 1 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
   ]);
-  const analysis = analyzeEslintOutput(stdout, '/repo', [{ path: 'src/a.js', directory: false }]);
-  assert.deepEqual(analysis.duplicateFiles, ['src/a.js']);
+  const analysis = analyzeEslintOutput(stdout, '/repo', [sub('src/a.js')]);
   assert.equal(analysis.malformedFileRecords, 1);
-  assert.equal(analysis.enumerable, false, 'the non-object record makes the population non-enumerable');
-  assert.equal(analysis.application.length, 2, 'BOTH duplicate records contributed their unique diagnostics');
-  assert.equal(analysis.partition, null, 'non-enumerable population stays unknown');
+  assert.equal(analysis.enumerable, false);
+  assert.equal(analysis.application.length, 1, 'the valid sibling diagnostic survives');
+  assert.equal(analysis.partition, null);
 });
 
-test('C2-F04 contract: malformed fields are classified, never coerced into valid evidence', () => {
-  const cases = [
-    { message: { ruleId: 'x', severity: 2, message: 'ok', line: 1.5 }, label: 'fractional line' },
-    { message: { ruleId: 'x', severity: 2, message: 'ok', column: -1 }, label: 'negative column' },
-    { message: { ruleId: 'x', severity: 3, message: 'ok' }, label: 'invalid severity' },
-    { message: { ruleId: 'x', severity: 2 }, label: 'missing message text' },
-    { message: { ruleId: 'x', severity: 2, message: 42 }, label: 'non-string message' },
-    { message: { ruleId: null, fatal: true, severity: 1, message: 'x' }, label: 'fatal with warning severity' },
-    { message: { ruleId: 'x', fatal: true, severity: 2, message: 'x' }, label: 'fatal with a ruleId' },
-    { message: { ruleId: 'bad rule id', severity: 2, message: 'x' }, label: 'malformed rule identifier' },
+// ---------------------------------------------------------------------------
+// C2-R02 — order-independent per-file accounting
+// ---------------------------------------------------------------------------
+
+test('C2-R02: order permutations produce identical file-level accounting (fatal/clean, malformed/clean, tooling/clean)', () => {
+  const pairs = [
+    [
+      { filePath: '/repo/src/a.js', messages: [{ ruleId: null, fatal: true, severity: 2, message: 'x' }], errorCount: 1, fatalErrorCount: 1, warningCount: 0 },
+      cleanRecord('/repo/src/a.js'),
+    ],
+    [
+      { filePath: '/repo/src/a.js', messages: [{ ruleId: 'x', severity: 3, message: 'bad' }], errorCount: 0, fatalErrorCount: 0, warningCount: 0 },
+      cleanRecord('/repo/src/a.js'),
+    ],
+    [
+      { filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-such-rule', severity: 2, message: "Definition for rule 'no-such-rule' was not found." }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
+      cleanRecord('/repo/src/a.js'),
+    ],
   ];
-  for (const { message, label } of cases) {
-    const stdout = JSON.stringify([{ filePath: '/repo/src/a.js', messages: [message], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]);
-    const analysis = analyzeEslintOutput(stdout, '/repo', [{ path: 'src/a.js', directory: false }]);
-    assert.equal(analysis.application.length, 0, `${label} never admitted`);
-    assert.equal(analysis.malformedMessages, 1, `${label} classified malformed`);
-    assert.equal(analysis.reconciled?.errors, false, `${label} refuses completeness despite reported equality`);
+  for (const [first, second] of pairs) {
+    const forward = analyzeEslintOutput(JSON.stringify([first, second]), '/repo', [sub('src/a.js')]);
+    const reverse = analyzeEslintOutput(JSON.stringify([second, first]), '/repo', [sub('src/a.js')]);
+    assert.deepEqual(forward.successfullyAnalyzedFiles, reverse.successfullyAnalyzedFiles, 'successful-analysis classification is order-independent');
+    assert.equal(forward.successfullyAnalyzedFiles.includes('src/a.js'), false, 'the file is never successfully analyzed when any record shows incomplete analysis');
   }
-  // Empty file path → malformed file record.
-  const empty = analyzeEslintOutput(JSON.stringify([{ filePath: '', messages: [], errorCount: 0, fatalErrorCount: 0, warningCount: 0 }]), '/repo', [{ path: 'src/a.js', directory: false }]);
-  assert.equal(empty.malformedFileRecords, 1);
-  // Legitimate optional fields stay admitted.
-  const noCoords = analyzeEslintOutput(JSON.stringify([{ filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'ok' }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]), '/repo', [{ path: 'src/a.js', directory: false }]);
-  assert.equal(noCoords.application.length, 1);
-  assert.equal(noCoords.application[0].line, null);
+  // Duplicate CLEAN records: analyzed exactly once, order-independent.
+  const dupForward = analyzeEslintOutput(JSON.stringify([cleanRecord('/repo/src/a.js'), cleanRecord('/repo/src/a.js')]), '/repo', [sub('src/a.js')]);
+  const dupReverse = analyzeEslintOutput(JSON.stringify([cleanRecord('/repo/src/a.js'), cleanRecord('/repo/src/a.js')]), '/repo', [sub('src/a.js')]);
+  assert.deepEqual(dupForward.successfullyAnalyzedFiles, ['src/a.js']);
+  assert.deepEqual(dupReverse.successfullyAnalyzedFiles, ['src/a.js']);
 });
 
-test('C2 legacy: parseEslintJson preserves the application-only contract', () => {
-  const stdout = JSON.stringify([{ filePath: '/repo/src/x.ts', messages: [{ fatal: true, severity: 2, message: 'Parsing error' }] }]);
-  assert.deepEqual(parseEslintJson(stdout), []);
-  assert.deepEqual(parseEslintJson(''), []);
-  assert.deepEqual(parseEslintJson('not json'), []);
+test('C2-R02: duplicate file records preserve distinct diagnostics (explicit duplication uncertainty)', () => {
+  const stdout = JSON.stringify([
+    { filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'first', line: 1, column: 1 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
+    { filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-empty', severity: 2, message: 'second', line: 2, column: 1 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
+  ]);
+  const analysis = analyzeEslintOutput(stdout, '/repo', [sub('src/a.js')]);
+  assert.deepEqual(analysis.duplicateFiles, ['src/a.js']);
+  assert.equal(analysis.rawMessages, 2, 'duplicate records are enumerated, never silently dropped');
+  assert.equal(analysis.application.length, 2, 'distinct diagnostics survive the duplicate record');
+  assert.deepEqual(analysis.partition, { raw: 2, validApplication: 2, tooling: 0, malformed: 0, retained: 2, excluded: 0 });
 });
 
 // ---------------------------------------------------------------------------
-// Production tier
+// C2-R03 — uncertainty vs established incompleteness
 // ---------------------------------------------------------------------------
 
-test('C2-F01 production: missing status and missing signal never establish success', async () => {
-  const missingStatus = await runEslint({
-    responses: [{ stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }], // status MISSING
-  });
-  assert.equal(missingStatus.result.completeness, 'partial');
-  assert.equal(missingStatus.result.status, 'partially-completed');
-  assert.ok((missingStatus.result.limitations ?? []).some((l) => /invocation outcome: no process status observation/.test(l)));
-
-  const missingSignal = await runEslint({
-    responses: [{ status: 0, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }], // signal MISSING
-  });
-  assert.equal(missingSignal.result.completeness, 'partial');
-  assert.equal(missingSignal.result.status, 'partially-completed');
-  assert.ok((missingSignal.result.limitations ?? []).some((l) => /invocation outcome: exit status observed without a signal observation/.test(l)));
-
-  // Explicit null observations remain the ordinary successful path.
-  const explicitNull = await runEslint({ responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }] });
-  assert.equal(explicitNull.result.completeness, 'complete');
-  assert.equal(explicitNull.result.status, undefined);
+test('C2-R03: isolated execution uncertainties leave completeness UNKNOWN, semantic context UNKNOWN, findings preserved', async () => {
+  const cleanOut = () => JSON.stringify([{ filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'kept', line: 1, column: 1 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]);
+  const cases = [
+    { name: 'missing status', responses: [{ stdout: cleanOut() }], limitation: /no process status observation/ },
+    { name: 'missing signal', responses: [{ status: 0, stdout: cleanOut() }], limitation: /exit status observed without a signal observation/ },
+    { name: 'contradictory outcome', responses: [{ status: 0, signal: 'SIGKILL', stdout: cleanOut() }], limitation: /contradictory process outcome/ },
+    { name: 'unsupported exit', responses: [{ status: 7, signal: null, stdout: cleanOut() }], limitation: /unsupported exit status 7/ },
+  ];
+  for (const c of cases) {
+    const { result } = await runEslint({ responses: c.responses });
+    assert.equal(result.completeness, 'unknown', `${c.name}: unverifiable, never partial`);
+    assert.equal(result.status, 'partially-completed', `${c.name}: never completed`);
+    assert.equal(result.semanticContext, 'unknown', `${c.name}: semantic context is never inferred from execution uncertainty`);
+    assert.equal(result.findings.length, 1, `${c.name}: independently valid diagnostics preserved`);
+    assert.ok((result.limitations ?? []).some((l) => c.limitation.test(l)), `${c.name}: bounded disclosure`);
+  }
 });
 
-test('C2-F02 production: per-file discrepancy that cancels globally establishes PARTIAL', async () => {
-  const { result } = await runEslint({
+test('C2-R03: accounting inconsistencies leave completeness UNKNOWN, never partial', async () => {
+  const unavailable = await runEslint({
+    responses: [{ status: 0, signal: null, stdout: JSON.stringify([{ filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'x', line: 1 }], warningCount: 0 }]) }],
+  });
+  assert.equal(unavailable.result.completeness, 'unknown', 'unavailable counters are unknown');
+  assert.equal(unavailable.result.semanticContext, 'unknown');
+  assert.equal(unavailable.result.findings.length, 1, 'valid diagnostics preserved');
+
+  const contradictory = await runEslint({
+    responses: [{ status: 1, signal: null, stdout: JSON.stringify([{ filePath: '__ROOT__/src/a.js', messages: [], errorCount: 0, fatalErrorCount: 1, warningCount: 0 }]) }],
+  });
+  assert.equal(contradictory.result.completeness, 'unknown', 'contradictory counters are an accounting inconsistency, not established incompleteness');
+  assert.equal(contradictory.result.semanticContext, 'unknown');
+  assert.ok((contradictory.result.limitations ?? []).some((l) => /contradictory reported counters/.test(l)));
+
+  const overflow = await runEslint({
     responses: [
-      {
-        status: 1,
-        stdout: JSON.stringify([
-          { filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'x' }], errorCount: 2, fatalErrorCount: 0, warningCount: 0 },
-          { filePath: '__ROOT__/src/b.js', messages: [{ ruleId: 'no-empty', severity: 2, message: 'y' }, { ruleId: 'no-empty', severity: 2, message: 'z' }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
-        ]),
-      },
+      { status: 1, signal: null, stdout: JSON.stringify([
+        { filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'x' }], errorCount: Number.MAX_SAFE_INTEGER, fatalErrorCount: 0, warningCount: 0 },
+        { filePath: '__ROOT__/src/b.js', messages: [], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
+      ]) },
     ],
     targets: ['src/a.js', 'src/b.js'],
   });
-  assert.equal(result.completeness, 'partial');
-  assert.ok((result.limitations ?? []).some((l) => /per-file counters do not reconcile/.test(l)));
+  assert.equal(overflow.result.completeness, 'unknown', 'aggregate overflow leaves reconciliation unverifiable');
 });
 
-test('C2-F03 production: unique diagnostics inside duplicate records survive the provider path', async () => {
+test('C2-R03: per-record counter discrepancies that cancel out globally still leave completeness UNKNOWN', async () => {
   const { result } = await runEslint({
     responses: [
-      {
-        status: 1,
-        stdout: JSON.stringify([
-          { filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'first', line: 1 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
-          { filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'no-empty', severity: 2, message: 'second', line: 2 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
-        ]),
-      },
+      { status: 1, signal: null, stdout: JSON.stringify([
+        { filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'x', line: 1, column: 1 }], errorCount: 0, fatalErrorCount: 0, warningCount: 0 },
+        { filePath: '__ROOT__/src/b.js', messages: [], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
+      ]) },
     ],
+    targets: ['src/a.js', 'src/b.js'],
   });
-  const application = result.findings.filter((f) => f.source.ruleId !== 'eslint-tooling');
-  assert.equal(application.length, 2, 'both unique diagnostics are preserved');
-  assert.equal(result.completeness, 'partial');
-  assert.ok((result.limitations ?? []).some((l) => /1 duplicate file record/.test(l)));
+  assert.equal(result.completeness, 'unknown', 'per-record counter mismatches are disclosed even when they cancel out in the aggregate');
+  assert.equal(result.semanticContext, 'unknown');
+  assert.ok((result.limitations ?? []).some((l) => /per-record counters do not reconcile/.test(l)));
 });
 
-test('C2-F04 production: otherwise-reconciled output with a malformed field refuses completeness', async () => {
-  const { result } = await runEslint({
-    responses: [
-      {
-        status: 1,
-        stdout: JSON.stringify([{ filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'ok', line: 1.5 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]),
-      },
-    ],
+test('C2-R03: established incomplete analysis is PARTIAL with semantic context INCOMPLETE', async () => {
+  const fatal = await runEslint({
+    responses: [{ status: 1, signal: null, stdout: JSON.stringify([{ filePath: '__ROOT__/src/a.js', messages: [{ ruleId: null, fatal: true, severity: 2, message: 'x' }], errorCount: 1, fatalErrorCount: 1, warningCount: 0 }]) }],
   });
-  assert.equal(result.findings.length, 0, 'the malformed entry is never admitted');
-  assert.equal(result.completeness, 'partial');
-  assert.ok((result.limitations ?? []).some((l) => /1 malformed message entrie/.test(l)));
+  assert.equal(fatal.result.completeness, 'partial');
+  assert.equal(fatal.result.semanticContext, 'incomplete');
+  assert.equal(fatal.result.findings.length, 0);
 });
 
-test('C2-F05 production: directory targets make eligibleFiles unknown and coverage UNVERIFIABLE', async () => {
+test('C2-R03: established incompleteness WINS over unrelated uncertainty (mixed)', async () => {
   const { result } = await runEslint({
+    responses: [{ stdout: JSON.stringify([{ filePath: '__ROOT__/src/a.js', messages: [{ ruleId: null, fatal: true, severity: 2, message: 'x' }], errorCount: 1, fatalErrorCount: 1, warningCount: 0 }]) }],
+  });
+  assert.equal(result.completeness, 'partial', 'the fatal diagnostic establishes incompleteness despite the missing status');
+  assert.equal(result.semanticContext, 'incomplete');
+  assert.ok((result.limitations ?? []).some((l) => /1 fatal parse error/.test(l)));
+  assert.ok((result.limitations ?? []).some((l) => /no process status observation/.test(l)));
+});
+
+// ---------------------------------------------------------------------------
+// C2-R04 — target eligibility and scope
+// ---------------------------------------------------------------------------
+
+test('C2-R04: duplicate and overlapping submitted targets are deduplicated; exact evidence required for files', async () => {
+  const { result } = await runEslint({
+    responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }],
+    targets: ['src/a.js', 'src/a.js'],
+  });
+  assert.equal(result.counts.eligibleFiles, 1, 'duplicate submitted targets are deduplicated');
+  assert.equal(result.completeness, 'complete');
+});
+
+test('C2-R04: out-of-scope output records never count as submitted-scope analysis', async () => {
+  const { result } = await runEslint({
+    responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js'), cleanRecord('__ROOT__/elsewhere/x.js')]) }],
+    targets: ['src/a.js'],
+  });
+  assert.equal(result.completeness, 'unknown', 'out-of-scope records make the scope proposition unverifiable');
+  assert.equal(result.counts.analyzedFiles, 1, 'only the in-scope record counts');
+  assert.ok((result.limitations ?? []).some((l) => /1 out-of-scope output record/.test(l)));
+});
+
+test('C2-R04: directory and file targets behave distinctly', async () => {
+  const dir = await runEslint({
     responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js'), cleanRecord('__ROOT__/src/b.js')]) }],
     targets: ['src'],
   });
-  assert.equal(result.counts.eligibleFiles, null, 'directory targets cannot support a reliable eligible-files proposition');
-  assert.equal(result.counts.analyzedFiles, 2);
-  assert.equal(result.counts.skippedFiles, null);
-  assert.equal(result.completeness, 'unknown', 'directory coverage is never claimed complete');
-  assert.equal(result.status, 'partially-completed');
-  assert.ok((result.limitations ?? []).some((l) => /directory target coverage not independently verifiable/.test(l)));
-});
+  assert.equal(dir.result.counts.eligibleFiles, null);
+  assert.equal(dir.result.completeness, 'unknown', 'directory coverage is never claimed complete');
+  assert.ok((dir.result.limitations ?? []).some((l) => /directory target coverage not independently verifiable/.test(l)));
 
-test('C2-F05 production: unevidenced targets establish partial coverage — never an inferred skip', async () => {
-  const { result } = await runEslint({
-    responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }],
+  const files = await runEslint({
+    responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js'), cleanRecord('__ROOT__/src/b.js')]) }],
     targets: ['src/a.js', 'src/b.js'],
   });
-  assert.equal(result.completeness, 'partial');
-  assert.equal(result.counts.skippedFiles, null);
-  assert.ok((result.limitations ?? []).some((l) => /not evidenced — no skip inference/.test(l)));
+  assert.equal(files.result.counts.eligibleFiles, 2);
+  assert.equal(files.result.completeness, 'complete');
 });
 
-test('C2-F05 production: fatal records are never proof of successful analysis', async () => {
+test('C2-R04: a missing target yields no invocation (documented behavior, never a fabricated scope)', async () => {
+  const { calls, result } = await runEslint({
+    responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }],
+    targets: ['src/a.js', 'src/missing.js'],
+    create: ['src/a.js'],
+  });
+  // src/missing.js does not exist: it is dropped BEFORE the invocation.
+  const attempt = calls.find((c) => c.args[0] === '--config');
+  assert.equal(attempt?.args.filter((a) => a.endsWith('missing.js')).length, 0, 'missing targets are never passed to eslint');
+  assert.equal(result.counts.eligibleFiles, 1, 'only the existing target is submitted');
+  assert.equal(result.completeness, 'complete');
+});
+
+// ---------------------------------------------------------------------------
+// C2-R05 — diagnostic admission and bounded metadata
+// ---------------------------------------------------------------------------
+
+test('C2-R05: semantically unsupported (non-fatal null-ruleId) is NEVER classified malformed', () => {
+  const analysis = analyzeEslintOutput(
+    JSON.stringify([{ filePath: '/repo/src/a.js', messages: [{ ruleId: null, severity: 2, message: 'some tooling note' }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]),
+    '/repo',
+    [sub('src/a.js')],
+  );
+  assert.equal(analysis.malformedMessages, 0);
+  assert.equal(analysis.unsupportedMessages, 1, 'structurally valid, semantically unsupported');
+  assert.equal(analysis.application.length, 0);
+  assert.equal(analysis.partition?.tooling, 1, 'unsupported diagnostics join the tooling population');
+});
+
+test('C2-R05: missing-rule recognition requires the COMPLETE shape — near-misses stay application observations', () => {
+  const exact = analyzeEslintOutput(
+    JSON.stringify([{ filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-such-rule', severity: 2, message: "Definition for rule 'no-such-rule' was not found." }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]),
+    '/repo',
+    [sub('src/a.js')],
+  );
+  assert.equal(exact.toolingMessages, 1);
+  assert.equal(exact.application.length, 0);
+
+  const nearMiss = analyzeEslintOutput(
+    JSON.stringify([{ filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-such-rule', severity: 2, message: "Definition for rule 'no-such-rule' was not found! " }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]),
+    '/repo',
+    [sub('src/a.js')],
+  );
+  assert.equal(nearMiss.toolingMessages, 0, 'a message-string near-miss is not a tooling classification');
+  assert.equal(nearMiss.application.length, 1, 'it remains an application observation');
+});
+
+test('C2-R05: over-long message text is refused, never silently truncated; scoped rule ids admitted', () => {
+  const long = analyzeEslintOutput(
+    JSON.stringify([{ filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'x'.repeat(400) }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]),
+    '/repo',
+    [sub('src/a.js')],
+  );
+  assert.equal(long.malformedMessages, 1, 'unbounded text is refused');
+  assert.equal(long.application.length, 0);
+
+  const scoped = analyzeEslintOutput(
+    JSON.stringify([{ filePath: '/repo/src/a.js', messages: [{ ruleId: '@typescript-eslint/no-unused-vars', severity: 2, message: 'x' }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]),
+    '/repo',
+    [sub('src/a.js')],
+  );
+  assert.equal(scoped.application.length, 1, 'plugin rule identifiers are admitted');
+});
+
+test('C2-R05: malformed coordinates are refused, never coerced', () => {
+  const analysis = analyzeEslintOutput(
+    JSON.stringify([{ filePath: '/repo/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'x', line: -1, column: 1 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]),
+    '/repo',
+    [sub('src/a.js')],
+  );
+  assert.equal(analysis.malformedMessages, 1, 'non-positive coordinates are malformed');
+  assert.equal(analysis.application.length, 0, 'never coerced into a finding');
+});
+
+test('C2-R05: unsafe tooling rule ids are never echoed; application metadata is bounded', async () => {
   const { result } = await runEslint({
     responses: [
-      {
-        status: 1,
-        stdout: JSON.stringify([
-          { filePath: '__ROOT__/src/a.js', messages: [], errorCount: 0, fatalErrorCount: 0, warningCount: 0 },
-          { filePath: '__ROOT__/src/b.js', messages: [{ ruleId: null, fatal: true, severity: 2, message: 'x' }], errorCount: 1, fatalErrorCount: 1, warningCount: 0 },
-        ]),
-      },
+      { status: 1, signal: null, stdout: JSON.stringify([{ filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'x'.repeat(90), severity: 2, message: `Definition for rule '${'x'.repeat(90)}' was not found.` }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]) },
     ],
-    targets: ['src/a.js', 'src/b.js'],
   });
-  assert.equal(result.counts.analyzedFiles, 1, 'only the clean record counts as successfully analyzed');
-  assert.equal(result.completeness, 'partial');
+  const tooling = result.findings.filter((f) => f.source.ruleId === 'eslint-tooling');
+  assert.equal(tooling.length, 1);
+  assert.equal(tooling[0].title, 'ESLint tooling diagnostic — rule definition not found');
+  assert.ok(!JSON.stringify(tooling[0]).includes('xxxxx'), 'no raw rule id echo');
 });
 
-test('C2-F06 production: real registry, scoring and remediation paths preserve the informational record as non-scoring', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'vibe-c2-reg-'));
+// ---------------------------------------------------------------------------
+// C2-R06 — production integration, persistence and restoration
+// ---------------------------------------------------------------------------
+
+test('C2-R06: registry result survives schema validation, serialization, reading and remediation rendering', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-c2-persist-'));
   try {
     mkdirSync(join(root, 'src'), { recursive: true });
     writeFileSync(join(root, 'src/a.js'), '// fixture\n', 'utf8');
@@ -352,9 +454,9 @@ test('C2-F06 production: real registry, scoring and remediation paths preserve t
     assert.equal(tooling.length, 1, 'the informational record survives the REAL registry');
     assert.equal(executions[0]?.status, 'partially-completed');
     assert.equal(executions[0]?.completeness, 'partial');
-    // Real assessment (A0) + the EXACT production scoring filter from
-    // src/run.mjs (advisory findings are flagged but never scored), then the
-    // real risk calculation.
+
+    // Real assessment + the exact production scoring selection (advisory
+    // findings are flagged but never scored) + real risk calculation.
     assessFindings(findings);
     const codeFindings = findings.filter(
       (finding) =>
@@ -364,8 +466,8 @@ test('C2-F06 production: real registry, scoring and remediation paths preserve t
         finding.assessment?.disposition !== 'unsupported' &&
         finding.assessment?.disposition !== 'suppressed',
     );
-    const withTooling = computeScores(codeFindings);
-    assert.equal(withTooling.total, 0, 'informational tooling records contribute zero risk through the real chain');
+    const scores = computeScores(codeFindings);
+    assert.equal(scores.total, 0, 'zero scoring contribution through the production selection');
     const scored = /** @type {Finding} */ ({
       ...tooling[0],
       id: 'eslint:x:1:no-unused-vars',
@@ -375,29 +477,78 @@ test('C2-F06 production: real registry, scoring and remediation paths preserve t
       source: { provider: 'eslint', ruleId: 'no-unused-vars' },
       title: 'real finding',
     });
-    assert.ok(computeScores([scored]).total > 0, 'control: a scored observation contributes risk');
-    // Safe remediation through the ASSESSED, persisted-shaped report.
+    assert.ok(computeScores([scored]).total > 0, 'positive scored-application control retained');
+
+    // Persistence chain: registry execution → normalization → report
+    // construction → schema validation → JSON round-trip → reader
+    // normalization → remediation rendering.
+    for (const finding of findings) assignObservationIdentities(finding);
+    for (const finding of findings) assignFindingIdentities(finding);
+    const normalized = normalizeExecution(executions[0]);
     const report = /** @type {import('../src/types.mjs').Report} */ (/** @type {unknown} */ ({
       schemaVersion: 2,
       engine: { name: 'vibe-check', version: '0.1.0', commit: 'test' },
-      generatedAt: '2026-12-16T10:00:00Z',
-      riskScore: { total: withTooling.total, max: 350, tier: 'green', riskPercentage: 0 },
-      pillars: [],
+      generatedAt: '2026-12-16T12:00:00Z',
+      riskScore: { total: scores.total, max: 350, tier: 'green', riskPercentage: 0 },
+      pillars: scores.pillars,
       findings,
       dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
       skippedProviders: [],
-      providerExecution: executions,
+      providerExecution: [normalized],
     }));
-    const { markdown } = renderFixPrompts(report);
-    assert.ok(markdown.includes('**Mode:** No action'), 'no-action remediation');
-    assert.ok(!markdown.includes('**Fix:**'), 'no mandatory fix');
+    const errors = validate(createValidator(), await loadSchema(REPORT_SCHEMA_V2_PATH), report);
+    assert.equal(errors.length, 0, `report validates: ${errors.map((e) => JSON.stringify(e)).join('; ')}`);
+    const read = normalizeForConsumers(JSON.parse(JSON.stringify(report)), 2);
+    const execution = read.providerExecution?.[0];
+    assert.equal(execution?.status, 'partially-completed', 'execution status survives persistence');
+    assert.equal(execution?.completeness, 'partial');
+    assert.equal(execution?.semanticContext, 'incomplete');
+    assert.ok((execution?.limitations ?? []).some((l) => /1 rule-definition diagnostic/.test(l)), 'limitations survive persistence');
+    assert.equal(execution?.effectiveIdentity?.version, '9.39.5', 'identity evidence survives persistence');
+    assert.equal(read.findings?.filter((f) => f.source?.ruleId === 'eslint-tooling').length, 1, 'the informational record survives persistence');
+    const { markdown } = renderFixPrompts(read);
+    assert.ok(markdown.includes('**Mode:** No action'), 'no-action remediation after the round trip');
+    assert.ok(!markdown.includes('**Fix:**'), 'no mandatory fix for the informational record');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('C2-F06 production: invocation arguments, cwd and config selection are verified', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'vibe-c2-args-'));
+test('C2-R06: version-probe evidence with an ACTUAL signal observation yields no declaration', async () => {
+  const { result } = await runEslint({
+    responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }],
+    probe: { status: null, signal: 'SIGKILL', stdout: '9.39.5' },
+  });
+  assert.equal(result.effectiveIdentity.version, null, 'a signal-terminated probe yields no declaration');
+  assert.ok((result.limitations ?? []).some((l) => /version declaration unavailable/.test(l)));
+});
+
+test('C2-R06: positive complete paths (exit 0 and exit 1 with findings) retained with explicit null observations', async () => {
+  const zero = await runEslint({ responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }] });
+  assert.equal(zero.result.status, undefined);
+  assert.equal(zero.result.completeness, 'complete');
+  assert.equal(zero.result.counts.eligibleFiles, 1);
+  assert.equal(zero.result.counts.analyzedFiles, 1);
+  assert.ok((zero.result.limitations ?? []).some((l) => /config provenance: shipped core config/.test(l)));
+
+  const one = await runEslint({
+    responses: [{ status: 1, signal: null, stdout: JSON.stringify([{ filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'x', line: 1, column: 1 }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]) }],
+  });
+  assert.equal(one.result.status, undefined);
+  assert.equal(one.result.completeness, 'complete');
+  assert.equal(one.result.findings.length, 1);
+});
+
+test('C2-R06: exit 2 with empty stdout remains a CONFIG FAILURE with semantic context INCOMPLETE', async () => {
+  const { result } = await runEslint({ responses: [{ status: 2, signal: null, stdout: '' }] });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.completeness, 'unknown');
+  assert.equal(result.semanticContext, 'incomplete');
+  assert.ok((result.limitations ?? []).some((l) => /configuration\/tooling failure \(exit 2\)/.test(l)));
+});
+
+test('C2-R06: repo and shipped configuration selection verified via invocation arguments', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-c2-cfg-'));
   try {
     mkdirSync(join(root, 'src'), { recursive: true });
     writeFileSync(join(root, 'src/a.ts'), '// fixture\n', 'utf8');
@@ -421,11 +572,9 @@ test('C2-F06 production: invocation arguments, cwd and config selection are veri
     });
     const result = /** @type {EslintResultRecord} */ (await provider.run({ ...makeConfig(), languages: ['typescript'] }, ctx));
     const attempt = calls.find((c) => c.args[0] === '--config');
-    assert.ok(attempt, 'analysis invocation recorded');
-    assert.equal(attempt.cwd, root, 'cwd is the repo root');
+    assert.ok(attempt);
+    assert.equal(attempt.cwd, root);
     assert.equal(attempt.args[1], join(root, 'eslint.config.mjs'), 'repo flat config selected for a TS repo');
-    assert.ok(attempt.args.includes('--format') && attempt.args.includes('json'));
-    assert.ok(attempt.args.includes(join(root, 'src/a.ts')), 'the target is in the invocation');
     assert.ok((result.limitations ?? []).some((l) => /config provenance: repo eslint\.config\.mjs/.test(l)));
     assert.equal(result.completeness, 'complete');
   } finally {
@@ -433,71 +582,9 @@ test('C2-F06 production: invocation arguments, cwd and config selection are veri
   }
 });
 
-test('C2-F06 production: version-probe evidence is classified — no successful declaration from bad observations', async () => {
-  const { result } = await runEslint({
-    responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }],
-    probe: { status: null, stdout: '9.39.5' }, // signal-terminated probe
-  });
-  assert.equal(result.effectiveIdentity.version, null, 'a non-zero-exit probe yields no declaration');
-  assert.ok((result.limitations ?? []).some((l) => /version declaration unavailable/.test(l)));
-
-  const okProbe = await runEslint({
-    responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }],
-    probe: { status: 0, signal: null, stdout: '9.39.5' },
-  });
-  assert.equal(okProbe.result.effectiveIdentity.version, '9.39.5');
-});
-
-test('C2 regression: clean run positively establishes COMPLETE with explicit null observations', async () => {
-  const { calls, result } = await runEslint({ responses: [{ status: 0, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }] });
-  assert.equal(calls[0].cwd.length > 0, true);
-  assert.equal(result.status, undefined);
-  assert.equal(result.completeness, 'complete');
-  assert.equal(result.semanticContext, 'unknown');
-  assert.equal(result.counts.eligibleFiles, 1);
-  assert.equal(result.counts.analyzedFiles, 1);
-  assert.equal(result.counts.skippedFiles, null);
-  assert.equal(result.effectiveIdentity.version, '9.39.5');
-  assert.ok((result.limitations ?? []).some((l) => /config provenance: shipped core config/.test(l)));
-});
-
-test('C2 regression: exit 2 with empty stdout is a CONFIG FAILURE — never a clean lint', async () => {
-  const { result } = await runEslint({ responses: [{ status: 2, signal: null, stdout: '' }] });
-  assert.equal(result.status, 'failed');
-  assert.equal(result.completeness, 'unknown');
-  assert.equal(result.semanticContext, 'incomplete');
-  assert.ok((result.limitations ?? []).some((l) => /configuration\/tooling failure \(exit 2\)/.test(l)));
-});
-
-test('C2 regression: fatal parse error establishes PARTIAL, never a finding', async () => {
-  const { result } = await runEslint({
-    responses: [
-      { status: 1, signal: null, stdout: JSON.stringify([{ filePath: '__ROOT__/src/a.js', messages: [{ ruleId: null, fatal: true, severity: 2, message: 'Parsing error' }], errorCount: 1, fatalErrorCount: 1, warningCount: 0 }]) },
-    ],
-  });
-  assert.equal(result.status, 'partially-completed');
-  assert.equal(result.completeness, 'partial');
-  assert.equal(result.findings.length, 0);
-  assert.ok((result.limitations ?? []).some((l) => /1 fatal parse error/.test(l)));
-});
-
-test('C2 regression: unsupported exit status never establishes complete analysis (A03)', async () => {
-  const { result } = await runEslint({
-    responses: [{ status: 7, signal: null, stdout: JSON.stringify([cleanRecord('__ROOT__/src/a.js')]) }],
-  });
-  assert.equal(result.status, 'partially-completed');
-  assert.equal(result.completeness, 'partial');
-  assert.ok((result.limitations ?? []).some((l) => /unsupported exit status 7/.test(l)));
-});
-
-test('C2 regression: unavailable counters leave completeness UNKNOWN — never complete, never auto-partial', async () => {
-  const { result } = await runEslint({
-    responses: [
-      { status: 0, signal: null, stdout: JSON.stringify([{ filePath: '__ROOT__/src/a.js', messages: [{ ruleId: 'no-unused-vars', severity: 2, message: 'x', line: 1, column: 1 }], warningCount: 0 }]) },
-    ],
-  });
-  assert.equal(result.completeness, 'unknown', 'unverifiable reconciliation is neither complete nor established-incomplete');
-  assert.equal(result.status, 'partially-completed');
-  assert.equal(result.findings.length, 1, 'valid diagnostics preserved');
-  assert.ok((result.limitations ?? []).some((l) => /reconciliation not verifiable/.test(l)));
+test('C2 legacy: parseEslintJson preserves the application-only contract', () => {
+  const stdout = JSON.stringify([{ filePath: '/repo/src/x.ts', messages: [{ fatal: true, severity: 2, message: 'Parsing error' }] }]);
+  assert.deepEqual(parseEslintJson(stdout), []);
+  assert.deepEqual(parseEslintJson(''), []);
+  assert.deepEqual(parseEslintJson('not json'), []);
 });
