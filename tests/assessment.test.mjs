@@ -426,13 +426,18 @@ test('D01 grade D non-advisory (high/critical): Option-1 authority restriction p
 });
 
 test('D01 continued ADD attributed to the initial line — checksum only on a later continuation line → grade-D restriction (R-F02, H02)', () => {
-  // H02: the continuation carries a real `--checksum` option on a later
-  // physical line; the finding is attributed to the initial ADD line and the
-  // diagnostic message carries no checksum evidence. Grade D is legitimate:
-  // the bounded recognizer reads only the attributed physical line and does
-  // not reconstruct continuations (no additional Dockerfile parsing).
+  // H02/I01: the continuation carries a real `--checksum` option in the
+  // intended option position — immediately after ADD, before the source
+  // operand — on a later physical line, with a syntactically complete
+  // 64-character hexadecimal digest. The finding is attributed to the
+  // initial ADD line and the diagnostic message carries no checksum
+  // evidence. Grade D is legitimate: the bounded recognizer reads only the
+  // attributed physical line and does not reconstruct continuations (no
+  // additional Dockerfile parsing). The fixture represents a documented
+  // instruction shape; it does not establish actual frontend execution or
+  // control effectiveness.
   const dir = dockerFixture({
-    'Dockerfile': 'FROM alpine:3.20\nADD \\\n  https://example.com/x.tar.gz \\\n  --checksum=sha256:abcd /tmp/x.tar.gz\n',
+    'Dockerfile': 'FROM alpine:3.20\nADD \\\n  --checksum=sha256:1ca5ca4ed44656cf6a169e24eaa3d1aa551f6ee408ac5d2b88cf799bfd25d832 \\\n  https://example.com/x.tar.gz /tmp/x.tar.gz\n',
   });
   try {
     const f = finding({
@@ -545,27 +550,30 @@ test('D01 R-F03 downstream: no refinement before shared assessment, informationa
   assert.equal(f.assessment?.mode, 'none', 'informational/none after shared assessment');
 });
 
-test('D01 unrelated high/critical findings: unchanged downstream assessment and remediation (H03-4)', () => {
+test('D01 unrelated high/critical findings: unchanged downstream assessment and remediation (H03-4, I02)', () => {
   const dir = dockerFixture({ 'Dockerfile': 'FROM alpine:3.20\n' });
   try {
-    const f = finding({
-      kind: 'hygiene',
-      file: 'Dockerfile',
-      line: 1,
-      severity: 'high',
-      advisory: false,
-      source: { provider: 'checkov', ruleId: 'CKV_AWS_62' },
-    });
-    applyDockerContext(f, dir);
-    const unrefinedBefore = f.assessment === undefined;
-    assert.ok(unrefinedBefore, 'unrelated rule untouched');
-    // Downstream behavior is unchanged — not merely the absence of refinement.
-    assessFindings([f]);
-    assert.equal(f.assessment?.disposition, 'confirmed', 'unrelated non-advisory stays confirmed');
-    assert.equal(f.assessment?.mode, 'fix', 'code-modifying authority unchanged for unrelated findings');
-    const markdown = renderFinding(f);
-    assert.match(markdown, /Mode:\*\* Fix/);
-    assert.ok(markdown.includes('**Fix:**'), 'mandatory fix directive remains for unrelated findings');
+    for (const severity of ['high', 'critical']) {
+      const f = finding({
+        kind: 'hygiene',
+        file: 'Dockerfile',
+        line: 1,
+        severity: /** @type {'high' | 'critical'} */ (severity),
+        advisory: false,
+        source: { provider: 'checkov', ruleId: 'CKV_AWS_62' },
+      });
+      applyDockerContext(f, dir);
+      const unrefinedBefore = f.assessment === undefined;
+      assert.ok(unrefinedBefore, `${severity}: unrelated rule untouched`);
+      // Downstream behavior is unchanged — not merely the absence of refinement.
+      assessFindings([f]);
+      assert.equal(f.assessment?.disposition, 'confirmed', `${severity}: unrelated non-advisory stays confirmed`);
+      assert.equal(f.assessment?.mode, 'fix', `${severity}: code-modifying authority unchanged for unrelated findings`);
+      assert.equal(f.severity, severity, `${severity}: original severity preserved`);
+      const markdown = renderFinding(f);
+      assert.match(markdown, /Mode:\*\* Fix/);
+      assert.ok(markdown.includes('**Fix:**'), `${severity}: mandatory fix directive remains for unrelated findings`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
