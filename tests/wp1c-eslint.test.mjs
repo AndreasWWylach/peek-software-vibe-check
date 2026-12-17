@@ -224,7 +224,7 @@ test('S01: positive application diagnostics establish complete coverage (positiv
   assert.equal(result.counts?.eligibleFiles, 2);
   assert.equal(result.counts?.analyzedFiles, 2);
   assert.equal(result.findings.length, 2);
-  assert.equal(result.semanticContext, 'adequate', 'positive rule-activation evidence');
+  assert.equal(result.semanticContext, 'unknown', 'T01: a single diagnostic never establishes adequate semantic context');
 });
 
 test('S01: mixed targets — file evidenced, directory coverage unverifiable', async () => {
@@ -369,7 +369,7 @@ test('S04: missing targets are preserved as requested-but-unsubmitted scope', ()
   const plan = planEslintTargets(['/repo/src/missing.js'], '/repo');
   assert.equal(plan.submitted.length, 0);
   assert.equal(plan.notSubmitted.length, 1);
-  assert.match(plan.notSubmitted[0].reason, /missing from the filesystem/);
+  assert.match(plan.notSubmitted[0].reason, /not found or not inspectable/);
 });
 
 test('S04: unverifiable target types (devices) are never submitted', () => {
@@ -437,7 +437,7 @@ test('S05 decision table: independent expected outcomes', async () => {
       name: 'valid application diagnostics',
       responses: [{ status: 1, signal: null, stdout: stdoutOf([{ filePath: '__ROOT__/src/a.js', messages: [appMessage('no-unused-vars', 'x')], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]) }],
       targets: ['src/a.js'],
-      expected: { completeness: 'complete', status: undefined, semanticContext: 'adequate', limitation: null },
+      expected: { completeness: 'complete', status: undefined, semanticContext: 'unknown', limitation: null },
     },
     {
       name: 'fatal parse diagnostics',
@@ -618,19 +618,19 @@ test('S08: each independently valid counter is preserved; an unavailable sibling
   const record = (overrides) => ({ filePath: '/repo/src/a.js', messages: [], errorCount: 0, fatalErrorCount: 0, warningCount: 0, ...overrides });
 
   const missingErrors = analyzeEslintOutput(stdoutOf([record({ errorCount: undefined, warningCount: 2, fatalErrorCount: 0 })]), '/repo', [sub('src/a.js')]);
-  assert.equal(missingErrors.anchors.errors, null);
-  assert.equal(missingErrors.anchors.errorsComplete, false, 'missing errors counter is disclosed as incomplete');
-  assert.equal(missingErrors.anchors.warnings, 2, 'the valid sibling counter is preserved at its evidentiary strength');
-  assert.equal(missingErrors.reconciled, null, 'partial populations are never compared');
+  assert.equal(missingErrors.anchors.errors.sum, null);
+  assert.equal(missingErrors.anchors.errors.complete, false, 'missing errors counter is disclosed as incomplete');
+  assert.equal(missingErrors.anchors.warnings.sum, 2, 'the valid sibling counter is preserved at its evidentiary strength');
+  assert.equal(missingErrors.reconciled.errors, null, 'unsupported comparisons stay explicitly null');
 
   const malformedWarnings = analyzeEslintOutput(stdoutOf([record({ warningCount: 'two' })]), '/repo', [sub('src/a.js')]);
-  assert.equal(malformedWarnings.anchors.warnings, null);
-  assert.equal(malformedWarnings.anchors.warningsComplete, false);
-  assert.equal(malformedWarnings.anchors.errors, 0, 'independently valid errors counter preserved');
+  assert.equal(malformedWarnings.anchors.warnings.sum, null);
+  assert.equal(malformedWarnings.anchors.warnings.complete, false);
+  assert.equal(malformedWarnings.anchors.errors.sum, 0, 'independently valid errors counter preserved');
 
   const negativeFatals = analyzeEslintOutput(stdoutOf([record({ fatalErrorCount: -1 })]), '/repo', [sub('src/a.js')]);
-  assert.equal(negativeFatals.anchors.fatals, null);
-  assert.equal(negativeFatals.anchors.fatalsComplete, false);
+  assert.equal(negativeFatals.anchors.fatals.sum, null);
+  assert.equal(negativeFatals.anchors.fatals.complete, false);
 });
 
 test('S08: valid counters with unavailable messages are preserved but never reconciled', () => {
@@ -639,10 +639,10 @@ test('S08: valid counters with unavailable messages are preserved but never reco
     '/repo',
     [sub('src/a.js')],
   );
-  assert.equal(analysis.anchors.errors, 1, 'the reported counter survives the unavailable messages population');
-  assert.equal(analysis.anchors.errorsComplete, true);
+  assert.equal(analysis.anchors.errors.sum, 1, 'the reported counter survives the unavailable messages population');
+  assert.equal(analysis.anchors.errors.complete, true);
   assert.equal(analysis.enumerable, false);
-  assert.equal(analysis.reconciled, null, 'non-equivalent populations are never compared');
+  assert.equal(analysis.reconciled.errors, null, 'non-equivalent populations are never compared');
 });
 
 test('S08: anchors across mixed valid and invalid records reflect only the valid subset', () => {
@@ -654,24 +654,158 @@ test('S08: anchors across mixed valid and invalid records reflect only the valid
     '/repo',
     [sub('src/a.js'), sub('src/b.js')],
   );
-  assert.equal(analysis.anchors.errors, 1, 'only the valid errors counter contributes');
-  assert.equal(analysis.anchors.errorsComplete, false);
-  assert.equal(analysis.anchors.warnings, 1);
-  assert.equal(analysis.anchors.warningsComplete, true);
-  assert.equal(analysis.reconciled, null);
+  assert.equal(analysis.anchors.errors.sum, 1, 'only the valid errors counter contributes');
+  assert.equal(analysis.anchors.errors.complete, false);
+  assert.equal(analysis.anchors.warnings.sum, 1);
+  assert.equal(analysis.anchors.warnings.complete, true);
+  assert.equal(analysis.reconciled.errors, null);
+  assert.equal(analysis.reconciled.warnings, true, 'the fully available warning counter reconciles independently');
 });
 
-test('S08: aggregate overflow blocks reconciliation, never wraps', () => {
+test('T04: overflow is order-independent — an unrepresentable aggregate is never a retained subset', () => {
+  /** @param {number} errorCount
+   * @param {number} warningCount */
+  const record = (errorCount, warningCount) => ({ filePath: '/repo/src/a.js', messages: [], errorCount, fatalErrorCount: 0, warningCount });
+
+  // MAX + MAX: unrepresentable.
+  const both = analyzeEslintOutput(stdoutOf([record(Number.MAX_SAFE_INTEGER, 0), record(Number.MAX_SAFE_INTEGER, 0)]), '/repo', [sub('src/a.js')]);
+  assert.equal(both.anchors.errors.sum, null, 'the unrepresentable aggregate is explicitly null');
+  assert.equal(both.anchors.errors.overflow, true);
+  assert.equal(both.anchors.errors.complete, true, 'completeness is about availability, not representability');
+  assert.equal(both.reconciled.errors, null);
+
+  // MAX + 1 in BOTH orders → identical unrepresentable conclusion.
+  const forward = analyzeEslintOutput(stdoutOf([record(Number.MAX_SAFE_INTEGER, 0), record(1, 0)]), '/repo', [sub('src/a.js')]);
+  const reverse = analyzeEslintOutput(stdoutOf([record(1, 0), record(Number.MAX_SAFE_INTEGER, 0)]), '/repo', [sub('src/a.js')]);
+  assert.equal(forward.anchors.errors.sum, null, 'forward: unrepresentable, not a retained subset');
+  assert.equal(reverse.anchors.errors.sum, null, 'reverse: identical conclusion — order-independent');
+  assert.equal(forward.anchors.errors.overflow, true);
+  assert.equal(reverse.anchors.errors.overflow, true);
+
+  // Additional records after overflow never resume the sum.
+  const resumed = analyzeEslintOutput(stdoutOf([record(Number.MAX_SAFE_INTEGER, 0), record(1, 0), record(2, 0)]), '/repo', [sub('src/a.js')]);
+  assert.equal(resumed.anchors.errors.sum, null, 'no order-dependent resume after overflow');
+
+  // Unaffected counters keep their own evidence (both orders).
+  const unaffectedForward = analyzeEslintOutput(stdoutOf([record(Number.MAX_SAFE_INTEGER, 2), record(1, 3)]), '/repo', [sub('src/a.js')]);
+  const unaffectedReverse = analyzeEslintOutput(stdoutOf([record(1, 3), record(Number.MAX_SAFE_INTEGER, 2)]), '/repo', [sub('src/a.js')]);
+  assert.equal(unaffectedForward.anchors.warnings.sum, 5, 'unaffected warning evidence preserved');
+  assert.equal(unaffectedReverse.anchors.warnings.sum, 5);
+  assert.equal(unaffectedForward.anchors.errors.sum, null);
+  assert.equal(unaffectedReverse.anchors.errors.sum, null);
+});
+
+// ---------------------------------------------------------------------------
+// T01 — semantic-context authority
+// ---------------------------------------------------------------------------
+
+test('T01: a single application diagnostic never establishes adequate semantic context', async () => {
+  const clean = cleanRecord('__ROOT__/src/b.js');
+  const appRecord = { filePath: '__ROOT__/src/a.js', messages: [appMessage('no-unused-vars', 'x')], errorCount: 1, fatalErrorCount: 0, warningCount: 0 };
+  const cases = [
+    { name: 'attributed diagnostic, compatible execution', stdout: [appRecord], targets: ['src/a.js'], expected: { semanticContext: 'unknown', completeness: 'complete' } },
+    { name: 'unattributed diagnostic with clean sibling', stdout: [{ filePath: '', messages: [appMessage('no-unused-vars', 'x')], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }, clean], targets: ['src/b.js'], expected: { semanticContext: 'unknown', completeness: 'unknown' } },
+    { name: 'mixed files', stdout: [appRecord, clean], targets: ['src/a.js', 'src/b.js'], expected: { semanticContext: 'unknown', completeness: 'complete' } },
+    { name: 'contradictory counters', stdout: [{ filePath: '__ROOT__/src/a.js', messages: [appMessage('no-unused-vars', 'x')], errorCount: 0, fatalErrorCount: 1, warningCount: 0 }], targets: ['src/a.js'], expected: { semanticContext: 'unknown', completeness: 'unknown' } },
+    { name: 'malformed sibling evidence', stdout: [{ ...appRecord, messages: [appMessage('no-unused-vars', 'x'), { ruleId: 'ok', severity: 9, message: 'bad' }] }], targets: ['src/a.js'], expected: { semanticContext: 'unknown', completeness: 'partial' } },
+    { name: 'established rule-definition limitation', stdout: [{ filePath: '__ROOT__/src/a.js', messages: [missingRuleMessage('no-such-rule')], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }], targets: ['src/a.js'], expected: { semanticContext: 'incomplete', completeness: 'partial' } },
+  ];
+  for (const c of cases) {
+    const { result } = await runEslint({ responses: [{ status: 1, signal: null, stdout: stdoutOf(c.stdout) }], targets: c.targets });
+    assert.equal(result.semanticContext, c.expected.semanticContext, `${c.name}: semanticContext`);
+    assert.equal(result.completeness, c.expected.completeness, `${c.name}: completeness`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// T02 — successful-analysis evidence requires file-level counter reconciliation
+// ---------------------------------------------------------------------------
+
+test('T02: a clean record with a nonzero reported errorCount never establishes successful analysis', () => {
   const analysis = analyzeEslintOutput(
-    stdoutOf([
-      { filePath: '/repo/src/a.js', messages: [], errorCount: Number.MAX_SAFE_INTEGER, fatalErrorCount: 0, warningCount: 0 },
-      { filePath: '/repo/src/b.js', messages: [], errorCount: Number.MAX_SAFE_INTEGER, fatalErrorCount: 0, warningCount: 0 },
-    ]),
+    stdoutOf([{ filePath: '/repo/src/a.js', messages: [], errorCount: 2, fatalErrorCount: 0, warningCount: 0 }]),
     '/repo',
-    [sub('src/a.js'), sub('src/b.js')],
+    [sub('src/a.js')],
   );
-  assert.equal(analysis.anchors.overflow, true);
-  assert.equal(analysis.reconciled, null);
+  assert.deepEqual(analysis.successfullyAnalyzedFiles, [], 'contradictory record evidence never establishes successful analysis');
+  assert.equal(analysis.evidencedFiles.length, 1, 'the record is still output-record evidence');
+});
+
+test('T02: provider-level analyzedFiles distinguishes reconciled from contradictory files', async () => {
+  const { result } = await runEslint({
+    responses: [
+      { status: 0, signal: null, stdout: stdoutOf([
+        cleanRecord('__ROOT__/src/a.js'),
+        { filePath: '__ROOT__/src/b.js', messages: [], errorCount: 2, fatalErrorCount: 0, warningCount: 0 },
+        cleanRecord('__ROOT__/src/c.js'),
+      ]) },
+    ],
+    targets: ['src/a.js', 'src/b.js', 'src/c.js'],
+  });
+  assert.equal(result.counts?.eligibleFiles, 3, 'all evidenced targets are eligible');
+  assert.equal(result.counts?.analyzedFiles, 2, 'only the reconciled files are successfully analyzed');
+  assert.equal(result.completeness, 'unknown', 'the contradictory file keeps coverage unverifiable');
+  assert.ok((result.limitations ?? []).some((l) => /error counters do not reconcile with the admitted error population — aggregate discrepancy/.test(l)));
+});
+
+test('T02: missing counters, duplicate permutations and globally-canceling discrepancies never establish success', () => {
+  const missingCounter = analyzeEslintOutput(
+    stdoutOf([{ filePath: '/repo/src/a.js', messages: [], warningCount: 0, fatalErrorCount: 0 }]),
+    '/repo',
+    [sub('src/a.js')],
+  );
+  assert.deepEqual(missingCounter.successfullyAnalyzedFiles, [], 'unavailable counters block successful analysis');
+
+  /**
+   * @param {(records: Array<Record<string, unknown>>) => Array<Record<string, unknown>>} order
+   */
+  const canceled = (order) => analyzeEslintOutput(
+    stdoutOf(order([
+      { filePath: '/repo/src/a.js', messages: [appMessage('no-unused-vars', 'x')], errorCount: 0, fatalErrorCount: 0, warningCount: 0 },
+      { filePath: '/repo/src/a.js', messages: [], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
+    ])),
+    '/repo',
+    [sub('src/a.js')],
+  );
+  const forward = canceled((x) => x);
+  const reverse = canceled((x) => [...x].reverse());
+  assert.deepEqual(forward.successfullyAnalyzedFiles, [], 'globally-canceling discrepancies never establish success');
+  assert.deepEqual(reverse.successfullyAnalyzedFiles, [], 'duplicate-record permutations are order-independent');
+});
+
+// ---------------------------------------------------------------------------
+// T03 — independent counter reconciliation
+// ---------------------------------------------------------------------------
+
+test('T03: an unavailable warning counter never masks a demonstrable error-counter discrepancy', async () => {
+  const { result } = await runEslint({
+    responses: [
+      { status: 1, signal: null, stdout: stdoutOf([{ filePath: '__ROOT__/src/a.js', messages: [appMessage('no-unused-vars', 'x')], errorCount: 2, fatalErrorCount: 0, warningCount: undefined }]) },
+    ],
+  });
+  assert.equal(result.completeness, 'unknown');
+  const limitations = result.limitations ?? [];
+  assert.ok(limitations.some((l) => /error counters do not reconcile with the admitted error population — aggregate discrepancy/.test(l)), 'the comparable error discrepancy is disclosed');
+  assert.ok(limitations.some((l) => /warning counters unavailable/.test(l)), 'the unsupported comparison is disclosed');
+  assert.ok(!limitations.some((l) => /fatal counters/.test(l)), 'the reconciled fatal counter stays silent');
+});
+
+test('T03: per-counter conclusions stay independent in one execution (reconciled, contradictory, unavailable)', async () => {
+  const { result } = await runEslint({
+    responses: [
+      { status: 1, signal: null, stdout: stdoutOf([
+        { filePath: '__ROOT__/src/a.js', messages: [appMessage('no-unused-vars', 'x')], errorCount: 1, fatalErrorCount: 0, warningCount: 0 },
+        { filePath: '__ROOT__/src/b.js', messages: [{ ruleId: 'no-unused-vars', severity: 1, message: 'w', line: 1, column: 1 }], errorCount: 0, fatalErrorCount: 0, warningCount: 5 },
+        { filePath: '__ROOT__/src/c.js', messages: [], errorCount: 0, fatalErrorCount: 2, warningCount: 0 },
+      ]) },
+    ],
+    targets: ['src/a.js', 'src/b.js', 'src/c.js'],
+  });
+  assert.equal(result.completeness, 'unknown');
+  const limitations = result.limitations ?? [];
+  assert.ok(limitations.some((l) => /warning counters do not reconcile.*aggregate discrepancy/.test(l)), 'warning discrepancy disclosed');
+  assert.ok(limitations.some((l) => /contradictory reported counters/.test(l)), 'contradictory counters disclosed');
+  assert.ok(!limitations.some((l) => /error counters do not reconcile/.test(l)), 'the reconciled error counter stays silent');
 });
 
 test('S08: per-record counter discrepancies that cancel out globally still leave completeness UNKNOWN', async () => {
@@ -685,7 +819,7 @@ test('S08: per-record counter discrepancies that cancel out globally still leave
     targets: ['src/a.js', 'src/b.js'],
   });
   assert.equal(result.completeness, 'unknown', 'per-record mismatches are disclosed even when the aggregate reconciles');
-  assert.ok((result.limitations ?? []).some((l) => /per-record counters do not reconcile/.test(l)));
+  assert.ok((result.limitations ?? []).some((l) => /error counters do not reconcile with the admitted error population — per-record discrepancy/.test(l)));
 });
 
 // ---------------------------------------------------------------------------
@@ -878,6 +1012,19 @@ test('persistence chain: real provider/registry/assessment/identities/schema/rou
       },
       probeRunner: versionProbe,
     });
+    // p5 (T05): ISOLATED positive scoring control — exactly ONE real
+    // application finding emitted by the provider, used alone as the control.
+    const p5 = createEslintProvider({
+      attemptRunner: async (_c, args, _o) => {
+        if (args[0] === '--version') return { status: 0, stdout: '9.39.5', signal: null };
+        return {
+          status: 1,
+          signal: null,
+          stdout: JSON.stringify([{ filePath: join(root, 'src', 'a.js'), messages: [{ ruleId: 'no-unreachable', severity: 2, message: 'Unreachable code.', line: 3, column: 5, nodeType: 'BlockStatement' }], errorCount: 1, fatalErrorCount: 0, warningCount: 0 }]),
+        };
+      },
+      probeRunner: versionProbe,
+    });
 
     const ctx = /** @type {RunContext} */ ({
       repoRoot: root,
@@ -893,6 +1040,7 @@ test('persistence chain: real provider/registry/assessment/identities/schema/rou
     const r2 = await runProviders([p2], makeConfig(), ctx);
     const r3 = await runProviders([p3], makeConfig(), ctx);
     const r4 = await runProviders([p4], makeConfig(), ctxMissing);
+    const r5 = await runProviders([p5], makeConfig(), ctx);
 
     const findings = [...r1.findings, ...r2.findings, ...r3.findings];
     const executions = [r1.executions[0], r2.executions[0], r3.executions[0], r4.executions[0]];
@@ -903,8 +1051,12 @@ test('persistence chain: real provider/registry/assessment/identities/schema/rou
     for (const finding of findings) assignObservationIdentities(finding);
     for (const finding of findings) assignFindingIdentities(finding);
 
-    // Production scoring selection seam is INLINE in src/run.mjs — reproduce
-    // it and verify parity against the production source (disclosed).
+    // T05: the production scoring selection seam is INLINE in src/run.mjs and
+    // NOT extracted during C2 (recorded for ARCH-01). The predicate below is
+    // a REPRODUCED predicate with SOURCE-TEXT CONSISTENCY checks — it does not
+    // claim behavioral equivalence with the production seam; the positive
+    // scoring control (p5) exercises the reproduced predicate's behavior on a
+    // real provider finding.
     const runSource = readFileSync(fileURLToPath(new URL('../src/run.mjs', import.meta.url)), 'utf8');
     assert.ok(
       runSource.includes("finding.kind !== 'dependency'") &&
@@ -912,7 +1064,7 @@ test('persistence chain: real provider/registry/assessment/identities/schema/rou
         runSource.includes('!finding.advisory') &&
         runSource.includes("finding.assessment?.disposition !== 'unsupported'") &&
         runSource.includes("finding.assessment?.disposition !== 'suppressed'"),
-      'parity: the reproduced selection predicate matches the production source',
+      'source-text consistency: the reproduced selection predicate matches the production source',
     );
     const codeFindings = findings.filter(
       (finding) =>
@@ -925,6 +1077,27 @@ test('persistence chain: real provider/registry/assessment/identities/schema/rou
     const scores = computeScores(codeFindings);
     assert.ok(scores.total > 0, 'the REAL application finding retains scoring authority through the production selection');
     assert.ok(!codeFindings.some((f) => f.source.ruleId === 'eslint-tooling'), 'the tooling finding is never scored');
+
+    // T05: ISOLATED positive scoring control — exactly one real application
+    // finding through the reproduced predicate, assessed and scored alone.
+    assessFindings(r5.findings);
+    for (const finding of r5.findings) assignObservationIdentities(finding);
+    for (const finding of r5.findings) assignFindingIdentities(finding);
+    const controlFindings = r5.findings.filter(
+      (finding) =>
+        finding.kind !== 'dependency' &&
+        !finding.inTests &&
+        !finding.advisory &&
+        finding.assessment?.disposition !== 'unsupported' &&
+        finding.assessment?.disposition !== 'suppressed',
+    );
+    assert.equal(controlFindings.length, 1, 'the isolated control contains exactly one real application finding');
+    assert.ok(computeScores(controlFindings).total > 0, 'the isolated application finding scores positively on its own');
+
+    // T05: independent tooling exclusion and no-action remediation.
+    const toolingFindings = findings.filter((f) => f.source.ruleId === 'eslint-tooling');
+    assert.equal(toolingFindings.length, 1);
+    assert.deepEqual(toolingFindings.map((f) => f.advisory), [true], 'the tooling finding is advisory — excluded from scoring');
 
     // Persistence chain: normalization → report → schema → JSON round-trip →
     // consumers → remediation.

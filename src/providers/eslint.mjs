@@ -79,14 +79,19 @@ const REPO_CONFIG_NAMES = ['eslint.config.js', 'eslint.config.mjs', 'eslint.conf
 
 /**
  * Field-level admission constants from the captured ESLint 9.39.5 contract:
- *  - rule ids: `no-unused-vars`, scoped `@scope/plugin/rule` (RULE_ID_RE);
+ *  - rule ids: `no-unused-vars`, scoped `@scope/plugin/rule` (RULE_ID_RE).
+ *    Bounded-contract note (T-round): ESLint's `parseRuleId` imposes NO
+ *    character or length validation on rule ids; the regex is an
+ *    ENGINE-SIDE safety bound, relaxed to the npm/plugin-convention charset
+ *    (alphanumeric, underscore, hyphen, dot, slash, `@`) with a 200-char
+ *    cap — not a reproduction of an ESLint contract.
  *  - the missing-rule diagnostic is recognized ONLY on its complete captured
  *    shape: validated ruleId, severity 2, `nodeType` EXPLICITLY null, and
  *    message text exactly `Definition for rule '<ruleId>' was not found.`
  *    (S02) — the quoted name must equal the validated ruleId.
  */
-const RULE_ID_RE = /^[A-Za-z0-9@/.-]{1,200}$/;
-const SAFE_TOOLING_RULE_ID_RE = /^[A-Za-z0-9/@.-]{1,80}$/;
+const RULE_ID_RE = /^[A-Za-z0-9_@/.-]{1,200}$/;
+const SAFE_TOOLING_RULE_ID_RE = /^[A-Za-z0-9_/@.-]{1,80}$/;
 const VERSION_TOKEN_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?$/;
 const VERSION_TOKEN_MAX = 40;
 /** Presentation bound for finding titles (S09: representation, not validity). */
@@ -147,17 +152,21 @@ function isMissingRuleDiagnostic(m, ruleId, message, severity) {
  */
 
 /**
+ * One counter's aggregate evidence (S08/T04).
+ * @typedef {Object} EslintCounterAnchor
+ * @property {number | null} sum — aggregate of valid reported values; null
+ *   when no record contributed one OR when the aggregate is
+ *   UNREPRESENTABLE (overflow — order-independent, never a retained partial
+ *   subset of the true aggregate).
+ * @property {boolean} complete — every object record contributed a valid value.
+ * @property {boolean} overflow — the aggregate exceeded safe-integer bounds.
+ */
+
+/**
  * @typedef {Object} EslintAnchorSet
- * @property {number | null} errors — sum of valid reported errorCounts (null
- *   when no record contributed one).
- * @property {number | null} warnings
- * @property {number | null} fatals
- * @property {boolean} errorsComplete — every object record contributed a
- *   valid errorCount (S08: partial sums are never compared with
- *   non-equivalent populations).
- * @property {boolean} warningsComplete
- * @property {boolean} fatalsComplete
- * @property {boolean} overflow — any safe-integer overflow during summation.
+ * @property {EslintCounterAnchor} errors
+ * @property {EslintCounterAnchor} warnings
+ * @property {EslintCounterAnchor} fatals
  */
 
 /**
@@ -185,11 +194,14 @@ function isMissingRuleDiagnostic(m, ruleId, message, severity) {
  * @property {string[]} missingSubmitted — submitted file targets with no record.
  * @property {number} directoryTargets
  * @property {boolean} enumerable
- * @property {boolean} perRecordReconciled
+ * @property {{ errors: boolean; warnings: boolean; fatals: boolean }} perRecordAgrees — per-counter per-record agreement (T03): each flag stays
+ *   true unless a comparable record disagrees.
  * @property {boolean} contradictoryCounters
  * @property {EslintAnchorSet} anchors
  * @property {{ errors: number; warnings: number; fatals: number }} derived
- * @property {{ errors: boolean; warnings: boolean; fatals: boolean } | null} reconciled
+ * @property {{ errors: boolean | null; warnings: boolean | null; fatals: boolean | null }} reconciled — per-counter conclusions (T03); null = comparison
+ *   unsupported for that counter (unavailable, overflowed or non-enumerable
+ *   population) — never a silent aggregate.
  * @property {{ raw: number; validApplication: number; tooling: number; malformed: number; retained: number; excluded: number } | null} partition
  * @property {boolean} partitionReconciled
  */
@@ -229,19 +241,15 @@ export function analyzeEslintOutput(stdout, repoRoot, submitted) {
     missingSubmitted: [],
     directoryTargets: 0,
     enumerable: true,
-    perRecordReconciled: true,
+    perRecordAgrees: { errors: true, warnings: true, fatals: true },
     contradictoryCounters: false,
     anchors: {
-      errors: null,
-      warnings: null,
-      fatals: null,
-      errorsComplete: true,
-      warningsComplete: true,
-      fatalsComplete: true,
-      overflow: false,
+      errors: { sum: null, complete: true, overflow: false },
+      warnings: { sum: null, complete: true, overflow: false },
+      fatals: { sum: null, complete: true, overflow: false },
     },
     derived: { errors: 0, warnings: 0, fatals: 0 },
-    reconciled: null,
+    reconciled: { errors: null, warnings: null, fatals: null },
     partition: null,
     partitionReconciled: false,
   };
@@ -265,7 +273,7 @@ export function analyzeEslintOutput(stdout, repoRoot, submitted) {
   analysis.parsed = true;
 
   const seen = new Set();
-  /** @type {Map<string, { errors: number; warnings: number; fatals: number; malformed: number; fatal: number; tooling: number; unsupported: number; missingRuleId: number; application: number; enumerable: boolean }>} */
+  /** @type {Map<string, { errors: number; warnings: number; fatals: number; malformed: number; fatal: number; tooling: number; unsupported: number; missingRuleId: number; application: number; enumerable: boolean; reportedErrors: number; reportedWarnings: number; reportedFatals: number; countersComplete: { errors: boolean; warnings: boolean; fatals: boolean }; countersOverflow: { errors: boolean; warnings: boolean; fatals: boolean }; recordAgrees: { errors: boolean; warnings: boolean; fatals: boolean } }>} */
   const merged = new Map();
   /** @param {string} file */
   const statsFor = (file) => {
@@ -282,6 +290,12 @@ export function analyzeEslintOutput(stdout, repoRoot, submitted) {
         missingRuleId: 0,
         application: 0,
         enumerable: true,
+        reportedErrors: 0,
+        reportedWarnings: 0,
+        reportedFatals: 0,
+        countersComplete: { errors: true, warnings: true, fatals: true },
+        countersOverflow: { errors: false, warnings: false, fatals: false },
+        recordAgrees: { errors: true, warnings: true, fatals: true },
       };
       merged.set(file, stats);
     }
@@ -289,17 +303,24 @@ export function analyzeEslintOutput(stdout, repoRoot, submitted) {
   };
 
   /**
-   * S08: add one reported counter at its actual evidentiary strength.
+   * S08/T04: add one reported counter at its actual evidentiary strength.
+   * Once a counter's aggregate exceeds safe-integer bounds it is explicitly
+   * UNREPRESENTABLE (sum → null, overflow flag) and stays so in EVERY record
+   * order — an arbitrary retained subset is never presented as an aggregate.
+   * Unaffected counters keep their own evidence.
    * @param {'errors' | 'warnings' | 'fatals'} kind
    * @param {number} value
    */
   const addAnchor = (kind, value) => {
-    const current = /** @type {number | null} */ (analysis.anchors[kind]) ?? 0;
-    if (!Number.isSafeInteger(current + value)) {
-      analysis.anchors.overflow = true;
+    const anchor = analysis.anchors[kind];
+    if (anchor.overflow) return;
+    const next = (anchor.sum ?? 0) + value;
+    if (!Number.isSafeInteger(next)) {
+      anchor.sum = null;
+      anchor.overflow = true;
       return;
     }
-    analysis.anchors[kind] = current + value;
+    anchor.sum = next;
   };
 
   for (const entry of parsed) {
@@ -307,9 +328,9 @@ export function analyzeEslintOutput(stdout, repoRoot, submitted) {
       // No counters, no messages: blocks reconciliation and enumeration.
       analysis.malformedFileRecords += 1;
       analysis.enumerable = false;
-      analysis.anchors.errorsComplete = false;
-      analysis.anchors.warningsComplete = false;
-      analysis.anchors.fatalsComplete = false;
+      analysis.anchors.errors.complete = false;
+      analysis.anchors.warnings.complete = false;
+      analysis.anchors.fatals.complete = false;
       continue;
     }
     const record = /** @type {Record<string, unknown>} */ (entry);
@@ -337,13 +358,38 @@ export function analyzeEslintOutput(stdout, repoRoot, submitted) {
       fatals: isSafeNonNegativeInteger(record.fatalErrorCount),
     };
     if (counterValid.errors) addAnchor('errors', /** @type {number} */ (record.errorCount));
-    else analysis.anchors.errorsComplete = false;
+    else analysis.anchors.errors.complete = false;
     if (counterValid.warnings) addAnchor('warnings', /** @type {number} */ (record.warningCount));
-    else analysis.anchors.warningsComplete = false;
+    else analysis.anchors.warnings.complete = false;
     if (counterValid.fatals) addAnchor('fatals', /** @type {number} */ (record.fatalErrorCount));
-    else analysis.anchors.fatalsComplete = false;
+    else analysis.anchors.fatals.complete = false;
     if (counterValid.errors && counterValid.fatals && /** @type {number} */ (record.fatalErrorCount) > /** @type {number} */ (record.errorCount)) {
       analysis.contradictoryCounters = true;
+    }
+
+    // T02: per-FILE reported-counter evidence — required for successful
+    // analysis (a clean messages array with a nonzero reported errorCount
+    // must never establish successful analysis).
+    if (file !== null) {
+      const stats = statsFor(file);
+      if (counterValid.errors) {
+        if (Number.isSafeInteger(stats.reportedErrors + /** @type {number} */ (record.errorCount))) stats.reportedErrors += /** @type {number} */ (record.errorCount);
+        else stats.countersOverflow.errors = true;
+      } else {
+        stats.countersComplete.errors = false;
+      }
+      if (counterValid.warnings) {
+        if (Number.isSafeInteger(stats.reportedWarnings + /** @type {number} */ (record.warningCount))) stats.reportedWarnings += /** @type {number} */ (record.warningCount);
+        else stats.countersOverflow.warnings = true;
+      } else {
+        stats.countersComplete.warnings = false;
+      }
+      if (counterValid.fatals) {
+        if (Number.isSafeInteger(stats.reportedFatals + /** @type {number} */ (record.fatalErrorCount))) stats.reportedFatals += /** @type {number} */ (record.fatalErrorCount);
+        else stats.countersOverflow.fatals = true;
+      } else {
+        stats.countersComplete.fatals = false;
+      }
     }
 
     // ENUMERATION: only a genuinely missing/non-array messages population is
@@ -527,15 +573,24 @@ export function analyzeEslintOutput(stdout, repoRoot, submitted) {
       if (file === null) analysis.unattributed.malformed += 1;
     }
 
-    // Per-record reconciliation (S08): only for records whose counters AND
-    // messages populations are comparable.
-    if (counterValid.errors && counterValid.warnings && counterValid.fatals) {
-      if (
-        /** @type {number} */ (record.errorCount) !== recordStats.errors ||
-        /** @type {number} */ (record.warningCount) !== recordStats.warnings ||
-        /** @type {number} */ (record.fatalErrorCount) !== recordStats.fatals
-      ) {
-        analysis.perRecordReconciled = false;
+    // S08/T03: per-record agreement — evaluated PER COUNTER, only for
+    // records whose counters AND messages populations are comparable.
+    if (counterValid.errors) {
+      if (/** @type {number} */ (record.errorCount) !== recordStats.errors) {
+        analysis.perRecordAgrees.errors = false;
+        if (file !== null) statsFor(file).recordAgrees.errors = false;
+      }
+    }
+    if (counterValid.warnings) {
+      if (/** @type {number} */ (record.warningCount) !== recordStats.warnings) {
+        analysis.perRecordAgrees.warnings = false;
+        if (file !== null) statsFor(file).recordAgrees.warnings = false;
+      }
+    }
+    if (counterValid.fatals) {
+      if (/** @type {number} */ (record.fatalErrorCount) !== recordStats.fatals) {
+        analysis.perRecordAgrees.fatals = false;
+        if (file !== null) statsFor(file).recordAgrees.fatals = false;
       }
     }
 
@@ -558,21 +613,24 @@ export function analyzeEslintOutput(stdout, repoRoot, submitted) {
     }
   }
 
-  // Reconciliation (S08): only when the compared populations are EQUIVALENT —
-  // every record enumerable AND every counter fully available, no overflow.
-  const allCountersComplete =
-    analysis.anchors.errorsComplete && analysis.anchors.warningsComplete && analysis.anchors.fatalsComplete;
-  if (analysis.enumerable && allCountersComplete && !analysis.anchors.overflow) {
-    const aggregateOk =
-      analysis.anchors.errors === analysis.derived.errors &&
-      analysis.anchors.warnings === analysis.derived.warnings &&
-      analysis.anchors.fatals === analysis.derived.fatals;
-    analysis.reconciled = {
-      errors: aggregateOk && analysis.perRecordReconciled,
-      warnings: aggregateOk && analysis.perRecordReconciled,
-      fatals: aggregateOk && analysis.perRecordReconciled && !analysis.contradictoryCounters,
-    };
-  }
+  // Reconciliation (S08/T03): PER-COUNTER conclusions. A counter is
+  // comparable only when the compared populations are EQUIVALENT — every
+  // record enumerable, every value of THAT counter available, no overflow.
+  // Unavailable siblings never prevent the reconciliation of an available
+  // counter. null = comparison unsupported (never a silent aggregate).
+  /** @param {'errors' | 'warnings' | 'fatals'} kind */
+  const comparable = (kind) => analysis.enumerable && analysis.anchors[kind].complete && !analysis.anchors[kind].overflow;
+  analysis.reconciled = {
+    errors: comparable('errors')
+      ? analysis.anchors.errors.sum === analysis.derived.errors && analysis.perRecordAgrees.errors
+      : null,
+    warnings: comparable('warnings')
+      ? analysis.anchors.warnings.sum === analysis.derived.warnings && analysis.perRecordAgrees.warnings
+      : null,
+    fatals: comparable('fatals')
+      ? analysis.anchors.fatals.sum === analysis.derived.fatals && analysis.perRecordAgrees.fatals && !analysis.contradictoryCounters
+      : null,
+  };
 
   // C1 partition predicates consumed verbatim. tooling population = fatal +
   // rule-definition + semantically unsupported (explicit-null AND absent
@@ -630,7 +688,23 @@ export function analyzeEslintOutput(stdout, repoRoot, submitted) {
       stats.tooling === 0 &&
       stats.unsupported === 0 &&
       stats.missingRuleId === 0 &&
-      stats.malformed === 0
+      stats.malformed === 0 &&
+      // T02: successful analysis additionally requires FILE-LEVEL counter
+      // reconciliation — a clean messages array with a nonzero reported
+      // errorCount (or any unavailable/contradictory counter evidence) never
+      // establishes successful analysis.
+      stats.countersComplete.errors &&
+      stats.countersComplete.warnings &&
+      stats.countersComplete.fatals &&
+      !stats.countersOverflow.errors &&
+      !stats.countersOverflow.warnings &&
+      !stats.countersOverflow.fatals &&
+      stats.recordAgrees.errors &&
+      stats.recordAgrees.warnings &&
+      stats.recordAgrees.fatals &&
+      stats.reportedErrors === stats.errors &&
+      stats.reportedWarnings === stats.warnings &&
+      stats.reportedFatals === stats.fatals
     );
   });
 
@@ -813,7 +887,12 @@ export function planEslintTargets(requested, repoRoot) {
     if (!classified.known) {
       notSubmitted.push({
         target,
-        reason: existsSync(target) ? 'unverifiable target type (not a regular file or directory)' : 'missing from the filesystem',
+        // Bounded-contract note: existsSync returns false for inaccessible
+        // paths too — an unsuccessful filesystem inspection is NEVER
+        // classified as established target absence.
+        reason: existsSync(target)
+          ? 'unverifiable target type (not a regular file or directory)'
+          : 'not found or not inspectable (filesystem inspection unsuccessful)',
       });
       continue;
     }
@@ -855,7 +934,7 @@ export function createEslintProvider(deps = {}) {
         const reason =
           requested.length === 0
             ? 'no scan targets existed for the ESLint provider — the analyzer did not execute'
-            : 'none of the requested targets are analyzable (missing or unverifiable type) — the analyzer did not execute';
+            : 'none of the requested targets are analyzable (not found, unverifiable type, or failed filesystem inspection) — the analyzer did not execute';
         ctx.log(`  excluded-by-scope: ${reason}`);
         return {
           findings: [],
@@ -961,13 +1040,38 @@ export function createEslintProvider(deps = {}) {
           uncertainties.push('exit 1 reported with no error-severity diagnostics — process outcome and diagnostic population are inconsistent');
         }
         if (analysis.contradictoryCounters) uncertainties.push('contradictory reported counters');
-        if (analysis.reconciled !== null && (!analysis.reconciled.errors || !analysis.reconciled.warnings || !analysis.reconciled.fatals)) {
-          uncertainties.push(analysis.perRecordReconciled ? 'aggregate counters do not reconcile with the admitted message partitions' : 'per-record counters do not reconcile with the admitted message partitions');
-        }
         if (!analysis.enumerable) uncertainties.push('diagnostic population not fully enumerable');
-        if (analysis.anchors.overflow) uncertainties.push('reported counter totals exceeded safe-integer bounds — reconciliation unavailable');
-        if (!analysis.anchors.errorsComplete || !analysis.anchors.warningsComplete || !analysis.anchors.fatalsComplete) {
-          uncertainties.push('reported counters partially unavailable — reconciliation limited');
+        // T03: PER-COUNTER reconciliation conclusions — an unavailable sibling
+        // counter never masks a demonstrable discrepancy in a comparable one.
+        const errorsComparable = analysis.enumerable && analysis.anchors.errors.complete && !analysis.anchors.errors.overflow;
+        const warningsComparable = analysis.enumerable && analysis.anchors.warnings.complete && !analysis.anchors.warnings.overflow;
+        const fatalsComparable = analysis.enumerable && analysis.anchors.fatals.complete && !analysis.anchors.fatals.overflow;
+        if (!errorsComparable) {
+          uncertainties.push(analysis.anchors.errors.overflow
+            ? 'reported error counter totals exceeded safe-integer bounds — reconciliation unavailable'
+            : 'reported error counters unavailable — error reconciliation not performed');
+        } else if (analysis.reconciled.errors === false) {
+          uncertainties.push(analysis.anchors.errors.sum === analysis.derived.errors
+            ? 'reported error counters do not reconcile with the admitted error population — per-record discrepancy'
+            : 'reported error counters do not reconcile with the admitted error population — aggregate discrepancy');
+        }
+        if (!warningsComparable) {
+          uncertainties.push(analysis.anchors.warnings.overflow
+            ? 'reported warning counter totals exceeded safe-integer bounds — reconciliation unavailable'
+            : 'reported warning counters unavailable — warning reconciliation not performed');
+        } else if (analysis.reconciled.warnings === false) {
+          uncertainties.push(analysis.anchors.warnings.sum === analysis.derived.warnings
+            ? 'reported warning counters do not reconcile with the admitted warning population — per-record discrepancy'
+            : 'reported warning counters do not reconcile with the admitted warning population — aggregate discrepancy');
+        }
+        if (!fatalsComparable) {
+          uncertainties.push(analysis.anchors.fatals.overflow
+            ? 'reported fatal counter totals exceeded safe-integer bounds — reconciliation unavailable'
+            : 'reported fatal counters unavailable — fatal reconciliation not performed');
+        } else if (analysis.reconciled.fatals === false && !analysis.contradictoryCounters) {
+          uncertainties.push(analysis.anchors.fatals.sum === analysis.derived.fatals
+            ? 'reported fatal counters do not reconcile with the admitted fatal population — per-record discrepancy'
+            : 'reported fatal counters do not reconcile with the admitted fatal population — aggregate discrepancy');
         }
         if (!analysis.partitionReconciled) uncertainties.push('admission partitions do not reconcile');
         if (analysis.duplicateFiles.length > 0) uncertainties.push(`${analysis.duplicateFiles.length} duplicate file record(s)`);
@@ -994,20 +1098,15 @@ export function createEslintProvider(deps = {}) {
           completeness = 'complete';
         }
 
-        // Semantic context (S05): INDEPENDENT of completeness. Incomplete only
-        // on positively established semantic limitations (config/tooling
-        // failure, rule-definition diagnostics). Adequate only on positive
-        // rule-activation evidence over a COMPATIBLE execution without
-        // semantic gaps — never merely because no failure was reported.
+        // Semantic context (T01/S05): INDEPENDENT of completeness. Incomplete
+        // only on positively established semantic limitations (config/tooling
+        // failure, rule-definition diagnostics). A single application
+        // diagnostic establishes an observation FROM A RULE — it never
+        // establishes adequate semantic context across the execution scope;
+        // without scope-wide positive semantic evidence the context stays
+        // UNKNOWN. No branch assigns 'adequate'.
         if (configFailureClass || analysis.toolingMessages > 0) {
           semanticContext = 'incomplete';
-        } else if (
-          compatible &&
-          analysis.unsupportedMessages === 0 &&
-          analysis.missingRuleIdMessages === 0 &&
-          analysis.application.length + analysis.unattributed.application > 0
-        ) {
-          semanticContext = 'adequate';
         } else {
           semanticContext = 'unknown';
         }
