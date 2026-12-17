@@ -265,6 +265,24 @@ const noUnsupportedClaims = (rationale) => {
   assert.doesNotMatch(rationale, /is integrity-verified|verified by Docker/i, 'no effectiveness conclusion');
 };
 
+/** Render the real remediation prompt for one finding (minimal report).
+ * @param {import('../src/types.mjs').Finding} f
+ * @returns {string} */
+function renderFinding(f) {
+  const { markdown } = renderFixPrompts(/** @type {import('../src/types.mjs').Report} */ (/** @type {unknown} */ ({
+    schemaVersion: 2,
+    engine: { name: 'vibe-check', version: '0.1.0', commit: 'test' },
+    generatedAt: '2026-12-17T00:00:00Z',
+    riskScore: { total: 0, max: 350, tier: 'green', riskPercentage: 0 },
+    pillars: [],
+    findings: [f],
+    dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
+    skippedProviders: [],
+    providerExecution: [],
+  })));
+  return markdown;
+}
+
 test('D01 grade A: genuine single-line checksum option → informational/review/medium, bounded lexical wording', () => {
   const dir = dockerFixture({
     'Dockerfile': 'FROM alpine:3.20\nADD --checksum=sha256:abcd https://example.com/x.tar.gz /tmp/x.tar.gz\n',
@@ -407,13 +425,147 @@ test('D01 grade D non-advisory (high/critical): Option-1 authority restriction p
   }
 });
 
-test('D01 continued ADD attributed to the initial line without checksum evidence → non-advisory restriction', () => {
-  const dir = dockerFixture({ 'Dockerfile': 'FROM alpine:3.20\nADD \\\n  https://example.com/x.tar.gz /tmp/x.tar.gz\n' });
+test('D01 continued ADD attributed to the initial line — checksum only on a later continuation line → grade-D restriction (R-F02, H02)', () => {
+  // H02: the continuation carries a real `--checksum` option on a later
+  // physical line; the finding is attributed to the initial ADD line and the
+  // diagnostic message carries no checksum evidence. Grade D is legitimate:
+  // the bounded recognizer reads only the attributed physical line and does
+  // not reconstruct continuations (no additional Dockerfile parsing).
+  const dir = dockerFixture({
+    'Dockerfile': 'FROM alpine:3.20\nADD \\\n  https://example.com/x.tar.gz \\\n  --checksum=sha256:abcd /tmp/x.tar.gz\n',
+  });
   try {
-    const f = finding({ kind: 'hygiene', file: 'Dockerfile', line: 2, severity: 'high', advisory: false, source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' } });
+    const f = finding({
+      kind: 'hygiene',
+      file: 'Dockerfile',
+      line: 2,
+      severity: 'high',
+      advisory: false,
+      message: 'Ensure COPY is used instead of ADD in Dockerfiles',
+      source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' },
+    });
     applyDockerContext(f, dir);
+    assert.equal(f.assessment?.disposition, 'informational', 'grade D non-advisory: restricted');
     assert.equal(f.assessment?.mode, 'review', 'grade D is legitimate; review-only authority retained');
     assert.equal(f.assessment?.confidence, 'low');
+    assert.match(f.assessment?.rationale ?? '', /absence of recognized evidence is not proof of absence/);
+    assert.equal(f.severity, 'high', 'original severity preserved');
+    assert.equal(f.advisory, false, 'advisory flag preserved');
+    assert.equal(f.message, 'Ensure COPY is used instead of ADD in Dockerfiles', 'message preserved');
+    assert.equal(f.source.ruleId, 'CKV_DOCKER_4', 'attribution preserved');
+    // Real shared assessment path: the restriction survives assessment and
+    // never yields code-modifying remediation authority.
+    assessFindings([f]);
+    assert.equal(f.assessment?.disposition, 'informational');
+    assert.equal(f.assessment?.mode, 'review');
+    const markdown = renderFinding(f);
+    assert.match(markdown, /Mode:\*\* Review/);
+    assert.ok(!markdown.includes('**Fix:**'), 'never a mandatory fix');
+    assert.ok(!markdown.includes('Fix every location'), 'no unconditional destructive rewrite instruction');
+
+    // H02 verify: the advisory variant keeps the shared default
+    // informational/none path.
+    const adv = finding({
+      kind: 'hygiene',
+      file: 'Dockerfile',
+      line: 2,
+      severity: 'medium',
+      advisory: true,
+      message: 'Ensure COPY is used instead of ADD in Dockerfiles',
+      source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' },
+    });
+    applyDockerContext(adv, dir);
+    const unrefinedBefore = adv.assessment === undefined;
+    assert.ok(unrefinedBefore, 'advisory grade D untouched before shared assessment');
+    assessFindings([adv]);
+    assert.equal(adv.assessment?.disposition, 'informational');
+    assert.equal(adv.assessment?.mode, 'none', 'advisory observation retains the default informational/none path');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D01 grade D non-advisory with missing source coordinates → authority restriction (H03-1)', () => {
+  const f = finding({
+    kind: 'hygiene',
+    file: 'Dockerfile',
+    line: null,
+    severity: 'high',
+    advisory: false,
+    message: 'Ensure COPY is used instead of ADD in Dockerfiles',
+    source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' },
+  });
+  applyDockerContext(f, '/nonexistent');
+  assert.equal(f.assessment?.disposition, 'informational', 'missing coordinates still restricted');
+  assert.equal(f.assessment?.mode, 'review');
+  assert.equal(f.assessment?.confidence, 'low');
+  assert.match(f.assessment?.rationale ?? '', /absence of recognized evidence is not proof of absence/);
+  assert.equal(f.severity, 'high', 'original severity preserved');
+  assert.equal(f.advisory, false, 'advisory flag preserved');
+});
+
+test('D01 grade D non-advisory with unavailable source text despite supplied coordinates → authority restriction (H03-2)', () => {
+  const dir = dockerFixture({}); // empty fixture dir — Dockerfile does not exist
+  try {
+    const f = finding({
+      kind: 'hygiene',
+      file: 'Dockerfile',
+      line: 2,
+      severity: 'critical',
+      advisory: false,
+      message: 'Ensure COPY is used instead of ADD in Dockerfiles',
+      source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' },
+    });
+    applyDockerContext(f, dir);
+    assert.equal(f.assessment?.disposition, 'informational', 'unavailable source still restricted');
+    assert.equal(f.assessment?.mode, 'review');
+    assert.equal(f.assessment?.confidence, 'low');
+    assert.match(f.assessment?.rationale ?? '', /absence of recognized evidence is not proof of absence/);
+    assert.equal(f.severity, 'critical', 'original severity preserved');
+    assert.equal(f.advisory, false, 'advisory flag preserved');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D01 R-F03 downstream: no refinement before shared assessment, informational/none after (H03-3)', () => {
+  const f = finding({
+    kind: 'hygiene',
+    file: 'Dockerfile',
+    line: null,
+    advisory: true,
+    message: "unexpected '--checksum' in instruction",
+    source: { provider: 'hadolint', ruleId: 'DL1000' },
+  });
+  applyDockerContext(f, '/nonexistent');
+  const unrefinedBefore = f.assessment === undefined;
+  assert.ok(unrefinedBefore, 'no refinement before shared assessment');
+  assessFindings([f]);
+  assert.equal(f.assessment?.disposition, 'informational');
+  assert.equal(f.assessment?.mode, 'none', 'informational/none after shared assessment');
+});
+
+test('D01 unrelated high/critical findings: unchanged downstream assessment and remediation (H03-4)', () => {
+  const dir = dockerFixture({ 'Dockerfile': 'FROM alpine:3.20\n' });
+  try {
+    const f = finding({
+      kind: 'hygiene',
+      file: 'Dockerfile',
+      line: 1,
+      severity: 'high',
+      advisory: false,
+      source: { provider: 'checkov', ruleId: 'CKV_AWS_62' },
+    });
+    applyDockerContext(f, dir);
+    const unrefinedBefore = f.assessment === undefined;
+    assert.ok(unrefinedBefore, 'unrelated rule untouched');
+    // Downstream behavior is unchanged — not merely the absence of refinement.
+    assessFindings([f]);
+    assert.equal(f.assessment?.disposition, 'confirmed', 'unrelated non-advisory stays confirmed');
+    assert.equal(f.assessment?.mode, 'fix', 'code-modifying authority unchanged for unrelated findings');
+    const markdown = renderFinding(f);
+    assert.match(markdown, /Mode:\*\* Fix/);
+    assert.ok(markdown.includes('**Fix:**'), 'mandatory fix directive remains for unrelated findings');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -452,15 +604,15 @@ test('D01: real assessment path — restricted observations never enter a code-m
     assessFindings([f]);
     assert.equal(f.assessment?.disposition, 'informational');
     assert.equal(f.assessment?.mode, 'review');
-    // DISCLOSED DIVERGENCE (delivery note D01-SCORE): the accepted
-    // specification assumed the informational disposition removes the
-    // observation from scoring under the existing policy. Verified behavior:
-    // the authoritative production predicate (kind/advisory/inTests/
-    // unsupported/suppressed) does NOT exclude informational, and
-    // computeScores scores by severity — so the severity-based scoring
-    // consequence is UNCHANGED by this restriction. Only remediation
-    // authority is restricted. Recorded for principal decision; no scoring
-    // implementation change is made in this delivery.
+    // D01-SCORE — ACCEPTED by principal review: the specification's
+    // assumption that informational disposition removes non-advisory
+    // observations from scoring was incorrect. Actual production scoring
+    // behavior is retained unchanged (no scoring implementation changes);
+    // the safety property is restricted remediation authority (review,
+    // never fix), asserted below. NOTE: the predicate below reproduces the
+    // production inclusion predicate AS WRITTEN — a source-consistency
+    // check, NOT an independent execution of the production inclusion path
+    // (which lives inline in src/run.mjs — ARCH-01).
     const codeFindings = [f].filter(
       (finding) =>
         finding.kind !== 'dependency' &&

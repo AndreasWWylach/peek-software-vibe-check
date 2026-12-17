@@ -493,11 +493,22 @@ export function applySourceContext(finding, repoRoot) {
 }
 
 /**
- * A3 Docker preservation context (REG-022/REG-024): `ADD --checksum=…` is a
- * documented BuildKit content-digest control (Dockerfile syntax ≥ 1.6) that
- * the analyzers cannot parse. This refinement applies ONLY to the
- * preservation-relevant provider/rule combinations — hadolint `DL1000` and
- * checkov `CKV_DOCKER_4` — under a four-grade evidence model (D01):
+ * A3 Docker preservation context (REG-022/REG-024), under the four-grade
+ * evidence model (D01). Three distinct fact classes are kept apart:
+ *
+ *  - Dockerfile feature semantics: `--checksum` is documented as a BuildKit
+ *    content digest for ADD sources (Dockerfile syntax ≥ 1.6). This is a
+ *    feature fact, not a claim about what either analyzer does or does not
+ *    parse.
+ *  - Hadolint diagnostic evidence: DL1000 diagnostics may report
+ *    `invalid flag: --checksum` rejections for specific submitted lines.
+ *    This is recorded evidence of a reported diagnostic, not a universal
+ *    claim about the analyzer's parsing capabilities.
+ *  - Checkov policy recommendation: CKV_DOCKER_4 recommends COPY instead of
+ *    ADD — a policy observation, not a statement about checksum handling.
+ *
+ * This refinement applies ONLY to the preservation-relevant provider/rule
+ * combinations — hadolint `DL1000` and checkov `CKV_DOCKER_4`:
  *
  *  - Grade A (bounded lexical evidence): the reported physical source line
  *    matches an ADD instruction carrying a `--checksum` option in the
