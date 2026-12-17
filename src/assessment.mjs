@@ -493,19 +493,38 @@ export function applySourceContext(finding, repoRoot) {
 }
 
 /**
- * A3 Docker parser-compatibility context (REG-022/REG-024, ChatGPT response2
- * §4.4): `ADD --checksum=sha256:…` is integrity-verified by Docker itself, but
- * neither provider can see that control:
+ * A3 Docker preservation context (REG-022/REG-024): `ADD --checksum=…` is a
+ * documented BuildKit content-digest control (Dockerfile syntax ≥ 1.6) that
+ * the analyzers cannot parse. This refinement applies ONLY to the
+ * preservation-relevant provider/rule combinations — hadolint `DL1000` and
+ * checkov `CKV_DOCKER_4` — under a four-grade evidence model (D01):
  *
- *   - hadolint's parser does not know the `--checksum` flag and reports
- *     DL1000 "invalid flag" — a compatibility limitation, not a defect;
- *   - checkov flags CKV_DOCKER_4 (COPY instead of ADD), and a naive
- *     ADD→COPY rewrite would SILENTLY REMOVE the digest verification, because
- *     COPY does not support `--checksum`.
+ *  - Grade A (bounded lexical evidence): the reported physical source line
+ *    matches an ADD instruction carrying a `--checksum` option in the
+ *    initial option position. This is LEXICAL evidence only — it does not
+ *    establish complete instruction semantics (identical text could occur
+ *    inside another construct, e.g. heredoc content). No instruction parser
+ *    is introduced.
+ *  - Grade B (diagnostic-only evidence): the hadolint message reports an
+ *    exact `--checksum` flag rejection (`invalid flag: --checksum`). The
+ *    source instruction is NOT established. Independent of source
+ *    coordinates.
+ *  - Grade C (ambiguous evidence): checksum-related text on the reported
+ *    line coincides with a preservation-relevant diagnostic; the
+ *    relationship is unresolved.
+ *  - Grade D: no checksum-related evidence recognized within the supported
+ *    observation scope — NOT proof of absence of an integrity control.
  *
- * Both observations are assessed informational with REVIEW mode and an
- * explicit preservation rationale: the finding stays visible, never becomes a
- * mandatory rewrite, and any modification must keep the digest verification.
+ * Grades A/B/C receive informational/review assessments with
+ * evidence-bounded confidence. Grade D with `advisory === true` keeps the
+ * shared default informational/none path. Grade D with `advisory !== true`
+ * receives a preservation-safe authority restriction
+ * (informational/review/low): the bounded recognizer cannot exclude an
+ * intended integrity control, so review-only authority is retained and any
+ * existing integrity control must be preserved before an ADD-to-COPY
+ * transformation. No compatibility, instruction-semantics or effectiveness
+ * claim is made anywhere. The original observation, severity, advisory
+ * flag, message and attribution are never modified.
  * @param {Finding} finding
  * @param {string} repoRoot
  * @returns {Finding} the same finding, assessment refined in place.
@@ -514,30 +533,101 @@ export function applyDockerContext(finding, repoRoot) {
   if (finding.kind !== 'hygiene' || finding.assessment) return finding;
   const provider = finding.source.provider;
   const ruleId = finding.source.ruleId ?? '';
-  const checksumConflict =
+  const preservationRelevant =
     (provider === 'checkov' && ruleId === 'CKV_DOCKER_4') ||
     (provider === 'hadolint' && ruleId === 'DL1000');
-  if (!checksumConflict || finding.line == null) return finding;
-  const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
-  const lineText = readLine(abs, finding.line);
-  const mentionsChecksum = /--checksum/i.test(lineText) || /--checksum/i.test(finding.message ?? '');
-  if (!mentionsChecksum) return finding;
-  finding.assessment = {
-    disposition: 'informational',
-    mode: 'review',
-    confidence: 'high',
-    artifactRole: 'build',
-    rationale: 'Parser-compatibility limitation: this instruction uses `ADD --checksum` (Docker-verified digest). The provider cannot see that control — do not rewrite to COPY, which drops the checksum; preserve the digest verification if you modify this line.',
-    evidence: {
-      origin: 'pattern-match',
-      proposition: 'pattern-matched',
-      trustBoundary: 'unknown',
-      limitations: [
-        'The provider parser cannot see the `--checksum` integrity control — the match is a parser-compatibility limitation, not evidence of a missing control.',
-      ],
-    },
-    confirmation: 'transitional',
-  };
+  if (!preservationRelevant) return finding;
+
+  const line = finding.line;
+  const message = String(finding.message ?? '');
+  // readLine returns '' when the source is unavailable — that yields no A/C
+  // match naturally; no source text is ever fabricated.
+  let lineText = null;
+  if (line != null) {
+    const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
+    lineText = readLine(abs, line);
+  }
+  // Grade A: option-slot lexical evidence (single physical line; flag in the
+  // initial option position, boundary-enforced so `--checksum-extra` fails).
+  const gradeA = lineText !== null && /^\s*ADD\s+--checksum(?:=[^\s]|\s)/i.test(lineText);
+  // Grade B: exact reported checksum-flag rejection (hadolint-only wording).
+  const gradeB = provider === 'hadolint' && /invalid flag:\s*--checksum(?![\-A-Za-z0-9])/i.test(message);
+  // Grade C: ambiguous checksum-related line evidence without A/B.
+  const gradeC = !gradeA && !gradeB && lineText !== null && /--checksum/i.test(lineText);
+
+  if (gradeA) {
+    finding.assessment = {
+      disposition: 'informational',
+      mode: 'review',
+      confidence: 'medium',
+      artifactRole: 'build',
+      rationale: 'Preservation directive: the reported physical source line lexically resembles an ADD instruction carrying a `--checksum` option in the initial option position (bounded lexical recognition). `--checksum` is documented as a BuildKit content digest for ADD sources (Dockerfile syntax ≥ 1.6). Whether the intended Dockerfile frontend supports this construct is not established — no compatibility claim is made. Before any ADD-to-COPY transformation, preserve the digest verification; COPY does not carry a `--checksum` option.',
+      evidence: {
+        origin: 'pattern-match',
+        proposition: 'pattern-matched',
+        trustBoundary: 'unknown',
+        limitations: [
+          'Option-slot recognition is lexical and single-physical-line; actual instruction semantics, frontend applicability and control effectiveness are not established by this evidence.',
+        ],
+      },
+      confirmation: 'transitional',
+    };
+    return finding;
+  }
+  if (gradeB) {
+    finding.assessment = {
+      disposition: 'informational',
+      mode: 'review',
+      confidence: 'low',
+      artifactRole: 'build',
+      rationale: 'Preservation directive under uncertainty: the analyzer reported rejecting a `--checksum` flag (Hadolint DL1000 \'invalid flag: --checksum\'). The corresponding source instruction is not established from the diagnostic alone. If this source uses `ADD --checksum`, preserve the digest verification before any ADD-to-COPY transformation.',
+      evidence: {
+        origin: 'pattern-match',
+        proposition: 'pattern-matched',
+        trustBoundary: 'unknown',
+        limitations: ['Diagnostic-only evidence; the source instruction is unestablished.'],
+      },
+      confirmation: 'transitional',
+    };
+    return finding;
+  }
+  if (gradeC) {
+    finding.assessment = {
+      disposition: 'informational',
+      mode: 'review',
+      confidence: 'low',
+      artifactRole: 'build',
+      rationale: 'Preservation directive under ambiguity: checksum-related text on the reported line coincides with a preservation-relevant diagnostic; the relationship is unresolved. Before any ADD-to-COPY-style rewrite, verify whether a `--checksum` integrity control is present and preserve it.',
+      evidence: {
+        origin: 'pattern-match',
+        proposition: 'pattern-matched',
+        trustBoundary: 'unknown',
+        limitations: ['Ambiguous evidence; no compatibility, effectiveness or instruction-shape claim is made.'],
+      },
+      confirmation: 'transitional',
+    };
+    return finding;
+  }
+  if (finding.advisory !== true) {
+    // Grade D, non-advisory: preservation-safe authority restriction.
+    finding.assessment = {
+      disposition: 'informational',
+      mode: 'review',
+      confidence: 'low',
+      artifactRole: 'build',
+      rationale: 'Preservation-restricted authority: no checksum-related evidence was recognized by the bounded recognizer for this preservation-relevant rule, and the absence of recognized evidence is not proof of absence. Review-only authority is retained; before any ADD-to-COPY transformation, verify and preserve any existing integrity control.',
+      evidence: {
+        origin: 'unknown',
+        proposition: 'unrecognized-evidence',
+        trustBoundary: 'unknown',
+        limitations: [
+          'No checksum-related evidence was recognized within the supported observation scope; this does not establish the absence of an integrity control.',
+        ],
+      },
+      confirmation: 'transitional',
+    };
+    return finding;
+  }
   return finding;
 }
 

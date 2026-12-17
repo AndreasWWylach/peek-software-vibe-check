@@ -20,6 +20,8 @@ import {
   DEFAULT_MODE_FOR_DISPOSITION,
   executionRecord,
 } from '../src/assessment.mjs';
+import { computeScores } from '../src/scoring.mjs';
+import { renderFixPrompts } from '../src/fix-prompts.mjs';
 
 /** @param {Partial<import('../src/types.mjs').Finding>} overrides */
 function finding(overrides) {
@@ -202,13 +204,16 @@ test('C4: ADD --checksum observations are parser-compatibility reviews, never fi
     applyDockerContext(dl, dir);
     assert.equal(dl.assessment?.disposition, 'informational');
     assert.equal(dl.assessment?.mode, 'review');
-    assert.match(dl.assessment?.rationale ?? '', /Parser-compatibility/);
+    assert.match(dl.assessment?.rationale ?? '', /Preservation directive/);
+    assert.match(dl.assessment?.rationale ?? '', /preserve the digest verification/i);
+    assert.doesNotMatch(dl.assessment?.rationale ?? '', /compatibility limitation/i);
 
     // A plain COPY line (no --checksum) keeps the default — no refinement.
     const plainCopy = finding({
       kind: 'hygiene',
       file: 'checksum.Dockerfile',
       line: 4,
+      advisory: true,
       source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' },
     });
     applyDockerContext(plainCopy, dir);
@@ -225,10 +230,263 @@ test('C4: ADD --checksum observations are parser-compatibility reviews, never fi
       kind: 'hygiene',
       file: 'plain.Dockerfile',
       line: 2,
+      advisory: true,
       source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' },
     });
     applyDockerContext(plainAdd, dir);
     assert.equal(plainAdd.assessment, undefined, 'unverified ADD is not a parser gap');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// D01 — four-grade evidence model for the preservation-relevant set
+// (hadolint DL1000, checkov CKV_DOCKER_4). Bound to the accepted E/F/G
+// decisions: bounded lexical evidence, no compatibility/instruction/
+// effectiveness claims, no unsafe fall-through, Option-1 non-advisory
+// grade-D authority restriction.
+// ---------------------------------------------------------------------------
+
+/** Build a D01 fixture dir with a Dockerfile.
+ * @param {Record<string, string>} lines — fileName → content. */
+function dockerFixture(lines) {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-d01-'));
+  for (const [name, content] of Object.entries(lines)) {
+    writeFileSync(join(dir, name), content, 'utf8');
+  }
+  return dir;
+}
+
+/** @param {string} rationale */
+const noUnsupportedClaims = (rationale) => {
+  assert.doesNotMatch(rationale, /compatibility limitation/i, 'no compatibility conclusion');
+  assert.match(rationale, /frontend supports this construct is not established/i, 'frontend applicability left unresolved');
+  assert.doesNotMatch(rationale, /is integrity-verified|verified by Docker/i, 'no effectiveness conclusion');
+};
+
+test('D01 grade A: genuine single-line checksum option → informational/review/medium, bounded lexical wording', () => {
+  const dir = dockerFixture({
+    'Dockerfile': 'FROM alpine:3.20\nADD --checksum=sha256:abcd https://example.com/x.tar.gz /tmp/x.tar.gz\n',
+  });
+  try {
+    const f = finding({ kind: 'hygiene', file: 'Dockerfile', line: 2, source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' } });
+    applyDockerContext(f, dir);
+    assert.equal(f.assessment?.disposition, 'informational');
+    assert.equal(f.assessment?.mode, 'review');
+    assert.equal(f.assessment?.confidence, 'medium');
+    assert.match(f.assessment?.rationale ?? '', /lexically resembles/);
+    assert.match(f.assessment?.rationale ?? '', /preserve the digest verification/);
+    noUnsupportedClaims(f.assessment?.rationale ?? '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D01 R-F01b-1: comment line is grade C, never grade A', () => {
+  const dir = dockerFixture({ 'Dockerfile': 'FROM alpine:3.20\n# ADD --checksum=example\n' });
+  try {
+    const f = finding({ kind: 'hygiene', file: 'Dockerfile', line: 2, source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' } });
+    applyDockerContext(f, dir);
+    assert.equal(f.assessment?.disposition, 'informational');
+    assert.equal(f.assessment?.mode, 'review');
+    assert.equal(f.assessment?.confidence, 'low', 'grade C carries low confidence');
+    assert.match(f.assessment?.rationale ?? '', /under ambiguity/);
+    assert.doesNotMatch(f.assessment?.rationale ?? '', /lexically resembles/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D01 R-F01b-2: heredoc-content line is grade A with only the bounded lexical proposition', () => {
+  const dir = dockerFixture({
+    'Dockerfile': 'FROM alpine:3.20\nRUN <<EOF\nADD --checksum=example\nEOF\n',
+  });
+  try {
+    const f = finding({ kind: 'hygiene', file: 'Dockerfile', line: 3, source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' } });
+    applyDockerContext(f, dir);
+    assert.equal(f.assessment?.mode, 'review');
+    assert.equal(f.assessment?.confidence, 'medium', 'grade A is a lexical grade');
+    assert.match(f.assessment?.rationale ?? '', /lexically resembles/);
+    assert.doesNotMatch(f.assessment?.rationale ?? '', /established instruction semantics|actual instruction/i);
+    noUnsupportedClaims(f.assessment?.rationale ?? '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D01 grade B: exact reported flag rejection, independent of source coordinates', () => {
+  const f = finding({
+    kind: 'hygiene',
+    file: 'Dockerfile',
+    line: null,
+    message: 'invalid flag: --checksum',
+    source: { provider: 'hadolint', ruleId: 'DL1000' },
+  });
+  applyDockerContext(f, '/nonexistent');
+  assert.equal(f.assessment?.disposition, 'informational');
+  assert.equal(f.assessment?.mode, 'review');
+  assert.equal(f.assessment?.confidence, 'low');
+  assert.match(f.assessment?.rationale ?? '', /reported rejecting a `--checksum` flag/);
+  assert.match(f.assessment?.rationale ?? '', /source instruction is not established/);
+});
+
+test('D01 R-F01a: look-alike flag name is grade D — no exact rejection, no refinement', () => {
+  const f = finding({
+    kind: 'hygiene',
+    file: 'Dockerfile',
+    line: null,
+    advisory: true,
+    message: 'invalid flag: --checksum-extra',
+    source: { provider: 'hadolint', ruleId: 'DL1000' },
+  });
+  applyDockerContext(f, '/nonexistent');
+  assert.equal(f.assessment, undefined, 'flag-name boundary enforced');
+});
+
+test('D01 R-F03: incidental checksum text in the message is grade D (discriminating fixture)', () => {
+  const f = finding({
+    kind: 'hygiene',
+    file: 'Dockerfile',
+    line: null,
+    advisory: true,
+    message: "unexpected '--checksum' in instruction",
+    source: { provider: 'hadolint', ruleId: 'DL1000' },
+  });
+  applyDockerContext(f, '/nonexistent');
+  assert.equal(f.assessment, undefined, 'no spurious refinement without exact rejection evidence');
+});
+
+test('D01 grade C: checksum-like operand text with a preservation-relevant diagnostic → review/low', () => {
+  const dir = dockerFixture({ 'Dockerfile': 'FROM alpine:3.20\nADD ["--checksum example.txt", "/x"]\n' });
+  try {
+    const f = finding({ kind: 'hygiene', file: 'Dockerfile', line: 2, source: { provider: 'hadolint', ruleId: 'DL1000' } });
+    applyDockerContext(f, dir);
+    assert.equal(f.assessment?.disposition, 'informational');
+    assert.equal(f.assessment?.mode, 'review');
+    assert.equal(f.assessment?.confidence, 'low');
+    assert.match(f.assessment?.rationale ?? '', /under ambiguity/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D01 grade D advisory severities keep the default path (absent/null and medium)', () => {
+  const dir = dockerFixture({ 'Dockerfile': 'FROM alpine:3.20\nADD https://example.com/x.tar.gz /tmp/x.tar.gz\n' });
+  try {
+    const medium = finding({ kind: 'hygiene', file: 'Dockerfile', line: 2, severity: 'medium', advisory: true, source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' } });
+    applyDockerContext(medium, dir);
+    assert.equal(medium.assessment, undefined, 'advisory grade D is untouched');
+
+    const highAdvisory = finding({ kind: 'hygiene', file: 'Dockerfile', line: 2, severity: 'high', advisory: true, source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' } });
+    applyDockerContext(highAdvisory, dir);
+    assert.equal(highAdvisory.assessment, undefined, 'advisory flag governs the default path');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D01 grade D non-advisory (high/critical): Option-1 authority restriction preserves the observation', () => {
+  const dir = dockerFixture({ 'Dockerfile': 'FROM alpine:3.20\nADD https://example.com/x.tar.gz /tmp/x.tar.gz\n' });
+  try {
+    for (const severity of ['high', 'critical']) {
+      const f = finding({ kind: 'hygiene', file: 'Dockerfile', line: 2, severity: /** @type {'high' | 'critical'} */ (severity), advisory: false, message: 'Ensure COPY is used instead of ADD', source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' } });
+      applyDockerContext(f, dir);
+      assert.equal(f.assessment?.disposition, 'informational', `${severity}: restricted`);
+      assert.equal(f.assessment?.mode, 'review', `${severity}: review-only`);
+      assert.equal(f.assessment?.confidence, 'low');
+      assert.match(f.assessment?.rationale ?? '', /absence of recognized evidence is not proof of absence/);
+      assert.match(f.assessment?.rationale ?? '', /preserve any existing integrity control/);
+      assert.equal(f.severity, severity, 'original severity preserved');
+      assert.equal(f.advisory, false, 'advisory flag preserved');
+      assert.equal(f.message, 'Ensure COPY is used instead of ADD', 'message preserved');
+      assert.equal(f.source.ruleId, 'CKV_DOCKER_4', 'attribution preserved');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D01 continued ADD attributed to the initial line without checksum evidence → non-advisory restriction', () => {
+  const dir = dockerFixture({ 'Dockerfile': 'FROM alpine:3.20\nADD \\\n  https://example.com/x.tar.gz /tmp/x.tar.gz\n' });
+  try {
+    const f = finding({ kind: 'hygiene', file: 'Dockerfile', line: 2, severity: 'high', advisory: false, source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' } });
+    applyDockerContext(f, dir);
+    assert.equal(f.assessment?.mode, 'review', 'grade D is legitimate; review-only authority retained');
+    assert.equal(f.assessment?.confidence, 'low');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D01 unrelated high/critical observations and provider/rule mismatches keep existing behavior', () => {
+  const dir = dockerFixture({ 'Dockerfile': 'FROM alpine:3.20\n' });
+  try {
+    const unrelated = finding({ kind: 'hygiene', file: 'Dockerfile', line: 1, severity: 'high', advisory: false, source: { provider: 'checkov', ruleId: 'CKV_AWS_62' } });
+    applyDockerContext(unrelated, dir);
+    assert.equal(unrelated.assessment, undefined, 'unrelated rule untouched');
+
+    const mismatchRule = finding({ kind: 'hygiene', file: 'Dockerfile', line: 1, severity: 'high', advisory: false, source: { provider: 'checkov', ruleId: 'CKV_DOCKER_5' } });
+    applyDockerContext(mismatchRule, dir);
+    assert.equal(mismatchRule.assessment, undefined, 'rule identifier alone is insufficient');
+
+    const mismatchProvider = finding({ kind: 'hygiene', file: 'Dockerfile', line: 1, severity: 'high', advisory: false, source: { provider: 'trivy', ruleId: 'CKV_DOCKER_4' } });
+    applyDockerContext(mismatchProvider, dir);
+    assert.equal(mismatchProvider.assessment, undefined, 'provider must match exactly');
+
+    const dlMismatch = finding({ kind: 'hygiene', file: 'Dockerfile', line: 1, severity: 'high', advisory: false, source: { provider: 'hadolint', ruleId: 'DL1000x' } });
+    applyDockerContext(dlMismatch, dir);
+    assert.equal(dlMismatch.assessment, undefined, 'hadolint rule must be exactly DL1000');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D01: real assessment path — restricted observations never enter a code-modifying mode', () => {
+  const dir = dockerFixture({ 'Dockerfile': 'FROM alpine:3.20\nADD https://example.com/x.tar.gz /tmp/x.tar.gz\n' });
+  try {
+    const f = finding({ kind: 'hygiene', file: 'Dockerfile', line: 2, severity: 'high', advisory: false, source: { provider: 'checkov', ruleId: 'CKV_DOCKER_4' } });
+    applyDockerContext(f, dir);
+    // The real shared assessment path consumes the refinement (already
+    // assessed findings keep their assessment).
+    assessFindings([f]);
+    assert.equal(f.assessment?.disposition, 'informational');
+    assert.equal(f.assessment?.mode, 'review');
+    // DISCLOSED DIVERGENCE (delivery note D01-SCORE): the accepted
+    // specification assumed the informational disposition removes the
+    // observation from scoring under the existing policy. Verified behavior:
+    // the authoritative production predicate (kind/advisory/inTests/
+    // unsupported/suppressed) does NOT exclude informational, and
+    // computeScores scores by severity — so the severity-based scoring
+    // consequence is UNCHANGED by this restriction. Only remediation
+    // authority is restricted. Recorded for principal decision; no scoring
+    // implementation change is made in this delivery.
+    const codeFindings = [f].filter(
+      (finding) =>
+        finding.kind !== 'dependency' &&
+        !finding.inTests &&
+        !finding.advisory &&
+        finding.assessment?.disposition !== 'unsupported' &&
+        finding.assessment?.disposition !== 'suppressed',
+    );
+    assert.equal(codeFindings.length, 1, 'still present for the principal\u2019s decision');
+    assert.ok(computeScores(codeFindings).total > 0, 'severity-based scoring unchanged (disclosed)');
+    // Remediation authority IS fully restricted: review mode renders no
+    // mandatory fix and no code-modifying instruction.
+    const { markdown } = renderFixPrompts(/** @type {import('../src/types.mjs').Report} */ (/** @type {unknown} */ ({
+      schemaVersion: 2,
+      engine: { name: 'vibe-check', version: '0.1.0', commit: 'test' },
+      generatedAt: '2026-12-17T00:00:00Z',
+      riskScore: { total: 0, max: 350, tier: 'green', riskPercentage: 0 },
+      pillars: [],
+      findings: [f],
+      dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
+      skippedProviders: [],
+      providerExecution: [],
+    })));
+    assert.match(markdown, /Mode:\*\* Review/);
+    assert.ok(!markdown.includes('**Fix:**'), 'never a mandatory fix');
+    assert.ok(!markdown.includes('Fix every location'), 'no unconditional destructive rewrite instruction');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
