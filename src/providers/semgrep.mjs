@@ -6,29 +6,38 @@
  * @fileoverview Semgrep provider — runs the engine's custom `rules/peek/**`
  * (teardown) and `rules/hygiene/**` (always-on hygiene) rules.
  *
+ * WP1-C4-B contract (REV 4, accepted): one typed authoritative invocation
+ * plan, a single parse-based admission path for BOTH the results and the
+ * errors streams, first-applicable status precedence, per-index population
+ * accounting, and a restricted-unsupported representation that can never
+ * acquire teardown, scoring or fix authority downstream.
+ *
  * Rule enablement = the TD is enabled in the config AND a rule variant exists
  * for a detected language (the intersection described in docs §5.5). Each rule
  * carries `metadata.peek` ({ teardownId, pillar, severity, fixSummary }) so the
  * provider can map results to findings without re-reading the catalog; the
- * catalog still enriches `fixSummary` when a fact is vendored.
+ * catalog still enriches `fixSummary` when a fact is vendored. Hygiene rules
+ * are always-on hardening checks mapped from the LastMile framework.
  *
- * Hygiene rules are always-on hardening checks mapped from the LastMile
- * framework. They carry `metadata.peek.hygiene = true` (with `ruleId`, `pillar`,
- * `severity`, `title`, `fixSummary`) and produce `kind: 'hygiene'` findings with
- * `teardownId = null` — they are scored, but tied to no single teardown fact.
- *
- * With zero vendored rules (Phase 1) this provider discovers nothing and
- * returns no findings.
+ * The analyzer never scans without valid submitted targets: a configs-only
+ * invocation scans the entire cwd (capture A) and is forbidden. Legacy exports
+ * (`parseSemgrepJson`, `normalizeCheckId`, `classifyVendoredFile`,
+ * `isClassifiedSecret`) are preserved for fixture contracts.
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { commandAvailable, runCommand } from '../proc.mjs';
-import { enrichTeardowns } from '../catalog.mjs';
+import { commandAvailable, runCommandCapture, resolveBinary } from '../proc.mjs';
+import { enrichTeardowns, listTeardowns } from '../catalog.mjs';
 import { isIgnoredDir, isVendoredPath } from '../ignore.mjs';
 import { classifySecretValue, readLine } from '../secretClassify.mjs';
 import { materializeTenantRule, readTenantColumn } from './tenant-rule.mjs';
 import { discoverTenant, guidanceFor } from '../tenant/discover.mjs';
+import {
+  admissionPartitionReconciled,
+  classifyProcessOutcome,
+  retainedExcludedPartitionReconciled,
+} from './execution-outcome.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').ScanConfig} ScanConfig */
@@ -68,72 +77,202 @@ const SEMGREP_SEVERITY = /** @type {Record<string, Severity>} */ ({
   INFO: 'low',
 });
 
+/** Bounded check_id / rule_id token contract (C4-B §5.2). */
+const ID_TOKEN_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+
+/** Shared enums — relational admission never accepts out-of-domain values (C4-B §5.2). */
+const PILLAR_DOMAIN = /** @type {ReadonlySet<Pillar>} */ (new Set(['security', 'runtime', 'architecture', 'qa']));
+const SEVERITY_DOMAIN = /** @type {ReadonlySet<Severity>} */ (new Set(['critical', 'high', 'medium', 'low']));
+
+/** The only diagnostic types observed in the accepted captures (C4-B §5.3 — bounded whitelist). */
+const OBSERVED_TOOLING_TYPES = new Set(['Rule parse error', 'SemgrepError']);
+
+/** Storage bound for the legitimate application-finding message (C3-B precedent). */
+const MESSAGE_MAX_CHARS = 1000;
+
+/** Bounded declared-version token from the output JSON (`version` key). */
+const VERSION_OUTPUT_MAX = 80;
+const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?$/;
+
+/**
+ * One recorded discovery/preparation/materialization/target-inspection
+ * failure (C4-B §4.1): never asserted as absence, never swallowed.
+ * @typedef {{ target: string; reason: string }} SemgrepFailureRef
+ */
+/**
+ * One discovered rule file (provenance recorded per family).
+ * @typedef {{ abs: string; kind: 'peek' | 'hygiene' | 'vendored' | 'tenant'; provenance: string }} SemgrepFileRef
+ */
+/**
+ * One inspected, deduplicated scan target.
+ * @typedef {{ abs: string; path: string; directory: boolean }} SemgrepTargetRef
+ */
+/**
+ * The authoritative discovery + submission plan (C4-B §4): invocation
+ * arguments AND submission-membership accounting derive from this plan.
+ * @typedef {{
+ *   requestedRules: string[];
+ *   discovered: Record<'peek' | 'hygiene' | 'vendored' | 'tenant', SemgrepFileRef[]>;
+ *   excluded: SemgrepFileRef[];
+ *   failed: SemgrepFailureRef[];
+ *   configFiles: SemgrepFileRef[];
+ *   requestedTargets: string[];
+ *   submittedTargets: SemgrepTargetRef[];
+ *   targetFailures: SemgrepFailureRef[];
+ *   deduplicated: number;
+ *   languageFallbacks: number;
+ * }} SemgrepInvocationPlan
+ */
+/**
+ * One discovery family's outcome (files + recorded failures + disclosed
+ * language fallbacks).
+ * @typedef {{ files: string[]; failures: SemgrepFailureRef[]; languageFallbacks: number }} SemgrepDiscovery
+ */
+/**
+ * One admitted results-stream entry (attributed + classified — C4-B §5.2).
+ * `message` is the RAW rule-authored message; persisted only for AUTHORIZED
+ * findings bounded to MESSAGE_MAX_CHARS — never for restricted entries.
+ * @typedef {{
+ *   file: string; line: number; column: number; checkId: string; ruleId: string;
+ *   classification: 'teardown' | 'hygiene' | 'vendored' | 'restricted';
+ *   severity: Severity; severityFallback: boolean; pillar: Pillar;
+ *   teardownId: string | null; title: string | null; fixSummary: string | null;
+ *   message: string | null; advisory: boolean;
+ * }} SemgrepAdmittedItem
+ */
+/**
+ * The complete analysis of one `semgrep --json` output population (both
+ * streams — SG10: single authoritative parse).
+ * @typedef {{
+ *   output: 'absent' | 'not-json' | 'non-object' | 'object';
+ *   reason: string | null;
+ *   resultsState: 'valid-array' | 'missing' | 'non-array';
+ *   errorsState: 'valid-array' | 'missing' | 'non-array';
+ *   resultsEntries: number;
+ *   malformed: number;
+ *   unattributable: number;
+ *   admitted: SemgrepAdmittedItem[];
+ *   errorsEntries: number;
+ *   tooling: number;
+ *   unsupportedTooling: number;
+ *   malformedErrors: number;
+ *   toolingTypes: { type: string; count: number }[];
+ *   scannedPaths: number | null;
+ *   declaredVersion: string | null;
+ * }} SemgrepAnalysis
+ */
+
 /**
  * Discover rule files whose TD is enabled and whose language is detected.
+ * Failures are RECORDED (C4-B §4.1) — never swallowed, never asserted as
+ * filesystem absence.
  * @param {ScanConfig} config
- * @returns {string[]} absolute paths to `.yaml` rule files (sorted, deterministic).
+ * @returns {SemgrepDiscovery}
  */
-function discoverRules(config) {
+function discoverPeekRules(config) {
+  /** @type {SemgrepDiscovery} */
+  const outcome = { files: [], failures: [], languageFallbacks: 0 };
   const enabled = new Set(config.enabledRules);
-  if (enabled.size === 0 || !existsSync(RULES_ROOT)) return [];
+  if (enabled.size === 0) return outcome;
+  // Established absence of the engine's own rules root is a clean
+  // "nothing applicable" outcome — never a failure.
+  if (!existsSync(RULES_ROOT)) return outcome;
 
   const languages = new Set(config.languages.map((language) => language.toLowerCase()));
-  /** @type {string[]} */
-  const files = [];
-
-  for (const tdId of readdirSync(RULES_ROOT)) {
+  let tdDirs;
+  try {
+    tdDirs = readdirSync(RULES_ROOT);
+  } catch {
+    outcome.failures.push({ target: RULES_ROOT, reason: 'teardown rules root not readable (directory read unsuccessful)' });
+    return outcome;
+  }
+  for (const tdId of tdDirs) {
     if (!enabled.has(tdId)) continue;
     const tdDir = join(RULES_ROOT, tdId);
     if (!existsSync(tdDir)) continue;
-    for (const file of readdirSync(tdDir)) {
-      if (!file.endsWith('.yaml')) continue;
+    /** @type {string[]} */
+    const files = [];
+    readRuleDir(tdDir, files, outcome.failures);
+    for (const file of files) {
       // A variant applies when the config lists any of its declared languages
       // (or lists none). Rules may target several languages — e.g. a TypeScript
       // rule that also matches plain JavaScript — so we read the rule's own
       // `languages:` block rather than guessing from the file name.
-      const declared = declaredLanguages(join(tdDir, file));
-      if (languages.size === 0 || declared.some((lang) => languages.has(lang))) {
-        files.push(join(tdDir, file));
+      const { langs, fallback } = declaredLanguagesDetailed(file);
+      if (fallback) outcome.languageFallbacks += 1;
+      if (languages.size === 0 || langs.some((lang) => languages.has(lang))) {
+        outcome.files.push(file);
       }
     }
   }
-  return files.sort();
+  outcome.files.sort();
+  return outcome;
+}
+
+/**
+ * Read one rule directory's `.yaml` files; a failed directory read is a
+ * recorded failure, never an established absence.
+ * @param {string} dir
+ * @param {string[]} out
+ * @param {SemgrepFailureRef[]} failures
+ */
+function readRuleDir(dir, out, failures) {
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    failures.push({ target: dir, reason: 'rule directory not readable (directory read unsuccessful)' });
+    return;
+  }
+  for (const file of names) {
+    if (file.endsWith('.yaml')) out.push(join(dir, file));
+  }
 }
 
 /**
  * Discover always-on hygiene rule files for the config's detected languages.
  * @param {ScanConfig} config
- * @returns {string[]} absolute paths to `.yaml` rule files (sorted, deterministic).
+ * @returns {SemgrepDiscovery}
  */
 function discoverHygieneRules(config) {
-  if (!existsSync(HYGIENE_ROOT)) return [];
+  /** @type {SemgrepDiscovery} */
+  const outcome = { files: [], failures: [], languageFallbacks: 0 };
+  if (!existsSync(HYGIENE_ROOT)) return outcome;
 
   const languages = new Set(config.languages.map((language) => language.toLowerCase()));
-  /** @type {string[]} */
-  const files = [];
-
-  for (const file of readdirSync(HYGIENE_ROOT)) {
+  let names;
+  try {
+    names = readdirSync(HYGIENE_ROOT);
+  } catch {
+    outcome.failures.push({ target: HYGIENE_ROOT, reason: 'hygiene rules root not readable (directory read unsuccessful)' });
+    return outcome;
+  }
+  for (const file of names) {
     if (!file.endsWith('.yaml')) continue;
-    const declared = declaredLanguages(join(HYGIENE_ROOT, file));
-    if (languages.size === 0 || declared.some((lang) => languages.has(lang))) {
-      files.push(join(HYGIENE_ROOT, file));
+    const { langs, fallback } = declaredLanguagesDetailed(join(HYGIENE_ROOT, file));
+    if (fallback) outcome.languageFallbacks += 1;
+    if (languages.size === 0 || langs.some((lang) => languages.has(lang))) {
+      outcome.files.push(join(HYGIENE_ROOT, file));
     }
   }
-  return files.sort();
+  outcome.files.sort();
+  return outcome;
 }
 
 /**
  * Discover vendored Semgrep PHP rule files for the app's PHP + framework.
  * `lang` always applies to PHP; the framework packs apply when the matching
  * marker is detected (`laravel`, `symfony`/`pimcore`, `doctrine`, or a root
- * `wp-config.php` for WordPress). Returns absolute `.yaml` paths (sorted).
+ * `wp-config.php` for WordPress).
  * @param {ScanConfig} config
  * @param {RunContext} ctx
- * @returns {string[]}
+ * @returns {SemgrepDiscovery}
  */
 function discoverVendoredPhpRules(config, ctx) {
+  /** @type {SemgrepDiscovery} */
+  const outcome = { files: [], failures: [], languageFallbacks: 0 };
   const hasPhp = config.languages.some((language) => language.toLowerCase() === 'php');
-  if (!hasPhp || !existsSync(VENDORED_PHP_ROOT)) return [];
+  if (!hasPhp || !existsSync(VENDORED_PHP_ROOT)) return outcome;
 
   const stack = ctx.stack ?? {};
   const packs = ['lang'];
@@ -142,26 +281,34 @@ function discoverVendoredPhpRules(config, ctx) {
   if (stack.doctrine) packs.push('doctrine');
   if (existsSync(join(ctx.repoRoot, 'wp-config.php'))) packs.push('wordpress');
 
-  /** @type {string[]} */
-  const files = [];
   for (const pack of packs) {
     const dir = join(VENDORED_PHP_ROOT, pack);
     if (!existsSync(dir)) continue;
-    collectYamlFiles(dir, files);
+    collectYamlFiles(dir, outcome.files, outcome.failures);
   }
   ctx.log(`  vendored PHP rulesets: ${packs.join(', ')}`);
-  return files.sort();
+  outcome.files.sort();
+  return outcome;
 }
 
 /**
- * Recursively collect `.yaml` rule files under a vendored pack dir.
+ * Recursively collect `.yaml` rule files under a vendored pack dir; failed
+ * directory reads are recorded failures.
  * @param {string} dir
  * @param {string[]} out
+ * @param {SemgrepFailureRef[]} failures
  */
-function collectYamlFiles(dir, out) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+function collectYamlFiles(dir, out, failures) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    failures.push({ target: dir, reason: 'vendored rule directory not readable (directory read unsuccessful)' });
+    return;
+  }
+  for (const entry of entries) {
     const abs = join(dir, entry.name);
-    if (entry.isDirectory()) collectYamlFiles(abs, out);
+    if (entry.isDirectory()) collectYamlFiles(abs, out, failures);
     else if (entry.isFile() && entry.name.endsWith('.yaml')) out.push(abs);
   }
 }
@@ -206,12 +353,13 @@ export function classifyVendoredFile(file) {
 }
 
 /**
- * The languages a rule file declares across all of its `languages:` blocks.
- * Falls back to the file name (e.g. `typescript.yaml`) when no block is found.
+ * The languages a rule file declares across all of its `languages:` blocks,
+ * plus whether the FILENAME fallback was used. The fallback stays (legacy
+ * behavior preserved) but is DISCLOSED as a bounded limitation (C4-B §4.1).
  * @param {string} file
- * @returns {string[]}
+ * @returns {{ langs: string[]; fallback: boolean }}
  */
-function declaredLanguages(file) {
+function declaredLanguagesDetailed(file) {
   /** @type {Set<string>} */
   const langs = new Set();
   try {
@@ -220,138 +368,526 @@ function declaredLanguages(file) {
       for (const item of block[1].matchAll(/-\s*(\w+)/g)) langs.add(item[1].toLowerCase());
     }
   } catch {
-    // Unreadable file — fall back to the file name below.
+    // Unreadable file — fall back to the file name below (disclosed).
   }
-  if (langs.size === 0) langs.add(file.slice(file.lastIndexOf('/') + 1, -'.yaml'.length).toLowerCase());
-  return [...langs];
+  if (langs.size === 0) {
+    langs.add(file.slice(file.lastIndexOf('/') + 1, -'.yaml'.length).toLowerCase());
+    return { langs: [...langs], fallback: true };
+  }
+  return { langs: [...langs], fallback: false };
 }
 
-/** @type {Provider} */
-export const semgrepProvider = {
-  id: 'semgrep',
-  name: 'Semgrep',
-  available: () => commandAvailable('semgrep'),
-  applicable: () => true,
-  async run(config, ctx) {
-    let ruleFiles = discoverRules(config);
-    const hygieneFiles = discoverHygieneRules(config);
-    const vendoredFiles = discoverVendoredPhpRules(config, ctx);
-    /** normalized check_id → teardownId, for the vendored deterministic defects. */
-    const vendoredTeardowns = new Map();
-    for (const file of vendoredFiles) {
-      const teardownId = classifyVendoredFile(file);
-      if (teardownId) vendoredTeardowns.set(normalizedIdForFile(file), teardownId);
+/**
+ * The authoritative discovery + submission plan (C4-B §4). Invocation
+ * arguments AND submission-membership accounting derive from this same plan.
+ * `deps` are test-only injection seams — production defaults are the real
+ * discovery steps and real filesystem inspection (no production behavior
+ * change; R-C4-19 uses the injected seam).
+ * @param {ScanConfig} config
+ * @param {RunContext} ctx
+ * @param {{ discoverPeek?: (config: ScanConfig) => SemgrepDiscovery; discoverHygiene?: (config: ScanConfig) => SemgrepDiscovery; discoverVendored?: (config: ScanConfig, ctx: RunContext) => SemgrepDiscovery; inspectTarget?: (abs: string) => { ok: boolean; kind?: 'file' | 'directory'; reason?: string } }} [deps]
+ * @returns {SemgrepInvocationPlan}
+ */
+export function planSemgrepInvocation(config, ctx, deps = {}) {
+  const discoverPeek = deps.discoverPeek ?? discoverPeekRules;
+  const discoverHygiene = deps.discoverHygiene ?? discoverHygieneRules;
+  const discoverVendored = deps.discoverVendored ?? discoverVendoredPhpRules;
+  const inspectTarget = deps.inspectTarget ?? defaultInspectTarget;
+
+  const peek = discoverPeek(config);
+  const hygiene = discoverHygiene(config);
+  const vendored = discoverVendored(config, ctx);
+
+  /** @type {SemgrepInvocationPlan} */
+  const plan = {
+    requestedRules: [...(config.enabledRules ?? [])],
+    discovered: {
+      peek: peek.files.map((abs) => ({ abs, kind: 'peek', provenance: 'rules/peek' })),
+      hygiene: hygiene.files.map((abs) => ({ abs, kind: 'hygiene', provenance: 'rules/hygiene' })),
+      vendored: vendored.files.map((abs) => ({ abs, kind: 'vendored', provenance: 'rules/vendored/php' })),
+      tenant: [],
+    },
+    excluded: [],
+    failed: [...peek.failures, ...hygiene.failures, ...vendored.failures],
+    configFiles: [],
+    requestedTargets: [...(ctx.targets ?? [])],
+    submittedTargets: [],
+    targetFailures: [],
+    deduplicated: 0,
+    languageFallbacks: peek.languageFallbacks + hygiene.languageFallbacks + vendored.languageFallbacks,
+  };
+
+  // TD-008 tenant sharpening: use the config's explicit tenant column when
+  // present, else DISCOVER the tenant entity (aggregate root) from the app's
+  // data layer. The config stays inert — only column names are read.
+  // Gate on the ENABLED rule, not on the TS variant being present: a
+  // go-only config language-filters the TS variant out, but the materialized
+  // rule carries its own Go variant. SEMANTICS PRESERVED VERBATIM (G02) —
+  // only failure RECORDING was added (C4-B §4.1).
+  const hasTd008 = plan.requestedRules.includes('TD-008');
+  if (hasTd008) {
+    const withoutGeneric = plan.discovered.peek.filter(
+      (file) => !file.abs.endsWith(join('TD-008', 'typescript.yaml')),
+    );
+    const explicitColumn = readTenantColumn(config);
+    /** @type {ReturnType<typeof discoverTenant> | null} */
+    let discovery = null;
+    try {
+      discovery = explicitColumn ? null : discoverTenant(ctx);
+    } catch {
+      plan.failed.push({ target: 'TD-008 tenant discovery', reason: 'tenant discovery unsuccessful — generic TS variant retained' });
     }
-
-    // TD-008 tenant sharpening: use the config's explicit tenant column when
-    // present, else DISCOVER the tenant entity (aggregate root) from the app's
-    // data layer. The config stays inert — only column names are read.
-    // Gate on the ENABLED rule, not on the TS variant being present: a
-    // go-only config language-filters the TS variant out, but the materialized
-    // rule carries its own Go variant.
-    const hasTd008 = (config.enabledRules ?? []).includes('TD-008');
-    if (hasTd008) {
-      const withoutGeneric = ruleFiles.filter(
-        (file) => !file.endsWith(join('TD-008', 'typescript.yaml')),
-      );
-      const explicitColumn = readTenantColumn(config);
-      const discovery = explicitColumn ? null : discoverTenant(ctx);
-
-      if (explicitColumn) {
-        ruleFiles = [
-          ...withoutGeneric,
-          materializeTenantRule([explicitColumn], null, process.env.VIBE_CHECK_RULE_DIR),
+    if (explicitColumn) {
+      try {
+        plan.discovered.tenant = [
+          {
+            abs: materializeTenantRule([explicitColumn], null, process.env.VIBE_CHECK_RULE_DIR),
+            kind: 'tenant',
+            provenance: 'TD-008 explicit tenant column',
+          },
         ];
+        plan.discovered.peek = withoutGeneric;
         ctx.log(`  TD-008 tenant scope: ${explicitColumn} (from config)`);
-      } else if (discovery?.descriptor) {
-        const descriptor = discovery.descriptor;
-        // The materialized rule carries BOTH the Prisma (TS) variant and the
-        // database/sql + GORM (Go) variant. Raw SQL is checkable by the Go
-        // variant — so a Go app with SQL migrations gets the materialized
-        // rule; only non-Go SQL apps stay "not statically verifiable"
-        // (REG-009: honest disclosure where no checkable variant exists).
-        const isGo = (config.languages ?? []).some((language) => language.toLowerCase() === 'go');
-        const hasScopeColumns = (descriptor.scopeColumns?.length ?? 0) > 0;
-        if (discovery.dataLayer === 'sql' && (!isGo || !hasScopeColumns)) {
-          // Raw SQL is not yet checkable by the Prisma query rule — report the
-          // discovered tenant root honestly instead of pretending it was checked.
-          ruleFiles = withoutGeneric;
-          ctx.noteNotVerifiable?.('TD-008', 'Query without tenant scope', guidanceFor('sql-not-checkable', descriptor.tenantEntity));
-          ctx.log(
-            `  TD-008: SQL tenant root ${descriptor.tenantEntity} detected — raw-SQL scoping not yet auto-checkable`,
-          );
-        } else {
-          ruleFiles = [
-            ...withoutGeneric,
-            materializeTenantRule(descriptor.scopeColumns, descriptor.scopedEntities, process.env.VIBE_CHECK_RULE_DIR),
+      } catch {
+        plan.failed.push({ target: 'TD-008 tenant rule materialization', reason: 'materialization failed — generic TS variant retained' });
+        plan.discovered.peek = withoutGeneric;
+        ctx.log('  TD-008: tenant rule materialization failed — generic TS variant retained');
+      }
+    } else if (discovery?.descriptor) {
+      const descriptor = discovery.descriptor;
+      // The materialized rule carries BOTH the Prisma (TS) variant and the
+      // database/sql + GORM (Go) variant. Raw SQL is checkable by the Go
+      // variant — so a Go app with SQL migrations gets the materialized
+      // rule; only non-Go SQL apps stay "not statically verifiable"
+      // (REG-009: honest disclosure where no checkable variant exists).
+      const isGo = (config.languages ?? []).some((language) => language.toLowerCase() === 'go');
+      const hasScopeColumns = (descriptor.scopeColumns?.length ?? 0) > 0;
+      if (discovery.dataLayer === 'sql' && (!isGo || !hasScopeColumns)) {
+        // Raw SQL is not yet checkable by the Prisma query rule — report the
+        // discovered tenant root honestly instead of pretending it was checked.
+        plan.discovered.peek = withoutGeneric;
+        ctx.noteNotVerifiable?.('TD-008', 'Query without tenant scope', guidanceFor('sql-not-checkable', descriptor.tenantEntity));
+        ctx.log(
+          `  TD-008: SQL tenant root ${descriptor.tenantEntity} detected — raw-SQL scoping not yet auto-checkable`,
+        );
+      } else {
+        try {
+          plan.discovered.tenant = [
+            {
+              abs: materializeTenantRule(descriptor.scopeColumns, descriptor.scopedEntities, process.env.VIBE_CHECK_RULE_DIR),
+              kind: 'tenant',
+              provenance: `TD-008 auto-detected (${descriptor.tenantEntity})`,
+            },
           ];
+          plan.discovered.peek = withoutGeneric;
           ctx.log(
             `  TD-008 tenant scope: ${descriptor.tenantEntity} → ${descriptor.scopeColumns.join(', ')} (auto-detected; scoped ${descriptor.scopedEntities?.length ?? '?'} model(s))`,
           );
-        }
-      } else {
-        const reason = discovery?.notVerifiable ?? 'no-parseable-data-layer';
-        ruleFiles = withoutGeneric;
-        ctx.noteNotVerifiable?.('TD-008', 'Query without tenant scope', guidanceFor(reason));
-        ctx.log(`  TD-008: ${reason} — reported as not statically verifiable`);
-      }
-    }
-
-    if (ruleFiles.length === 0 && hygieneFiles.length === 0 && vendoredFiles.length === 0) {
-      ctx.log('  no enabled rules with matching variants — nothing to scan');
-      return [];
-    }
-
-    /** @type {string[]} */
-    const args = [];
-    for (const file of [...ruleFiles, ...hygieneFiles, ...vendoredFiles]) {
-      args.push('--config', file);
-    }
-    // `--no-git-ignore` makes semgrep scan exactly the targeted paths — it
-    // neither limits to git-tracked files nor skips gitignored ones, so the
-    // audit is transparent about what it scanned (no hidden omissions).
-    args.push('--json', '--no-git-ignore');
-
-    for (const target of ctx.targets) {
-      if (existsSync(target)) {
-        args.push(target);
-      } else {
-        ctx.log(`  warning: target not found, skipping: ${target}`);
-      }
-    }
-
-    // No existing targets → nothing for semgrep to scan.
-    if (!args.some((arg) => !arg.startsWith('--'))) return [];
-
-    const stdout = await runCommand('semgrep', args, { cwd: ctx.repoRoot });
-    const findings = parseSemgrepJson(stdout, ctx.repoRoot)
-      .filter((finding) => !isIgnoredDir(finding.file) && !isVendoredPath(finding.file))
-      // Value-level classification (A3): public-by-design / inert TD-016
-      // matches are dropped; SYNTHETIC shapes become informational advisories
-      // with a recorded rationale instead of scored secrets.
-      .map((finding) => classifiedSecretFinding(finding, ctx.repoRoot))
-      .filter((finding) => finding !== null);
-    // Promote vendored rules that map to a deterministic-defect teardown
-    // (SQLi / command injection) from advisory hygiene to scored teardowns.
-    for (const finding of findings) {
-      const ruleId = finding.source.ruleId;
-      if (ruleId) {
-        const teardownId = vendoredTeardowns.get(ruleId);
-        if (teardownId) {
-          finding.kind = 'teardown';
-          finding.teardownId = teardownId;
-          finding.advisory = false;
+        } catch {
+          plan.failed.push({ target: 'TD-008 tenant rule materialization', reason: 'materialization failed — generic TS variant retained' });
+          plan.discovered.peek = withoutGeneric;
+          ctx.log('  TD-008: tenant rule materialization failed — generic TS variant retained');
         }
       }
+    } else {
+      const reason = discovery?.notVerifiable ?? 'no-parseable-data-layer';
+      plan.discovered.peek = withoutGeneric;
+      ctx.noteNotVerifiable?.('TD-008', 'Query without tenant scope', guidanceFor(reason));
+      ctx.log(`  TD-008: ${reason} — reported as not statically verifiable`);
     }
-    const enriched = await enrichTeardowns(findings);
-    // A5: execution telemetry from semgrep's own paths report. The registry
-    // accepts the record shape; the Provider typedef stays Finding[] so every
-    // consumer keeps its narrow typing.
-    const paths = parseSemgrepPaths(stdout);
-    return /** @type {any} */ ({ findings: enriched, counts: { ...paths, executedRules: ruleFiles.length + hygieneFiles.length + vendoredFiles.length } });
-  },
-};
+  }
+
+  // Targets: requested absolute targets classified by inspection. Missing or
+  // uninspectable targets are RECORDED failures, never asserted absent.
+  // Deduplicated by normalized absolute path.
+  const seenTargets = new Set();
+  for (const target of plan.requestedTargets) {
+    const normalized = normalize(target);
+    if (seenTargets.has(normalized)) {
+      plan.deduplicated += 1;
+      continue;
+    }
+    seenTargets.add(normalized);
+    const info = inspectTarget(normalized);
+    if (info.ok && (info.kind === 'file' || info.kind === 'directory')) {
+      plan.submittedTargets.push({ abs: normalized, path: normalized, directory: info.kind === 'directory' });
+    } else {
+      plan.targetFailures.push({
+        target: normalized,
+        reason: info.reason ?? 'not inspectable (filesystem inspection unsuccessful)',
+      });
+    }
+  }
+
+  // Config files: union of the discovered families (tenant AFTER the generic
+  // peek set it replaces, matching the accepted invocation order), deduped.
+  const unique = new Set();
+  plan.configFiles = [
+    ...plan.discovered.peek,
+    ...plan.discovered.tenant,
+    ...plan.discovered.hygiene,
+    ...plan.discovered.vendored,
+  ].filter((file) => {
+    if (unique.has(file.abs)) return false;
+    unique.add(file.abs);
+    return true;
+  });
+  return plan;
+}
+
+/**
+ * Real filesystem target inspection (production seam).
+ * @param {string} abs
+ * @returns {{ ok: boolean; kind?: 'file' | 'directory'; reason?: string }}
+ */
+function defaultInspectTarget(abs) {
+  try {
+    const stat = statSync(abs);
+    if (stat.isDirectory()) return { ok: true, kind: 'directory' };
+    if (stat.isFile()) return { ok: true, kind: 'file' };
+    return { ok: false, reason: 'not a regular file or directory — excluded from submission' };
+  } catch {
+    return { ok: false, reason: 'not inspectable (filesystem inspection unsuccessful)' };
+  }
+}
+
+/**
+ * Bounded disclosure for recorded failures (never asserted absence).
+ * @param {string} prefix
+ * @param {SemgrepFailureRef[]} failures
+ * @returns {string}
+ */
+function failureNote(prefix, failures) {
+  const shown = failures
+    .slice(0, 3)
+    .map((failure) => `${failure.target} (${failure.reason})`)
+    .join('; ');
+  const extra = failures.length > 3 ? `; +${failures.length - 3} more` : '';
+  return `${failures.length} ${prefix}: ${shown}${extra}`;
+}
+
+/** @param {SemgrepFailureRef[]} failures */
+const discoveryFailureNote = (failures) => failureNote('rule-discovery/preparation failure(s)', failures);
+/** @param {SemgrepFailureRef[]} failures */
+const targetFailureNote = (failures) => failureNote('target-inspection failure(s)', failures);
+
+/**
+ * Create the Semgrep provider over injectable seams (production uses
+ * `runCommandCapture` + real discovery; deterministic fixtures inject
+ * scripted runners and discovery steps).
+ * @param {{ attemptRunner?: (command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; stderr?: string; signal?: string | null }>; available?: () => boolean | Promise<boolean>; planDeps?: Parameters<typeof planSemgrepInvocation>[2] }} [deps]
+ * @returns {Provider}
+ */
+export function createSemgrepProvider(deps = {}) {
+  const attemptRunner =
+    deps.attemptRunner ??
+    /** @type {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; stderr?: string; signal?: string | null }>} */ (runCommandCapture);
+
+  /** @type {Provider} */
+  const provider = {
+    id: 'semgrep',
+    name: 'Semgrep',
+    available: deps.available ?? (() => commandAvailable('semgrep')),
+    applicable: () => true,
+    async run(config, ctx) {
+      const plan = planSemgrepInvocation(config, ctx, deps.planDeps);
+      const knownTeardowns = new Set((await listTeardowns()).map((fact) => fact.id));
+
+      /** @type {{ eligibleFiles: number | null; analyzedFiles: number | null; skippedFiles: number | null; executedRules: number | null }} */
+      const nullCounts = { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null };
+
+      /** @returns {string[]} */
+      const discoveryNotes = () => {
+        /** @type {string[]} */
+        const notes = [];
+        if (plan.failed.length > 0) notes.push(discoveryFailureNote(plan.failed));
+        if (plan.languageFallbacks > 0) {
+          notes.push(`semgrep discovery: ${plan.languageFallbacks} language fallback(s) from rule filenames (bounded limitation)`);
+        }
+        if (plan.deduplicated > 0) {
+          notes.push(`semgrep discovery: ${plan.deduplicated} duplicate target(s) deduplicated`);
+        }
+        return notes;
+      };
+
+      // Non-execution decisions (C4-B §4.2) — first applicable. Recorded
+      // failures survive on EVERY branch (G02).
+      if (plan.configFiles.length === 0) {
+        const notes = discoveryNotes();
+        if (plan.failed.length > 0) {
+          ctx.log('  partially-completed: discovery failed, no usable configurations — the analyzer did not execute');
+          return {
+            findings: [],
+            status: 'partially-completed',
+            reason: 'semgrep discovery produced no usable configurations and recorded failures — the analyzer did not execute',
+            limitations: notes,
+            completeness: 'unknown',
+            semanticContext: 'unknown',
+            counts: nullCounts,
+          };
+        }
+        ctx.log('  excluded-by-scope: no enabled rules with matching variants — the analyzer did not execute');
+        return {
+          findings: [],
+          status: 'excluded-by-scope',
+          reason: 'no enabled rules with matching variants — the analyzer did not execute',
+          limitations: notes.length > 0 ? notes : undefined,
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: nullCounts,
+        };
+      }
+      if (plan.requestedTargets.length === 0) {
+        // G02: recorded failures SURVIVE even though the non-execution branch
+        // decides the status.
+        const notes = discoveryNotes();
+        ctx.log('  excluded-by-scope: no requested scan targets — the analyzer did not execute');
+        return {
+          findings: [],
+          status: 'excluded-by-scope',
+          reason: 'no requested scan targets — the analyzer did not execute',
+          limitations: notes.length > 0 ? notes : undefined,
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: nullCounts,
+        };
+      }
+      if (plan.submittedTargets.length === 0) {
+        const notes = [...discoveryNotes(), targetFailureNote(plan.targetFailures)];
+        ctx.log('  partially-completed: no inspectable targets — the analyzer did not execute');
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'no inspectable scan targets — the analyzer did not execute',
+          limitations: notes,
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: nullCounts,
+        };
+      }
+
+      // Invocation: arguments derive EXCLUSIVELY from the plan (SG04/R-C4-10a).
+      const args = [
+        ...plan.configFiles.map((file) => ['--config', file.abs]).flat(),
+        '--json',
+        // `--no-git-ignore` makes semgrep scan exactly the targeted paths — it
+        // neither limits to git-tracked files nor skips gitignored ones. It does
+        // NOT guarantee per-file coverage: the invalid-source fixture still
+        // appears in the scanned-paths report without findings or surfaced
+        // errors (captures C0-5/B), so the reported scanned count never
+        // establishes successful per-file analysis.
+        '--no-git-ignore',
+        ...plan.submittedTargets.map((target) => target.abs),
+      ];
+      ctx.log(`  ${plan.configFiles.length} rule configuration(s) — scanning ${plan.submittedTargets.length} target(s)`);
+      const capture = await attemptRunner('semgrep', args, { cwd: ctx.repoRoot });
+      // C1 contract: raw process observations pass through UNCHANGED.
+      const outcome = classifyProcessOutcome(capture.status, capture.signal);
+      const analysis = analyzeSemgrepOutput(capture.stdout ?? '', ctx.repoRoot, plan, { knownTeardowns });
+
+      // Vendored taint-proven promotion map from the plan's vendored files.
+      const vendoredTeardowns = new Map();
+      for (const file of plan.discovered.vendored) {
+        const teardownId = classifyVendoredFile(file.abs);
+        if (teardownId) vendoredTeardowns.set(normalizedIdForFile(file.abs), teardownId);
+      }
+
+      // Findings pipeline (C4-B §5.6/§5.9): deliberate policy exclusions are
+      // kept separate from attribution failures; restricted entries never
+      // enter A3 classification (G2), vendored promotion (G1) or enrichment
+      // (G3 — teardownId null).
+      /** @type {Finding[]} */
+      const findings = [];
+      let policyExcluded = 0;
+      let retainedRestricted = 0;
+      for (const item of analysis.admitted) {
+        if (isIgnoredDir(item.file) || isVendoredPath(item.file)) {
+          policyExcluded += 1;
+          continue;
+        }
+        if (item.classification === 'restricted') {
+          findings.push(restrictedToFinding(item));
+          retainedRestricted += 1;
+          continue;
+        }
+        let finding = authorizedToFinding(item);
+        // A3 (existing semantics): TD-016 findings from ANY provider go
+        // through the shared secret classifier so they agree on what is a
+        // real secret. Deliberate A3 drops are policy exclusions.
+        const classified = classifiedSecretFinding(finding, ctx.repoRoot);
+        if (classified === null) {
+          policyExcluded += 1;
+          continue;
+        }
+        finding = classified;
+        // Promote vendored rules that map to a deterministic-defect teardown
+        // (SQLi / command injection) from advisory hygiene to scored
+        // teardowns. G1: only AUTHORIZED vendored entries qualify.
+        if (item.classification === 'vendored') {
+          const teardownId = vendoredTeardowns.get(finding.source.ruleId);
+          if (teardownId) {
+            finding.kind = 'teardown';
+            finding.teardownId = teardownId;
+            finding.advisory = false;
+          }
+        }
+        findings.push(finding);
+      }
+      await enrichTeardowns(findings);
+
+      // Dual-stream accounting (C4-B §5.6, H01): per-index assignment, never
+      // arithmetic-only. retained = authorized + restrictedUnsupported;
+      // attributed = retained + policyExcluded.
+      const attributed = analysis.admitted.length;
+      const retained = attributed - policyExcluded;
+      const partitions = reconcileSemgrepPartitions({
+        resultsEntries: analysis.resultsEntries,
+        attributed,
+        unattributable: analysis.unattributable,
+        malformed: analysis.malformed,
+        retained,
+        policyExcluded,
+        errorsEntries: analysis.errorsEntries,
+        tooling: analysis.tooling,
+        unsupportedTooling: analysis.unsupportedTooling,
+        malformedErrors: analysis.malformedErrors,
+      });
+
+      // C1/C4-B status precedence (§5.7) — first applicable.
+      /** @type {string[]} */
+      const blockers = [];
+      if (plan.failed.length > 0) {
+        // Row 5: recorded discovery/preparation/materialization failures are
+        // blockers BEFORE and AFTER invocation.
+        blockers.push(discoveryFailureNote(plan.failed));
+      }
+      if (plan.targetFailures.length > 0) {
+        blockers.push(targetFailureNote(plan.targetFailures));
+      }
+      const compatible =
+        outcome.conclusion === 'zero-exit' ||
+        (outcome.conclusion === 'non-zero-exit' && (outcome.status === 2 || outcome.status === 7));
+      if (!compatible) {
+        // Row 6: process outcome outside the captured contract.
+        blockers.push(`semgrep invocation outcome: ${outcome.reason}`);
+      } else if (outcome.status === 2) {
+        // Row 7: exit 2 REGARDLESS of errors content — never completed.
+        blockers.push('semgrep exited 2 (rule configuration failure) — valid findings retained');
+      } else if (outcome.status === 7) {
+        // Row 8: exit 7 REGARDLESS of errors content — never completed.
+        blockers.push('semgrep exited 7 (configuration missing) — valid findings retained');
+      }
+      if (analysis.output !== 'object') {
+        blockers.push(`semgrep produced no usable JSON payload (${analysis.reason}) — analysis extent unestablished`);
+      }
+      if (analysis.resultsState !== 'valid-array') {
+        // Row 9: results container missing/malformed — independent blocker.
+        blockers.push(`semgrep results container ${analysis.resultsState} — the result population is unestablishable`);
+      }
+      if (analysis.errorsState !== 'valid-array') {
+        // Row 10: errors container missing/malformed — independent blocker.
+        blockers.push(`semgrep errors container ${analysis.errorsState} — the tooling population is unestablishable`);
+      }
+      // Row 11: tooling / malformed / unsupported / restricted / unattributable.
+      if (analysis.tooling > 0 || analysis.unsupportedTooling > 0) {
+        blockers.push(toolingDisclosure(analysis, retained));
+      }
+      if (analysis.malformed > 0) {
+        blockers.push(`semgrep ${analysis.malformed} malformed result entrie(s) — excluded, never findings`);
+      }
+      if (analysis.malformedErrors > 0) {
+        blockers.push(`semgrep ${analysis.malformedErrors} malformed tooling entrie(s) — excluded`);
+      }
+      if (retainedRestricted > 0) {
+        blockers.push(`semgrep ${retainedRestricted} result entrie(s) with unsupported rule metadata — reported without teardown authority`);
+      }
+      if (analysis.unattributable > 0) {
+        blockers.push(`semgrep ${analysis.unattributable} result entrie(s) could not be attributed to a submitted target — excluded`);
+      }
+
+      // Completeness (§5.6, H02): partial NEVER overwritten by unknown;
+      // restrictedUnsupported > 0 establishes partial.
+      /** @type {'complete' | 'partial' | 'truncated' | 'unknown'} */
+      let completeness = 'unknown';
+      if (plan.failed.length > 0 || plan.targetFailures.length > 0) {
+        completeness = 'partial';
+      } else if (analysis.output === 'object' && analysis.resultsState === 'valid-array' && analysis.errorsState === 'valid-array') {
+        if (analysis.errorsEntries > 0 || analysis.malformed > 0 || analysis.unsupportedTooling > 0 || retainedRestricted > 0) {
+          completeness = 'partial';
+        }
+      }
+
+      /** @type {string[]} */
+      const limitations = [];
+      if (analysis.output === 'object' && analysis.resultsState === 'valid-array' && analysis.errorsState === 'valid-array') {
+        if (analysis.tooling > 0 || analysis.unsupportedTooling > 0) {
+          limitations.push(toolingDisclosure(analysis, retained));
+        }
+        if (analysis.malformed > 0) limitations.push(`semgrep ${analysis.malformed} malformed result entrie(s) — excluded, never findings`);
+        if (analysis.malformedErrors > 0) limitations.push(`semgrep ${analysis.malformedErrors} malformed tooling entrie(s) — excluded`);
+        if (retainedRestricted > 0) {
+          limitations.push(`semgrep ${retainedRestricted} result entrie(s) with unsupported rule metadata — reported without teardown authority`);
+        }
+        if (analysis.unattributable > 0) {
+          limitations.push(`semgrep ${analysis.unattributable} result entrie(s) could not be attributed to a submitted target — excluded`);
+        }
+        if (policyExcluded > 0) {
+          limitations.push(`semgrep ${policyExcluded} attributed result entrie(s) excluded by deliberate policy (ignored dirs, vendored paths, A3 secret classification)`);
+        }
+        if (analysis.scannedPaths !== null) {
+          limitations.push(`semgrep reported ${analysis.scannedPaths} scanned path(s) — this does not establish successful per-file analysis`);
+        }
+      }
+      if (plan.languageFallbacks > 0) {
+        limitations.push(`semgrep discovery: ${plan.languageFallbacks} language fallback(s) from rule filenames (bounded limitation)`);
+      }
+      if (plan.deduplicated > 0) {
+        limitations.push(`semgrep discovery: ${plan.deduplicated} duplicate target(s) deduplicated`);
+      }
+      limitations.push(
+        `semgrep submitted ${plan.configFiles.length} rule configuration file(s) (${plan.discovered.peek.length} teardown, ${plan.discovered.hygiene.length} hygiene, ${plan.discovered.vendored.length} vendored, ${plan.discovered.tenant.length} tenant) — configuration files do not establish executed-rule counts`,
+      );
+      limitations.push('semgrep check_ids are invocation-context-dependent — normalization is the bounded ".rules." marker heuristic');
+      if (!partitions.reconciled) {
+        limitations.push('semgrep accounting: population partitions did not reconcile — internal accounting inconsistency');
+      }
+      const launcher = resolveBinary('semgrep');
+      if (launcher.path === null) limitations.push('semgrep identity: launcher not resolved');
+      if (analysis.declaredVersion === null) limitations.push('semgrep identity: version declaration unavailable');
+
+      return {
+        findings,
+        status: blockers.length > 0 ? 'partially-completed' : undefined,
+        // Blocker disclosures are the primary limitations for non-completed
+        // outcomes; informational notes follow. Exact-duplicate strings are
+        // collapsed — every distinct limitation is preserved.
+        limitations: [...new Set([...blockers, ...limitations])],
+        counts: {
+          // No per-file completion records exist under the flat results/paths
+          // contract — eligibility, analyzed, skipped and executed-rule
+          // populations stay null (never invented).
+          eligibleFiles: null,
+          analyzedFiles: null,
+          skippedFiles: null,
+          executedRules: null,
+        },
+        completeness,
+        semanticContext: 'unknown',
+        effectiveIdentity: {
+          binary: launcher.path,
+          version: analysis.declaredVersion,
+          provenance: /** @type {'path' | 'project-local' | 'declared' | 'unknown'} */ (
+            launcher.path && analysis.declaredVersion ? 'declared' : 'unknown'
+          ),
+        },
+      };
+    },
+  };
+  return provider;
+}
+
+/** The registry instance (production runners). */
+export const semgrepProvider = createSemgrepProvider();
 
 /**
  * TD-016 findings from ANY provider go through the same secret classifier
@@ -397,90 +933,530 @@ function classifiedSecretFinding(finding, repoRoot) {
 }
 
 /**
- * Parse `semgrep --json` output into findings.
+ * Analyze one `semgrep --json` output population — the SINGLE authoritative
+ * parse for both the results stream and the errors stream (SG10).
+ *
+ * `plan === null` selects the LEGACY parse contract (permissive attribution +
+ * legacy relational admission) used ONLY by `parseSemgrepJson`; the production
+ * provider always passes the authoritative plan.
+ * @param {string} stdout
+ * @param {string} repoRoot — normalized absolute repository root.
+ * @param {SemgrepInvocationPlan | null} plan
+ * @param {{ knownTeardowns?: Set<string>; legacyAdmission?: boolean }} [options]
+ * @returns {SemgrepAnalysis}
+ */
+export function analyzeSemgrepOutput(stdout, repoRoot, plan, options = {}) {
+  const knownTeardowns = options.knownTeardowns ?? new Set();
+  const legacyAdmission = options.legacyAdmission === true;
+
+  /** @type {SemgrepAnalysis} */
+  const analysis = {
+    output: 'absent',
+    reason: null,
+    resultsState: 'missing',
+    errorsState: 'missing',
+    resultsEntries: 0,
+    malformed: 0,
+    unattributable: 0,
+    admitted: [],
+    errorsEntries: 0,
+    tooling: 0,
+    unsupportedTooling: 0,
+    malformedErrors: 0,
+    toolingTypes: [],
+    scannedPaths: null,
+    declaredVersion: null,
+  };
+
+  const text = String(stdout ?? '').trim();
+  if (!text) {
+    analysis.output = 'absent';
+    analysis.reason = 'semgrep produced no output';
+    return analysis;
+  }
+  /** @type {unknown} */
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    analysis.output = 'not-json';
+    analysis.reason = 'semgrep output is not JSON';
+    return analysis;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    analysis.output = 'non-object';
+    analysis.reason = 'semgrep output is not a JSON object';
+    return analysis;
+  }
+  analysis.output = 'object';
+  const doc = /** @type {Record<string, unknown>} */ (parsed);
+
+  // Declared version (bounded token; never executed identity — A05).
+  if (typeof doc.version === 'string' && doc.version.length <= VERSION_OUTPUT_MAX && VERSION_RE.test(doc.version)) {
+    analysis.declaredVersion = doc.version;
+  }
+
+  // Scanned-paths count (bounded limitation, never analyzed-file coverage).
+  const pathsDoc =
+    doc.paths !== null && typeof doc.paths === 'object' && !Array.isArray(doc.paths)
+      ? /** @type {Record<string, unknown>} */ (doc.paths)
+      : {};
+  analysis.scannedPaths = Array.isArray(pathsDoc.scanned) ? pathsDoc.scanned.length : null;
+
+  // ---- Results stream ----
+  const rawResults = doc.results;
+  if (rawResults === undefined) {
+    analysis.resultsState = 'missing';
+  } else if (!Array.isArray(rawResults)) {
+    analysis.resultsState = 'non-array';
+  } else {
+    analysis.resultsState = 'valid-array';
+    const root = normalize(repoRoot);
+    const rootBoundary = root.endsWith(sep) ? root : root + sep;
+    for (const entry of rawResults) {
+      analysis.resultsEntries += 1;
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        analysis.malformed += 1;
+        continue;
+      }
+      const d = /** @type {Record<string, unknown>} */ (entry);
+      // Structural admission FIRST (C4-B §5.2): incorrect types / missing
+      // required fields → malformed (never findings, never echoed).
+      if (typeof d.check_id !== 'string' || !ID_TOKEN_RE.test(d.check_id)) {
+        analysis.malformed += 1;
+        continue;
+      }
+      if (typeof d.path !== 'string' || d.path.length === 0) {
+        analysis.malformed += 1;
+        continue;
+      }
+      const startRaw = d.start;
+      const startOk = startRaw !== null && typeof startRaw === 'object' && !Array.isArray(startRaw);
+      const start = startOk ? /** @type {Record<string, unknown>} */ (startRaw) : {};
+      const lineRaw = startOk ? start.line : undefined;
+      const colRaw = startOk ? start.col : undefined;
+      const coordsOk =
+        typeof lineRaw === 'number' &&
+        Number.isSafeInteger(lineRaw) &&
+        lineRaw > 0 &&
+        typeof colRaw === 'number' &&
+        Number.isSafeInteger(colRaw) &&
+        colRaw > 0;
+      if (!coordsOk) {
+        // No coordinate fabrication — partial/absent coordinates are malformed.
+        analysis.malformed += 1;
+        continue;
+      }
+      const extraRaw = d.extra;
+      const extraOk = extraRaw !== null && typeof extraRaw === 'object' && !Array.isArray(extraRaw);
+      const extra = extraOk ? /** @type {Record<string, unknown>} */ (extraRaw) : {};
+      if (!extraOk || typeof extra.message !== 'string') {
+        analysis.malformed += 1;
+        continue;
+      }
+
+      // Attribution (C4-B §5.5). Legacy = permissive containment (historical
+      // behavior); production = normalized lexical containment +
+      // directory-aware submitted-scope membership.
+      const reported = d.path;
+      /** @type {string | null} */
+      let file = null;
+      if (plan === null) {
+        // Legacy parse contract (fixture compatibility): relative/outside
+        // paths are kept as-is — attribution without submission membership.
+        file = reported.startsWith(repoRoot)
+          ? reported.slice(repoRoot.length).replace(/^[/\\]+/, '')
+          : reported;
+      } else if (isAbsolute(reported)) {
+        const normalized = normalize(reported);
+        const contained = normalized !== root && normalized.startsWith(rootBoundary);
+        if (contained) {
+          for (const target of plan.submittedTargets) {
+            let inScope = false;
+            if (target.directory) {
+              const boundary = target.path.endsWith(sep) ? target.path : target.path + sep;
+              inScope = normalized.startsWith(boundary);
+            } else {
+              inScope = normalized === target.path;
+            }
+            if (inScope) {
+              file = relative(root, normalized).replace(/^[/\\]+/, '');
+              break;
+            }
+          }
+        }
+      }
+      if (file === null) {
+        analysis.unattributable += 1;
+        continue;
+      }
+
+      const checkId = normalizeCheckId(d.check_id);
+      const metadataRaw = extra.metadata;
+      const metadataOk = metadataRaw !== null && typeof metadataRaw === 'object' && !Array.isArray(metadataRaw);
+      const metadata = metadataOk ? /** @type {Record<string, unknown>} */ (metadataRaw) : {};
+      const classified = classifyEntry(metadata, extra, checkId, knownTeardowns, legacyAdmission);
+      analysis.admitted.push({
+        file,
+        line: /** @type {number} */ (lineRaw),
+        column: /** @type {number} */ (colRaw),
+        checkId,
+        ...classified,
+        message: extra.message,
+      });
+    }
+  }
+
+  // ---- Errors stream (never enters the results partition) ----
+  const rawErrors = doc.errors;
+  if (rawErrors === undefined) {
+    analysis.errorsState = 'missing';
+  } else if (!Array.isArray(rawErrors)) {
+    analysis.errorsState = 'non-array';
+  } else {
+    analysis.errorsState = 'valid-array';
+    /** @type {Map<string, number>} */
+    const typeCounts = new Map();
+    for (const entry of rawErrors) {
+      analysis.errorsEntries += 1;
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        analysis.malformedErrors += 1;
+        continue;
+      }
+      const e = /** @type {Record<string, unknown>} */ (entry);
+      if (typeof e.type !== 'string' || e.type.length === 0) {
+        analysis.malformedErrors += 1;
+        continue;
+      }
+      if (e.code !== undefined && !(typeof e.code === 'number' && Number.isSafeInteger(e.code) && e.code >= 0)) {
+        analysis.malformedErrors += 1;
+        continue;
+      }
+      if (e.level !== undefined && typeof e.level !== 'string') {
+        analysis.malformedErrors += 1;
+        continue;
+      }
+      if (e.rule_id !== undefined && !(typeof e.rule_id === 'string' && ID_TOKEN_RE.test(e.rule_id))) {
+        analysis.malformedErrors += 1;
+        continue;
+      }
+      // Tooling content is NEVER persisted (G04): only the bounded type token
+      // from the observed whitelist may be disclosed.
+      if (OBSERVED_TOOLING_TYPES.has(e.type)) {
+        analysis.tooling += 1;
+        typeCounts.set(e.type, (typeCounts.get(e.type) ?? 0) + 1);
+      } else {
+        analysis.unsupportedTooling += 1;
+      }
+    }
+    analysis.toolingTypes = [...typeCounts.entries()].map(([type, count]) => ({ type, count }));
+  }
+
+  return analysis;
+}
+
+/**
+ * Relational admission (C4-B §5.2) — mutually exclusive populations assigned
+ * ONCE at admission. Legacy mode preserves the historical mapping verbatim.
+ * @param {Record<string, unknown>} metadata
+ * @param {Record<string, unknown>} extra
+ * @param {string} checkId
+ * @param {ReadonlySet<string>} knownTeardowns
+ * @param {boolean} legacy
+ * @returns {{ classification: 'teardown' | 'hygiene' | 'vendored' | 'restricted'; severity: Severity; severityFallback: boolean; pillar: Pillar; teardownId: string | null; ruleId: string; title: string | null; fixSummary: string | null; advisory: boolean }}
+ */
+function classifyEntry(metadata, extra, checkId, knownTeardowns, legacy) {
+  const peekRaw = 'peek' in metadata ? metadata.peek : undefined;
+  const hasPeek = peekRaw !== null && peekRaw !== undefined && typeof peekRaw === 'object' && !Array.isArray(peekRaw);
+  const peek = hasPeek ? /** @type {Record<string, unknown>} */ (peekRaw) : {};
+  const extSeverity =
+    typeof extra.severity === 'string' && SEMGREP_SEVERITY[extra.severity] !== undefined
+      ? SEMGREP_SEVERITY[extra.severity]
+      : null;
+
+  if (legacy) {
+    // Legacy relational mapping (verbatim historical behavior).
+    const teardownId = hasPeek && typeof peek.teardownId === 'string' ? peek.teardownId : null;
+    const hygiene = hasPeek ? peek.hygiene === true : true;
+    const severity = /** @type {Severity} */ ((hasPeek ? peek.severity : undefined) ?? extSeverity ?? 'low');
+    const pillar = /** @type {Pillar} */ (hasPeek ? (typeof peek.pillar === 'string' ? peek.pillar : 'qa') : 'security');
+    const ruleId = hygiene ? String(peek.ruleId ?? checkId) : checkId;
+    return {
+      classification: hygiene ? 'hygiene' : 'teardown',
+      severity,
+      severityFallback: false,
+      pillar,
+      teardownId: hygiene ? null : teardownId,
+      ruleId,
+      title: typeof peek.title === 'string' ? peek.title : String(extra.message ?? checkId),
+      fixSummary: typeof peek.fixSummary === 'string' ? peek.fixSummary : null,
+      advisory: hasPeek ? peek.advisory === true : true,
+    };
+  }
+
+  // Production relational admission (§5.2).
+  const peekTeardownId =
+    hasPeek && typeof peek.teardownId === 'string' && peek.teardownId.length > 0 ? peek.teardownId : null;
+  const hygieneFlag = hasPeek && peek.hygiene === true;
+  const ruleIdOk =
+    hasPeek && typeof peek.ruleId === 'string' && ID_TOKEN_RE.test(peek.ruleId) ? peek.ruleId : null;
+  const pillarOk = hasPeek && typeof peek.pillar === 'string' && PILLAR_DOMAIN.has(/** @type {Pillar} */ (peek.pillar));
+  const severityOk =
+    hasPeek && typeof peek.severity === 'string' && SEVERITY_DOMAIN.has(/** @type {Severity} */ (peek.severity));
+  const shapesOk =
+    (!('advisory' in peek) || typeof peek.advisory === 'boolean') &&
+    (!('title' in peek) || typeof peek.title === 'string') &&
+    (!('fixSummary' in peek) || typeof peek.fixSummary === 'string');
+
+  // External/vendored rules (no `metadata.peek`) default to hygiene
+  // advisories; taint-proven promotion applies only after admission.
+  if (!hasPeek) {
+    return {
+      classification: 'vendored',
+      severity: extSeverity ?? 'low',
+      severityFallback: extSeverity === null,
+      pillar: 'security',
+      teardownId: null,
+      ruleId: checkId,
+      title: null,
+      fixSummary: null,
+      advisory: true,
+    };
+  }
+  // Custom hygiene family.
+  if (hygieneFlag && ruleIdOk !== null && peekTeardownId === null && pillarOk && severityOk && shapesOk) {
+    return {
+      classification: 'hygiene',
+      severity: /** @type {Severity} */ (peek.severity),
+      severityFallback: false,
+      pillar: /** @type {Pillar} */ (peek.pillar),
+      teardownId: null,
+      ruleId: ruleIdOk,
+      title: typeof peek.title === 'string' ? peek.title : null,
+      fixSummary: typeof peek.fixSummary === 'string' ? peek.fixSummary : null,
+      advisory: peek.advisory === true,
+    };
+  }
+  // Custom teardown family — catalog membership verified at admission (F1/F2).
+  if (!hygieneFlag && peekTeardownId !== null && knownTeardowns.has(peekTeardownId) && pillarOk && severityOk && shapesOk) {
+    return {
+      classification: 'teardown',
+      severity: /** @type {Severity} */ (peek.severity),
+      severityFallback: false,
+      pillar: /** @type {Pillar} */ (peek.pillar),
+      teardownId: peekTeardownId,
+      ruleId: checkId,
+      title: typeof peek.title === 'string' ? peek.title : null,
+      fixSummary: typeof peek.fixSummary === 'string' ? peek.fixSummary : null,
+      advisory: peek.advisory === true,
+    };
+  }
+  // peek present but outside the supported relational families
+  // (contradictions, unknown teardown ids, out-of-domain values, wrong field
+  // types) → restricted-unsupported (C4-B §5.9).
+  return {
+    classification: 'restricted',
+    severity: extSeverity ?? 'low',
+    severityFallback: extSeverity === null,
+    pillar: 'security',
+    teardownId: null,
+    ruleId: checkId,
+    title: null,
+    fixSummary: null,
+    advisory: true,
+  };
+}
+
+/**
+ * Build a finding from one admitted AUTHORIZED entry (mapping preserved from
+ * the historical `toFinding`; the rule-authored message is persisted bounded
+ * to MESSAGE_MAX_CHARS — C3-B precedent; source excerpts and metavars are
+ * never persisted).
+ * @param {SemgrepAdmittedItem} item
+ * @returns {Finding}
+ */
+function authorizedToFinding(item) {
+  const kind = item.classification === 'teardown' ? 'teardown' : 'hygiene';
+  const title =
+    item.title ?? (item.message !== null && item.message.length > 0 ? item.message : item.checkId);
+  return {
+    id: `${kind === 'teardown' && item.teardownId ? item.teardownId : item.ruleId}:${item.file}:${item.line}:${item.column}`,
+    kind,
+    file: item.file,
+    line: item.line,
+    column: item.column,
+    severity: item.severity,
+    pillar: item.pillar,
+    teardownId: kind === 'teardown' ? item.teardownId : null,
+    title,
+    message:
+      item.message !== null && item.message.length > MESSAGE_MAX_CHARS
+        ? item.message.slice(0, MESSAGE_MAX_CHARS)
+        : item.message,
+    fixSummary: item.fixSummary,
+    source: { provider: 'semgrep', ruleId: item.ruleId },
+    dependency: null,
+    advisory: item.advisory,
+  };
+}
+
+/**
+ * Restricted-unsupported canonical representation (C4-B §5.9): advisory, no
+ * teardown authority, pre-attached informational/none assessment, engine
+ * wording only — no tool/rule prose, no metadata values. Immutable downstream
+ * (guards G1–G5 keep it out of promotion, A3, enrichment, scoring and
+ * remediation).
+ * @param {SemgrepAdmittedItem} item
+ * @returns {Finding}
+ */
+function restrictedToFinding(item) {
+  return {
+    id: `semgrep-restricted:${item.ruleId}:${item.file}:${item.line}:${item.column}`,
+    kind: 'hygiene',
+    file: item.file,
+    line: item.line,
+    column: item.column,
+    severity: item.severity, // mapped analyzer severity, or engine-assigned 'low' fallback
+    pillar: 'security',
+    teardownId: null,
+    title: 'Unsupported Semgrep rule metadata — reported without teardown authority',
+    message: null,
+    fixSummary: null,
+    source: { provider: 'semgrep', ruleId: item.ruleId },
+    dependency: null,
+    advisory: true,
+    assessment: {
+      disposition: 'informational',
+      mode: 'none',
+      confidence: 'high',
+      artifactRole: 'unknown',
+      rationale:
+        'Unsupported Semgrep rule metadata — the engine could not establish teardown or quality-rule authority for this observation. Reported without scoring eligibility and without fix authority. Severity is engine-assigned when the analyzer severity is not established.',
+      evidence: {
+        origin: 'unknown',
+        proposition: 'unrecognized-metadata',
+        trustBoundary: 'unknown',
+        limitations: ['Unrecognized rule-metadata semantics; no teardown, quality-rule or fix authority is granted.'],
+      },
+      confirmation: 'observation',
+    },
+  };
+}
+
+/**
+ * Legacy finding mapping (historical `toFinding` output shape).
+ * @param {SemgrepAdmittedItem} item
+ * @returns {Finding}
+ */
+function legacyToFinding(item) {
+  const kind = item.classification === 'teardown' ? 'teardown' : 'hygiene';
+  const title =
+    item.title ?? (item.message !== null && item.message.length > 0 ? item.message : item.checkId);
+  return {
+    id: `${kind === 'teardown' && item.teardownId ? item.teardownId : item.ruleId}:${item.file}:${item.line}:${item.column}`,
+    kind,
+    file: item.file,
+    line: item.line,
+    column: item.column,
+    severity: item.severity,
+    pillar: item.pillar,
+    teardownId: kind === 'teardown' ? item.teardownId : null,
+    title,
+    message:
+      item.message !== null && item.message.length > MESSAGE_MAX_CHARS
+        ? item.message.slice(0, MESSAGE_MAX_CHARS)
+        : item.message,
+    fixSummary: item.fixSummary,
+    source: { provider: 'semgrep', ruleId: item.ruleId },
+    dependency: null,
+    advisory: item.advisory,
+  };
+}
+
+/**
+ * Fixed neutral tooling wording (C4-B §5.3 / G04): no message prefixes, no
+ * stderr, no source excerpts, no metavars, no unvalidated metadata values.
+ * The retention clause appears ONLY when the retained population is nonempty.
+ * @param {SemgrepAnalysis} analysis
+ * @param {number} retainedCount
+ * @returns {string}
+ */
+function toolingDisclosure(analysis, retainedCount) {
+  const n = analysis.tooling + analysis.unsupportedTooling;
+  const qualifiers = analysis.toolingTypes.map(
+    (entry) => `the analyzer labeled ${entry.count} entrie(s) as '${entry.type}'`,
+  );
+  const base = `semgrep reported ${n} tooling diagnostic entrie(s) — diagnostic content is not persisted${
+    qualifiers.length > 0 ? `; ${qualifiers.join('; ')}` : ''
+  }`;
+  return retainedCount > 0 ? `${base}. ${retainedCount} valid finding(s) were retained` : base;
+}
+
+/**
+ * Dual-stream accounting reconciliation (C4-B §5.6 / H01) — actual accepted
+ * C1 predicate signatures, object arguments, shared predicates UNMODIFIED.
+ * Results admission puts unattributable INSIDE validApplication; results
+ * retention partitions the admitted valid-application population (excluded =
+ * policyExcluded + unattributable); errors admission puts unsupported tooling
+ * in the tooling component; errors retention is trivially satisfied (the
+ * errors stream has no valid-application population — malformedErrors was
+ * already excluded at admission).
+ * @param {{ resultsEntries: number; attributed: number; unattributable: number; malformed: number; retained: number; policyExcluded: number; errorsEntries: number; tooling: number; unsupportedTooling: number; malformedErrors: number }} populations
+ * @returns {{ resultsAdmission: boolean; resultsRetention: boolean; errorsAdmission: boolean; errorsRetention: boolean; reconciled: boolean }}
+ */
+export function reconcileSemgrepPartitions(populations) {
+  const {
+    resultsEntries,
+    attributed,
+    unattributable,
+    malformed,
+    retained,
+    policyExcluded,
+    errorsEntries,
+    tooling,
+    unsupportedTooling,
+    malformedErrors,
+  } = populations;
+  const resultsAdmission = admissionPartitionReconciled({
+    raw: resultsEntries,
+    validApplication: attributed + unattributable,
+    tooling: 0,
+    malformed,
+  });
+  const resultsRetention = retainedExcludedPartitionReconciled({
+    validApplication: attributed + unattributable,
+    retained,
+    excluded: policyExcluded + unattributable,
+  });
+  const errorsAdmission = admissionPartitionReconciled({
+    raw: errorsEntries,
+    validApplication: 0,
+    tooling: tooling + unsupportedTooling,
+    malformed: malformedErrors,
+  });
+  const errorsRetention = retainedExcludedPartitionReconciled({
+    validApplication: 0,
+    retained: 0,
+    excluded: 0,
+  });
+  return {
+    resultsAdmission,
+    resultsRetention,
+    errorsAdmission,
+    errorsRetention,
+    reconciled: resultsAdmission && resultsRetention && errorsAdmission && errorsRetention,
+  };
+}
+
+/**
+ * Legacy parse contract (fixture compatibility — admitted ATTRIBUTED
+ * application findings only, attribution without submission membership).
+ * Implemented as a thin wrapper over `analyzeSemgrepOutput` (C4-B §8.3).
  * @param {string} stdout
  * @param {string} repoRoot
  * @returns {Finding[]}
  */
 export function parseSemgrepJson(stdout, repoRoot) {
-  const parsed = JSON.parse(stdout);
-  const results = /** @type {Array<Record<string, any>>} */ (Array.isArray(parsed.results) ? parsed.results : []);
-  return results.map((result) => toFinding(result, repoRoot));
-}
-
-/**
- * A5 execution telemetry from semgrep's own paths report: how many files were
- * actually analyzed vs skipped (ignore patterns, parse failures). Unknown
- * when the report omits them — never invented as zero.
- * @param {string} stdout
- * @returns {{ analyzedFiles: number | null; skippedFiles: number | null }}
- */
-export function parseSemgrepPaths(stdout) {
-  try {
-    const parsed = JSON.parse(stdout);
-    const paths = parsed?.paths ?? {};
-    const scanned = Array.isArray(paths.scanned) ? paths.scanned.length : null;
-    const skipped = Array.isArray(paths.skipped) ? paths.skipped.length : null;
-    return { analyzedFiles: scanned, skippedFiles: skipped };
-  } catch {
-    return { analyzedFiles: null, skippedFiles: null };
-  }
-}
-
-/**
- * Convert one semgrep result into a finding.
- * @param {Record<string, any>} result
- * @param {string} repoRoot
- * @returns {Finding}
- */
-function toFinding(result, repoRoot) {
-  const checkId = normalizeCheckId(String(result.check_id ?? 'unknown'));
-  const extra = /** @type {Record<string, any>} */ (result.extra ?? {});
-  const metadata = /** @type {Record<string, any>} */ (extra.metadata ?? {});
-  const peek = /** @type {Record<string, any>} */ (metadata.peek ?? {});
-
-  // External/vendored rules (no `metadata.peek`) default to hygiene advisories;
-  // our custom rules carry `metadata.peek` with an explicit contract.
-  const hasPeek = 'peek' in metadata && metadata.peek !== null && typeof metadata.peek === 'object';
-  const teardownId = hasPeek && typeof peek.teardownId === 'string' ? peek.teardownId : null;
-  const hygiene = hasPeek ? peek.hygiene === true : true;
-  const severity = /** @type {Severity} */ (
-    (hasPeek ? peek.severity : undefined) ?? SEMGREP_SEVERITY[String(extra.severity ?? 'INFO')] ?? 'low'
-  );
-  const pillar = /** @type {Pillar} */ (hasPeek ? (peek.pillar ?? 'qa') : 'security');
-  const line = /** @type {number | null} */ (result.start?.line ?? null);
-  const column = /** @type {number | null} */ (result.start?.col ?? null);
-
-  const absolutePath = String(result.path ?? '');
-  const file = absolutePath.startsWith(repoRoot)
-    ? absolutePath.slice(repoRoot.length).replace(/^[/\\]+/, '')
-    : absolutePath;
-
-  const title = typeof peek.title === 'string' ? peek.title : String(extra.message ?? checkId);
-  const fixSummary = typeof peek.fixSummary === 'string' ? peek.fixSummary : null;
-
-  // Hygiene rules carry `metadata.peek.hygiene = true` and `ruleId` instead of a
-  // `teardownId`; they map to `kind: 'hygiene'` findings (scored, no catalog fact).
-  const sourceRuleId = hygiene ? String(peek.ruleId ?? checkId) : checkId;
-  const findingId = `${hygiene ? sourceRuleId : (teardownId ?? checkId)}:${file}:${line ?? 0}:${column ?? 0}`;
-
-  return {
-    id: findingId,
-    kind: hygiene ? 'hygiene' : 'teardown',
-    file,
-    line,
-    column,
-    severity,
-    pillar,
-    teardownId: hygiene ? null : teardownId,
-    title,
-    message: typeof extra.message === 'string' ? extra.message : null,
-    fixSummary,
-    source: { provider: 'semgrep', ruleId: sourceRuleId },
-    dependency: null,
-    // A rule may opt in to advisory (report-but-don't-score) via `peek.advisory`
-    // — used for weak hygiene signals that are policy judgments, not defects.
-    // External/vendored rules are advisory until classified (see run()).
-    advisory: hasPeek ? peek.advisory === true : true,
-  };
+  const analysis = analyzeSemgrepOutput(stdout, repoRoot, null, { legacyAdmission: true });
+  return analysis.admitted.map((item) => legacyToFinding(item));
 }
