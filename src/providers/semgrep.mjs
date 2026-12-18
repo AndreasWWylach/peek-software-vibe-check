@@ -1201,7 +1201,10 @@ function classifyEntry(metadataRaw, extra, checkId, knownTeardowns, legacy) {
   // family, which carries the promotion path).
   const metadataIsObject =
     metadataRaw !== null && metadataRaw !== undefined && typeof metadataRaw === 'object' && !Array.isArray(metadataRaw);
-  const metadataPresentInvalid = metadataRaw !== undefined && metadataRaw !== null && !metadataIsObject;
+  // F01/F02 (micro-closure): only ABSENT metadata (`undefined`) receives the
+  // absent interpretation. Explicit `null` (and any other present-but-invalid
+  // shape) is present-but-invalid → restricted, never the vendored family.
+  const metadataPresentInvalid = metadataRaw !== undefined && !metadataIsObject;
   const metadata = metadataIsObject ? /** @type {Record<string, unknown>} */ (metadataRaw) : {};
   const peekPresent = metadataIsObject && 'peek' in metadata;
   const peekRaw = peekPresent ? metadata.peek : undefined;

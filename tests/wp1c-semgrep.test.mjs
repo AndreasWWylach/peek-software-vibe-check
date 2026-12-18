@@ -643,10 +643,15 @@ test('R-C4-17: peek contradictions → restricted-unsupported, never teardown au
     teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: { peek: 'garbage' } } }),
     teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: { peek: 42 } } }),
     teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: 'garbage' } }),
+    // Micro-closure: EXPLICIT null metadata / null peek / array metadata are
+    // present-but-invalid — only ABSENT metadata gets the vendored family.
+    teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: null } }),
+    teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: { peek: null } } }),
+    teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: [] } }),
   ];
   const stdout = doc(cases, []);
   const analysis = analyzeSemgrepOutput(stdout, '/repo', null, { knownTeardowns: new Set(['TD-042']) });
-  assert.equal(analysis.admitted.length, 7);
+  assert.equal(analysis.admitted.length, 10);
   assert.ok(analysis.admitted.every((item) => item.classification === 'restricted'));
   assert.ok(analysis.admitted.every((item) => item.teardownId === null));
 });
