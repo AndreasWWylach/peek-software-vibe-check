@@ -672,7 +672,18 @@ test('C3B: representation limit — long-but-valid messages are admitted, bounde
   assert.ok((result.limitations ?? []).some((l) => /truncated to 300/.test(l)), 'the representation limitation is disclosed');
 });
 
-test('C3B F07: the message storage bound never removes the leading parser-class evidence', async () => {
+test('C3B G01: message evidence channel isolated for D01 grade B, source channel verified silent', async () => {
+  // Source-backed explanation (src/assessment.mjs `applyDockerContext`):
+  //  - Grade A consumes ONLY the reported source line
+  //    (`/^\s*ADD\s+--checksum(?:=[^\s]|\s)/i` on `readLine(abs, line)`);
+  //  - Grade C consumes ONLY the reported source line (`/--checksum/i`);
+  //  - Grade B consumes ONLY `finding.message` for provider `hadolint`
+  //    (`/invalid flag:\s*--checksum(?![-A-Za-z0-9])/i`).
+  // `readLine` returns '' when the source is unavailable. This fixture makes
+  // the source file INTENTIONALLY unavailable (the finding references
+  // `src/Dockerfile`, the fixture directory contains no such file), so the
+  // source channel cannot independently produce Grade A or Grade C — the
+  // message channel is the only evidence channel that can fire.
   const long = 'invalid flag: --checksum ' + 'x'.repeat(1200);
   const { result } = await runHadolint({
     responses: [{ status: 1, signal: null, stdout: stdoutOf([diag('DL1000', 'error', '__ROOT__/src/Dockerfile', long, 2, 1)]) }],
@@ -682,20 +693,57 @@ test('C3B F07: the message storage bound never removes the leading parser-class 
   assert.equal(result.findings.length, 1);
   const finding = result.findings[0];
   assert.ok(finding);
+  // Positive storage-bound assertions retained (F07).
   assert.equal(finding.message?.length, 1000, 'the stored message is bounded');
   assert.match(finding.message ?? '', /^invalid flag: --checksum/, 'the leading parser-class evidence survives the bound');
+  assert.equal(finding.title.length, 300, 'the title stays presentation-bounded');
   assert.ok((result.limitations ?? []).some((l) => /bounded to 1000 chars/.test(l)), 'the storage bound is disclosed');
-  // The REAL shared D01 grade-B path consumes this message evidence: the
-  // finding carries no pre-attached assessment, so applyDockerContext sees
-  // the message and refines to a preservation review.
   assert.equal(finding.assessment, undefined, 'no pre-attached assessment — the shared path remains authoritative');
+
+  // The REAL shared D01 path, fed by the production-shaped finding.
   const { applyDockerContext } = await import('../src/assessment.mjs');
-  const dir = mkdtempSync(join(tmpdir(), 'vibe-s-hd-f07-'));
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-s-hd-g01-'));
   try {
-    writeFileSync(join(dir, 'Dockerfile'), 'FROM alpine:3.20\n', 'utf8');
-    const f = /** @type {Finding} */ (structuredClone(finding));
-    applyDockerContext(f, dir);
-    assert.equal(f.assessment?.mode, 'review', 'D01 grade B fires from the preserved message evidence');
+    // The fixture directory intentionally contains NO `src/Dockerfile` —
+    // `readLine` returns '' and Grades A/C cannot fire from the source.
+    writeFileSync(join(dir, 'unrelated.txt'), 'x\n', 'utf8');
+
+    /** Positive: the preserved message is the ONLY grade-B evidence channel. */
+    const positive = /** @type {Finding} */ (structuredClone(finding));
+    applyDockerContext(positive, dir);
+    assert.equal(positive.assessment?.disposition, 'informational');
+    assert.equal(positive.assessment?.mode, 'review');
+    assert.equal(positive.assessment?.confidence, 'low', 'grade B carries low confidence');
+    assert.match(
+      positive.assessment?.rationale ?? '',
+      /reported rejecting a `--checksum` flag/,
+      'the SPECIFIC grade-B proposition is asserted, not merely the remediation mode',
+    );
+    assert.match(positive.assessment?.rationale ?? '', /source instruction is not established/);
+    assert.equal(positive.assessment?.evidence?.proposition, 'pattern-matched');
+    assert.ok(
+      (positive.assessment?.evidence?.limitations ?? []).some((l) => /Diagnostic-only evidence; the source instruction is unestablished/.test(l)),
+      'the grade-B evidence limitation is asserted',
+    );
+
+    /** Controlled counterfactual (negative control): removing the message
+     *  evidence removes the grade-B conclusion. This is a CONTROLLED test
+     *  fixture — not a claim about an unmodified production finding. */
+    const noMessage = /** @type {Finding} */ (structuredClone(finding));
+    noMessage.message = null;
+    applyDockerContext(noMessage, dir);
+    const unrefinedNoMessage = noMessage.assessment === undefined;
+    assert.ok(unrefinedNoMessage, 'without message evidence neither A, B nor C fires — the source channel alone is silent');
+    assessFindings([noMessage]);
+    assert.equal(noMessage.assessment?.disposition, 'informational', 'the counterfactual retains the restricted advisory authority');
+    assert.equal(noMessage.assessment?.mode, 'none', 'never a code-modifying mode');
+
+    /** Second counterfactual: same diagnostic shape, different flag name —
+     *  the exact rejection wording is the discriminator. */
+    const otherFlag = /** @type {Finding} */ (structuredClone(finding));
+    otherFlag.message = 'invalid flag: --exclude';
+    applyDockerContext(otherFlag, dir);
+    assert.equal(otherFlag.assessment, undefined, 'a non-checksum rejection never acquires the grade-B proposition');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
