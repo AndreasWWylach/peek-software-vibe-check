@@ -83,8 +83,33 @@ const HADOLINT_SEVERITY = /** @type {Record<string, Severity>} */ ({
  */
 const DL1000_PARSER_MSG_RE = /^(?:invalid flag:|unexpected\b|missing whitespace)/i;
 
+/**
+ * Bounded recognized ordinary quality rules (F02): ONLY codes established by
+ * the accepted empirical captures or accepted engine fixtures. This is NOT a
+ * comprehensive rule catalog and makes no claim of exhaustive semantic
+ * recognition — supported-format codes OUTSIDE this set carry restricted
+ * authority (unresolved diagnostic semantics, never promoted by family
+ * prefix alone).
+ */
+const RECOGNIZED_ORDINARY_RULES = new Set([
+  'DL3002', // accepted provider fixture (last USER not root)
+  'DL3003', // empirical capture (WORKDIR)
+  'DL3006', // empirical capture (image tag)
+  'DL3008', // empirical capture (apt pinning)
+  'DL3009', // golden fixture evidence (delete apt lists)
+  'DL3014', // empirical capture (apt upgrade)
+  'DL3015', // empirical capture (no-install-recommends)
+  'DL3025', // empirical capture (JSON CMD/ENTRYPOINT args)
+  'DL3061', // empirical capture (instruction order)
+  'DL4006', // empirical capture (pipefail)
+  'SC2164', // empirical capture (cd || exit — ordinary ShellCheck)
+]);
+
 /** Presentation bound for finding titles (S09 precedent: representation, not validity). */
 const MESSAGE_TITLE_MAX = 300;
+
+/** Storage bound for the original diagnostic message (F07: bounded raw diagnostic storage — the parser-class prefix is always preserved). */
+const MESSAGE_MAX_CHARS = 1000;
 
 /** The observed `hadolint --version` shape ("Haskell Dockerfile Linter 2.12.0") — only the exact observed shape establishes a declared version. */
 const VERSION_OUTPUT_RE = /^Haskell Dockerfile Linter (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/;
@@ -101,7 +126,7 @@ const VERSION_OUTPUT_MAX = 80;
  * @property {number | null} line
  * @property {number | null} column
  * @property {string} message
- * @property {'ordinary' | 'parser' | 'unrecognized'} category
+ * @property {'ordinary' | 'parser' | 'unresolved'} category
  */
 
 /**
@@ -114,9 +139,10 @@ const VERSION_OUTPUT_MAX = 80;
  * @property {number} unsupportedIdentifier
  * @property {number} unsupportedSeverity
  * @property {number} parserDiagnostics
- * @property {number} unrecognizedSemantics
+ * @property {number} unresolvedSemantics
  * @property {number} unattributable — valid entries excluded from retention (B06).
  * @property {number} truncated — admitted diagnostics exceeding the presentation bound.
+ * @property {number} messagesBounded — diagnostics whose stored message hit the storage bound.
  * @property {HadolintAdmittedItem[]} retained
  * @property {number} excluded
  * @property {{ raw: number; validApplication: number; tooling: number; malformed: number; retained: number; excluded: number } | null} partition
@@ -173,9 +199,10 @@ export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
     unsupportedIdentifier: 0,
     unsupportedSeverity: 0,
     parserDiagnostics: 0,
-    unrecognizedSemantics: 0,
+    unresolvedSemantics: 0,
     unattributable: 0,
     truncated: 0,
+    messagesBounded: 0,
     retained: [],
     excluded: 0,
     partition: null,
@@ -258,17 +285,21 @@ export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
       continue;
     }
 
-    // Semantic classification (B05) on the ORIGINAL evidence.
-    /** @type {'ordinary' | 'parser' | 'unrecognized'} */
+    // Semantic classification (B05 + F02) on the ORIGINAL evidence. The
+    // identifier FAMILY (DL/SC prefix) is format evidence only — it never
+    // establishes ordinary quality-rule semantics by itself.
+    /** @type {'ordinary' | 'parser' | 'unresolved'} */
     let category;
     if (code === 'SC1072' || (code === 'DL1000' && DL1000_PARSER_MSG_RE.test(d.message))) {
       category = 'parser';
       analysis.parserDiagnostics += 1;
-    } else if (code.startsWith('DL') || code.startsWith('SC')) {
+    } else if (RECOGNIZED_ORDINARY_RULES.has(code)) {
       category = 'ordinary';
     } else {
-      category = 'unrecognized';
-      analysis.unrecognizedSemantics += 1;
+      // Includes DL1000 with an UNRECOGNIZED message and unknown DL/SC codes:
+      // unresolved parser/diagnostic semantics — restricted authority.
+      category = 'unresolved';
+      analysis.unresolvedSemantics += 1;
     }
 
     // B06: attribution = normalized lexical containment + submission
@@ -292,6 +323,7 @@ export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
     }
 
     if (d.message.length > MESSAGE_TITLE_MAX) analysis.truncated += 1;
+    if (d.message.length > MESSAGE_MAX_CHARS) analysis.messagesBounded += 1;
     analysis.retained.push({
       file: attributedFile,
       code,
@@ -345,16 +377,20 @@ export function parseHadolintJson(stdout, repoRoot) {
 }
 
 /**
- * Build a finding from one admitted diagnostic. Original evidence preserved;
- * the presentation bound applies here (S09 precedent). NO pre-attached
- * assessment: the shared pipeline (incl. D01 `applyDockerContext`) remains
- * the only assessment authority for ordinary/parser diagnostics.
+ * Build a finding from one admitted diagnostic. The ORIGINAL diagnostic text
+ * is preserved as `message` (bounded to MESSAGE_MAX_CHARS for safe raw
+ * storage — the bound never removes the leading parser-class evidence that
+ * downstream assessment reads); `title` is the presentation-bounded
+ * representation (S09 precedent). Classification happened on the ORIGINAL
+ * text before any bound. NO pre-attached assessment for ordinary/parser
+ * diagnostics: the shared pipeline (incl. D01 `applyDockerContext`) remains
+ * the only assessment authority.
  * @param {HadolintAdmittedItem} item
  * @param {string} _repoRoot — unused (item.file is already repo-relative).
  * @returns {Finding}
  */
 function admissionToFinding(item, _repoRoot) {
-  if (item.category === 'unrecognized') return unrecognizedToFinding(item);
+  if (item.category === 'unresolved') return unresolvedToFinding(item);
   return {
     id: `hadolint:${item.code}:${item.file}:${item.line ?? 0}`,
     kind: 'hygiene',
@@ -366,7 +402,10 @@ function admissionToFinding(item, _repoRoot) {
     teardownId: null,
     // Hadolint's message is both the description and the actionable guidance.
     title: item.message.length > MESSAGE_TITLE_MAX ? item.message.slice(0, MESSAGE_TITLE_MAX) : item.message,
-    message: null,
+    // Original diagnostic evidence preserved for downstream assessment
+    // (D01 grade B reads the message; the parser-class prefix is at the
+    // start and always survives the storage bound).
+    message: item.message.length > MESSAGE_MAX_CHARS ? item.message.slice(0, MESSAGE_MAX_CHARS) : item.message,
     fixSummary: null,
     source: { provider: 'hadolint', ruleId: item.code },
     dependency: null,
@@ -376,25 +415,28 @@ function admissionToFinding(item, _repoRoot) {
 }
 
 /**
- * Unrecognized diagnostic semantics (B05): valid code format + valid level,
- * but the code is not a recognized quality/parser rule. Retained as a
- * RESTRICTED advisory with pre-attached informational/none assessment
- * (ESLint tooling precedent) — reported without quality-rule authority. Only
- * the VALIDATED code is disclosed; the unvalidated message is never echoed.
+ * Unresolved diagnostic semantics (B05/F02): valid code format + valid level,
+ * but the code is not a recognized quality rule and the message carries no
+ * recognized parser evidence (includes DL1000 with an unrecognized message
+ * and unknown DL/SC codes). Retained as a RESTRICTED advisory with
+ * pre-attached informational/none assessment (ESLint tooling precedent).
+ * F07: the already admitted and level-mapped severity is PRESERVED — the
+ * restriction is on remediation authority, never on evidence severity.
+ * Only the VALIDATED code is disclosed; the message is never echoed.
  * @param {HadolintAdmittedItem} item
  * @returns {Finding}
  */
-function unrecognizedToFinding(item) {
+function unresolvedToFinding(item) {
   return {
-    id: `hadolint-unrecognized:${item.code}:${item.file}:${item.line ?? 0}`,
+    id: `hadolint-unresolved:${item.code}:${item.file}:${item.line ?? 0}`,
     kind: 'hygiene',
     file: item.file,
     line: item.line,
     column: item.column,
-    severity: 'low',
+    severity: item.severity,
     pillar: 'runtime',
     teardownId: null,
-    title: `Hadolint diagnostic with unrecognized semantics (${item.code}) — reported without quality-rule authority`,
+    title: `Hadolint diagnostic with unrecognized or unresolved semantics (${item.code}) — reported without quality-rule authority`,
     message: null,
     fixSummary: null,
     source: { provider: 'hadolint', ruleId: item.code },
@@ -405,13 +447,13 @@ function unrecognizedToFinding(item) {
       mode: 'none',
       confidence: 'high',
       artifactRole: 'tooling',
-      rationale: 'Hadolint diagnostic with unrecognized semantics — structurally valid, but the rule is not a recognized quality or parser rule; reported without quality-rule authority (never scored, never a remediation instruction).',
+      rationale: 'Hadolint diagnostic with unrecognized or unresolved semantics — structurally valid, but neither ordinary quality-rule semantics nor recognized parser evidence was established; reported without quality-rule authority (never scored, never a remediation instruction).',
       evidence: {
         origin: 'application-evidence',
         proposition: 'observation-occurred',
         trustBoundary: 'unknown',
         limitations: [
-          'The diagnostic is reproduced from the provider output; its rule semantics are unrecognized and it is never interpreted as an application defect.',
+          'The diagnostic is reproduced from the provider output; its rule semantics are unrecognized or unresolved and it is never interpreted as an application defect.',
         ],
       },
       confirmation: 'observation',
@@ -470,10 +512,19 @@ function repoRelativePath(location, repoRoot) {
 /**
  * B04 discovery: walk the accepted configured scope (targets + root-level
  * `Dockerfile*` candidates). Discovery failures are RECORDED, never
- * swallowed; skipped symlinks and ignored directories are deliberate policy
- * (counted, not failures). Every candidate is pre-inspected as a REGULAR
- * FILE before submission; a failed inspection is a failure, never an
- * assertion of filesystem absence. Deduplicated by normalized absolute path.
+ * swallowed; relevant candidates never disappear without an explainable
+ * disposition (F04). Symlink policy (F03, documented — legacy traversal
+ * behavior preserved):
+ *
+ *  - DIRECTORY-ENTRY symlinks (root-level and nested) are SKIPPED as
+ *    deliberate policy — counted and disclosed, never blockers, never
+ *    followed;
+ *  - DIRECT configured targets and candidate inspection use `statSync`,
+ *    which FOLLOWS symlinks — a configured symlink target pointing at a
+ *    regular Dockerfile is submitted under its own path (accepted legacy
+ *    behavior, not altered);
+ *  - candidates whose inspection fails or that are not regular files are
+ *    recorded failures — never silently omitted.
  *
  * @param {string} repoRoot — absolute repository root.
  * @param {string[]} targets — absolute target paths (production contract).
@@ -556,6 +607,12 @@ export function planHadolintTargets(repoRoot, targets) {
         }
         const abs = join(current.abs, entry.name);
         if (entry.isDirectory()) {
+          if (isDockerfileName(entry.name)) {
+            // F04: a Dockerfile-named directory is a relevant non-regular
+            // candidate — inspected and recorded as a failure, never
+            // silently omitted; its subtree is still traversed.
+            inspectCandidate(abs, 'target');
+          }
           if (isIgnoredDir(entry.name)) continue;
           pending.push({ abs, kind: 'dir' });
         } else if (entry.isFile()) {
@@ -563,6 +620,12 @@ export function planHadolintTargets(repoRoot, targets) {
           if (rel.startsWith(`..${sep}`) || rel === '..' || isAbsolute(rel)) continue; // outside repo — never submitted
           if (isIgnoredDir(rel)) continue;
           if (isDockerfileName(entry.name)) inspectCandidate(abs, 'target');
+        } else if (isDockerfileName(entry.name)) {
+          // F04: FIFOs, sockets, devices named Dockerfile — inspected and
+          // recorded as failures, never silently omitted.
+          const rel = relative(root, abs).replace(/^[/\\]+/, '');
+          if (rel.startsWith(`..${sep}`) || rel === '..' || isAbsolute(rel)) continue;
+          inspectCandidate(abs, 'target');
         }
       }
     }
@@ -768,8 +831,11 @@ export function createHadolintProvider(deps = {}) {
       const limitations = [];
       if (analysis.output !== 'valid-array') {
         limitations.push(`hadolint produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`);
-      } else if (analysis.entries === 0 && outcome.status !== 1) {
-        // Clean reported outcome: never claimed as complete per-file success.
+      } else if (analysis.entries === 0 && outcome.conclusion === 'zero-exit') {
+        // F01: the clean-outcome note requires the AUTHORITATIVE zero-exit
+        // conclusion (valid status 0, no signal) AND a valid empty array —
+        // unsupported exits, missing/malformed observations and signal
+        // termination never produce clean-outcome language.
         limitations.push('hadolint clean reported outcome — per-file completion is not established under the flat-array contract');
       }
       if (analysis.parserDiagnostics > 0) {
@@ -781,14 +847,17 @@ export function createHadolintProvider(deps = {}) {
       if (tooling > 0) {
         limitations.push(`hadolint ${tooling} unsupported diagnostic value(s) (identifier or severity outside the supported sets) — excluded`);
       }
-      if (analysis.unrecognizedSemantics > 0) {
-        limitations.push(`hadolint ${analysis.unrecognizedSemantics} diagnostic(s) with unrecognized semantics — reported without quality-rule authority`);
+      if (analysis.unresolvedSemantics > 0) {
+        limitations.push(`hadolint ${analysis.unresolvedSemantics} diagnostic(s) with unrecognized or unresolved semantics — reported without quality-rule authority`);
       }
       if (analysis.unattributable > 0) {
         limitations.push(`hadolint ${analysis.unattributable} diagnostic entrie(s) could not be attributed to a submitted file — excluded`);
       }
       if (analysis.truncated > 0) {
         limitations.push(`hadolint ${analysis.truncated} diagnostic title(s) truncated to ${MESSAGE_TITLE_MAX} chars for safe representation`);
+      }
+      if (analysis.messagesBounded > 0) {
+        limitations.push(`hadolint ${analysis.messagesBounded} diagnostic message(s) bounded to ${MESSAGE_MAX_CHARS} chars for safe storage`);
       }
       if (plan.failures.length > 0) {
         limitations.push(discoveryFailureNote(plan.failures));
@@ -800,9 +869,12 @@ export function createHadolintProvider(deps = {}) {
         limitations.push(`hadolint discovery: ${plan.deduplicatedCount} duplicate candidate(s) deduplicated`);
       }
       limitations.push('hadolint configuration discovery is cwd-dependent — invocation cwd pinned to the repository root');
+      // F07: launcher resolution and version declaration are INDEPENDENT
+      // evidence layers — both limitations are disclosed when both apply.
       if (launcher.path === null) {
         limitations.push('hadolint identity: launcher not resolved');
-      } else if (version === null) {
+      }
+      if (version === null) {
         limitations.push('hadolint identity: version declaration unavailable');
       }
 

@@ -18,7 +18,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -332,12 +332,74 @@ test('C3B: unreadable directories are recorded failures and survive a clean resu
 });
 
 test('C3B: symlink candidates are deliberate policy, counted and disclosed, never blockers', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'vibe-s-hd-'));
+  // F03: REAL symlinks. Directory-entry symlinks (root-level and nested) are
+  // skipped policy (counted, disclosed, never submitted, never blockers);
+  // direct configured symlink targets are followed (accepted legacy
+  // statSync behavior — documented, preserved).
+  const root = mkdtempSync(join(tmpdir(), 'vibe-s-hd-sym-'));
   try {
     writeFileSync(join(root, 'Dockerfile'), 'FROM alpine:3.20\n', 'utf8');
+    symlinkSync(join(root, 'Dockerfile'), join(root, 'Dockerfile.linked')); // root-level symlink entry
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src', 'Dockerfile.prod'), 'FROM alpine:3.20\n', 'utf8');
+    symlinkSync(join(root, 'src', 'Dockerfile.prod'), join(root, 'src', 'Dockerfile.link')); // nested symlink entry
+
+    const plan = planHadolintTargets(root, [join(root, 'src')]);
+    assert.equal(plan.failures.length, 0, 'symlink policy skips are never failures');
+    assert.ok(plan.symlinkSkipped >= 1, 'symlink entries are counted');
+    const paths = plan.submitted.map((c) => c.path);
+    assert.ok(paths.includes('Dockerfile'), 'the real root Dockerfile is submitted');
+    assert.ok(paths.includes('src/Dockerfile.prod'), 'the real nested Dockerfile is submitted');
+    assert.ok(!paths.includes('Dockerfile.linked'), 'root-level symlink entries are never submitted');
+    assert.ok(!paths.includes('src/Dockerfile.link'), 'nested symlink entries are never submitted');
+
+    // Provider-level: the policy is disclosed, not a blocker.
+    const provider = createHadolintProvider({
+      attemptRunner: async (_c, args, _o) => {
+        if (args[0] === '--version') return { status: 0, stdout: 'Haskell Dockerfile Linter 2.12.0', signal: null };
+        return { status: 0, signal: null, stdout: '[]' };
+      },
+    });
+    const ctx = /** @type {RunContext} */ ({
+      repoRoot: root,
+      targets: [join(root, 'src')],
+      stack: {},
+      log: () => {},
+      noteDisabled: () => {},
+      noteNotVerifiable: () => {},
+    });
+    const result = /** @type {HadolintResultRecord} */ (await provider.run(makeConfig(), ctx));
+    assert.equal(result.status, undefined, 'symlink skips are policy, never blockers');
+    assert.ok((result.limitations ?? []).some((l) => /symlink entrie/.test(l)), 'the policy is disclosed');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('C3B F03: direct configured symlink targets are followed — legacy traversal preserved', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-s-hd-sym2-'));
+  try {
+    mkdirSync(join(root, 'real'), { recursive: true });
+    writeFileSync(join(root, 'real', 'Dockerfile'), 'FROM alpine:3.20\n', 'utf8');
+    symlinkSync(join(root, 'real', 'Dockerfile'), join(root, 'Dockerfile')); // the direct configured target IS a symlink
     const plan = planHadolintTargets(root, [join(root, 'Dockerfile')]);
-    assert.equal(plan.failures.length, 0, 'a symlink policy skip is not a failure');
-    assert.equal(plan.submitted.length, 1);
+    assert.equal(plan.submitted.length, 1, 'the configured symlink target is stat-inspected and followed');
+    assert.equal(plan.submitted[0]?.path, 'Dockerfile', 'submitted under its own path');
+    assert.equal(plan.failures.length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('C3B F04: Dockerfile-named directories in recursive discovery are recorded failures, never silently omitted', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-s-hd-f04-'));
+  try {
+    mkdirSync(join(root, 'src', 'Dockerfile'), { recursive: true }); // a nested Dockerfile-named DIRECTORY
+    writeFileSync(join(root, 'src', 'Dockerfile', 'Dockerfile'), 'FROM alpine:3.20\n', 'utf8'); // a real file inside it
+    const plan = planHadolintTargets(root, [join(root, 'src')]);
+    assert.ok(plan.failures.some((f) => /not a regular file/.test(f.reason)), 'the non-regular candidate is recorded');
+    const paths = plan.submitted.map((c) => c.path);
+    assert.ok(paths.includes(join('src', 'Dockerfile', 'Dockerfile')), 'the subtree is still traversed and the real file submitted');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -590,9 +652,10 @@ test('C3B: unrecognized diagnostic semantics are restricted advisories without q
   const finding = result.findings[0];
   assert.ok(finding);
   assert.equal(finding.advisory, true);
+  assert.equal(finding.severity, 'medium', 'F07: the admitted and level-mapped severity is preserved');
   assert.equal(finding.assessment?.disposition, 'informational', 'pre-attached restricted assessment');
   assert.equal(finding.assessment?.mode, 'none', 'no remediation authority');
-  assert.ok((result.limitations ?? []).some((l) => /unrecognized semantics/.test(l)));
+  assert.ok((result.limitations ?? []).some((l) => /unrecognized or unresolved semantics/.test(l)));
   assert.ok(!finding.title.includes('some future rule'), 'the unvalidated message is never echoed');
 });
 
@@ -604,8 +667,70 @@ test('C3B: representation limit — long-but-valid messages are admitted, bounde
     create: ['src/Dockerfile'],
   });
   assert.equal(result.findings.length, 1, 'classified on the original text — admitted');
-  assert.equal(result.findings[0]?.title.length, 300, 'presentation bound applies at finding construction');
+  assert.equal(result.findings[0]?.title.length, 300, 'presentation bound applies to the title');
+  assert.equal(result.findings[0]?.message, long, 'F07: the original diagnostic evidence is preserved on the finding — presentation bounding never removes it');
   assert.ok((result.limitations ?? []).some((l) => /truncated to 300/.test(l)), 'the representation limitation is disclosed');
+});
+
+test('C3B F07: the message storage bound never removes the leading parser-class evidence', async () => {
+  const long = 'invalid flag: --checksum ' + 'x'.repeat(1200);
+  const { result } = await runHadolint({
+    responses: [{ status: 1, signal: null, stdout: stdoutOf([diag('DL1000', 'error', '__ROOT__/src/Dockerfile', long, 2, 1)]) }],
+    targets: ['src'],
+    create: ['src/Dockerfile'],
+  });
+  assert.equal(result.findings.length, 1);
+  const finding = result.findings[0];
+  assert.ok(finding);
+  assert.equal(finding.message?.length, 1000, 'the stored message is bounded');
+  assert.match(finding.message ?? '', /^invalid flag: --checksum/, 'the leading parser-class evidence survives the bound');
+  assert.ok((result.limitations ?? []).some((l) => /bounded to 1000 chars/.test(l)), 'the storage bound is disclosed');
+  // The REAL shared D01 grade-B path consumes this message evidence: the
+  // finding carries no pre-attached assessment, so applyDockerContext sees
+  // the message and refines to a preservation review.
+  assert.equal(finding.assessment, undefined, 'no pre-attached assessment — the shared path remains authoritative');
+  const { applyDockerContext } = await import('../src/assessment.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-s-hd-f07-'));
+  try {
+    writeFileSync(join(dir, 'Dockerfile'), 'FROM alpine:3.20\n', 'utf8');
+    const f = /** @type {Finding} */ (structuredClone(finding));
+    applyDockerContext(f, dir);
+    assert.equal(f.assessment?.mode, 'review', 'D01 grade B fires from the preserved message evidence');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C3B F01: clean-outcome language requires a valid zero-exit conclusion', async () => {
+  /** @type {Array<{ label: string; response: { status?: number | null; stdout?: string; signal?: string | null }; status: 'undefined' | 'partially-completed'; clean: boolean }>} */
+  const cases = [
+    { label: 'valid exit 0', response: { status: 0, signal: null, stdout: '[]' }, status: 'undefined', clean: true },
+    { label: 'valid exit 1', response: { status: 1, signal: null, stdout: '[]' }, status: 'partially-completed', clean: false },
+    { label: 'unsupported exit', response: { status: 4, signal: null, stdout: '[]' }, status: 'partially-completed', clean: false },
+    { label: 'missing status', response: { signal: null, stdout: '[]' }, status: 'partially-completed', clean: false },
+    { label: 'malformed status', response: { status: /** @type {any} */ ('bogus'), signal: null, stdout: '[]' }, status: 'partially-completed', clean: false },
+    { label: 'signal termination', response: { status: null, signal: 'SIGKILL', stdout: '[]' }, status: 'partially-completed', clean: false },
+    { label: 'contradictory exit 0 plus signal', response: { status: 0, signal: 'SIGTERM', stdout: '[]' }, status: 'partially-completed', clean: false },
+    { label: 'missing signal', response: { status: 0, stdout: '[]' }, status: 'partially-completed', clean: false },
+    { label: 'malformed signal', response: { status: 0, signal: 'BOGUS', stdout: '[]' }, status: 'partially-completed', clean: false },
+  ];
+  for (const c of cases) {
+    const { result } = await runHadolint({
+      responses: [c.response],
+      targets: ['src'],
+      create: ['src/Dockerfile'],
+    });
+    if (c.status === 'undefined') {
+      assert.equal(result.status, undefined, `${c.label}: no blockers — registry derives the completed status`);
+    } else {
+      assert.equal(result.status, 'partially-completed', `${c.label}: process integrity is a blocker`);
+    }
+    const hasClean = (result.limitations ?? []).some((l) => /clean reported outcome/.test(l));
+    assert.equal(hasClean, c.clean, `${c.label}: clean-outcome language ${c.clean ? 'required' : 'forbidden'}`);
+    if (!c.clean) {
+      assert.ok((result.limitations ?? []).some((l) => /no usable diagnostic payload|invocation outcome|exited 1 with an empty diagnostic array/.test(l)), `${c.label}: the independent limitation remains`);
+    }
+  }
 });
 
 test('C3B: C1 partition invariants hold across a mixed population', () => {
@@ -685,14 +810,62 @@ test('C3B: DL1000 recognized message classes are parser diagnostics', () => {
   assert.equal(analysis.retained.length, 3);
 });
 
-test('C3B: DL1000 with a non-recognized message carries no parser authority', () => {
+test('C3B F02: DL1000 with a non-recognized message has unresolved semantics, never ordinary', () => {
   const analysis = analyzeHadolintOutput(
     stdoutOf([diag('DL1000', 'error', '/repo/Dockerfile', 'something entirely different')]),
     '/repo',
     [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }],
   );
   assert.equal(analysis.parserDiagnostics, 0, 'DL1000 alone does not establish parser failure');
-  assert.equal(analysis.retained.length, 1, 'still an ordinary DL-family diagnostic');
+  assert.equal(analysis.unresolvedSemantics, 1, 'the diagnostic is unresolved, never promoted to ordinary');
+  assert.equal(analysis.retained.length, 1);
+  assert.equal(analysis.retained[0]?.category, 'unresolved');
+});
+
+test('C3B F02: unknown DL/SC identifiers are restricted, never promoted by family prefix', async () => {
+  const { result } = await runHadolint({
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: stdoutOf([
+        diag('DL9999', 'warning', '__ROOT__/src/Dockerfile', 'unknown future DL rule'),
+        diag('SC9999', 'error', '__ROOT__/src/Dockerfile', 'unknown future SC rule'),
+      ]),
+    }],
+    targets: ['src'],
+    create: ['src/Dockerfile'],
+  });
+  assert.equal(result.findings.length, 2, 'retained as restricted advisories');
+  for (const f of result.findings) {
+    assert.equal(f.assessment?.disposition, 'informational', 'restricted authority — never ordinary');
+    assert.equal(f.assessment?.mode, 'none');
+    assert.equal(f.advisory, true);
+  }
+  assert.equal(result.findings[0]?.severity, 'medium', 'F07: mapped severity preserved');
+  assert.equal(result.findings[1]?.severity, 'high', 'F07: mapped severity preserved');
+  assert.equal(result.status, undefined, 'unresolved semantics are not a process blocker');
+  assert.ok((result.limitations ?? []).some((l) => /unrecognized or unresolved semantics/.test(l)));
+});
+
+test('C3B F02: recognized ordinary rules keep established semantics with no pre-attached assessment', async () => {
+  const { result } = await runHadolint({
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: stdoutOf([
+        diag('DL3006', 'warning', '__ROOT__/src/Dockerfile', 'Always tag the version of an image explicitly'),
+        diag('SC2164', 'warning', '__ROOT__/src/Dockerfile', "Use 'cd ... || exit' in case cd fails."),
+      ]),
+    }],
+    targets: ['src'],
+    create: ['src/Dockerfile'],
+  });
+  assert.equal(result.findings.length, 2);
+  for (const f of result.findings) {
+    assert.equal(f.assessment, undefined, 'the shared pipeline assesses ordinary diagnostics');
+    assert.equal(f.advisory, true);
+    assert.ok((f.message ?? '').length > 0, 'F07: the original diagnostic evidence is preserved on the finding');
+  }
 });
 
 test('C3B MT22l: parser diagnostics carry no compatibility or invalid-syntax conclusion', async () => {
@@ -874,6 +1047,37 @@ test('C3B: version declaration requires the exact observed shape under a zero-ex
     probe: { status: 0, stdout: '2.12.0', signal: null },
   });
   assert.equal(wrongShape.result.effectiveIdentity?.version, null, 'only the exact observed shape is accepted');
+});
+
+test('C3B F07: launcher-unavailable and version-unavailable limitations are independent and both disclosed', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-s-hd-id-'));
+  const oldPath = process.env.PATH;
+  try {
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src', 'Dockerfile'), 'FROM alpine:3.20\n', 'utf8');
+    process.env.PATH = ''; // resolveBinary finds no launcher
+    const provider = createHadolintProvider({
+      attemptRunner: async (_c, args, _o) => {
+        if (args[0] === '--version') return {}; // no version evidence
+        return { status: 0, signal: null, stdout: '[]' };
+      },
+    });
+    const ctx = /** @type {RunContext} */ ({
+      repoRoot: root,
+      targets: [join(root, 'src')],
+      stack: {},
+      log: () => {},
+      noteDisabled: () => {},
+      noteNotVerifiable: () => {},
+    });
+    const result = /** @type {HadolintResultRecord} */ (await provider.run(makeConfig(), ctx));
+    const limitations = result.limitations ?? [];
+    assert.ok(limitations.some((l) => /launcher not resolved/.test(l)), 'launcher limitation present');
+    assert.ok(limitations.some((l) => /version declaration unavailable/.test(l)), 'version limitation present independently');
+  } finally {
+    process.env.PATH = oldPath;
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('C3B: semantic context stays unknown for every outcome — never adequate, never inferred from controlled cwd', async () => {
@@ -1091,14 +1295,22 @@ test('REG-024 persistence: COPY --exclude observation stays unresolved — restr
   const root = mkdtempSync(join(tmpdir(), 'vibe-s-ex-'));
   try {
     mkdirSync(join(root, 'src'), { recursive: true });
-    writeFileSync(join(root, 'src', 'Dockerfile'), 'FROM alpine:3.20\nCOPY --exclude=/vendor/ /app/\n', 'utf8');
+    // F06: the documented COPY instruction shape — `--exclude` before the
+    // source operand (COPY --exclude ≥ Dockerfile 1.19). The fixture
+    // represents the documented shape only; no Docker build, frontend
+    // execution or control-effectiveness verification is performed.
+    writeFileSync(
+      join(root, 'src', 'Dockerfile'),
+      '# syntax=docker/dockerfile:1.19\nFROM alpine:3.20\nCOPY --exclude=vendor/ . /app/\n',
+      'utf8',
+    );
     const provider = createHadolintProvider({
       attemptRunner: async (_c, args, _o) => {
         if (args[0] === '--version') return { status: 0, stdout: 'Haskell Dockerfile Linter 2.12.0', signal: null };
         return {
           status: 1,
           signal: null,
-          stdout: JSON.stringify([diag('DL1000', 'error', join(root, 'src', 'Dockerfile'), 'invalid flag: --exclude', 2, 22)]),
+          stdout: JSON.stringify([diag('DL1000', 'error', join(root, 'src', 'Dockerfile'), 'invalid flag: --exclude', 3, 6)]),
         };
       },
     });
@@ -1139,6 +1351,11 @@ test('REG-024 persistence: COPY --exclude observation stays unresolved — restr
     const errors = validate(createValidator(), await loadSchema(REPORT_SCHEMA_V2_PATH), report);
     assert.equal(errors.length, 0, `report validates: ${errors.map((e) => JSON.stringify(e)).join('; ')}`);
     const read = normalizeForConsumers(JSON.parse(JSON.stringify(report)), 2);
+    // F06: the original diagnostic evidence survives schema validation,
+    // serialization and reading unchanged.
+    const persisted = read.findings?.find((f) => f.source?.ruleId === 'DL1000');
+    assert.equal(persisted?.message, 'invalid flag: --exclude', 'persisted original diagnostic evidence');
+    assert.equal(persisted?.assessment?.mode, 'none', 'informational/none assessment survives persistence');
     const { markdown } = renderFixPrompts(read);
     noRewriteAuthority(markdown);
     assert.ok(!markdown.includes('**Fix:**'));
@@ -1147,9 +1364,79 @@ test('REG-024 persistence: COPY --exclude observation stays unresolved — restr
   }
 });
 
-// ---------------------------------------------------------------------------
+// -------------------------------------------------------------------------
 // Legacy compatibility contracts
 // ---------------------------------------------------------------------------
+
+test('C3B F05: mixed-population accounting persists through the production path as disclosures and findings', async () => {
+  // The internal partition object does NOT persist — the production report
+  // contract carries per-category disclosures (limitations) and retained
+  // findings. This test verifies exactly what IS represented after schema
+  // validation, serialization and reading: retained findings, bounded
+  // per-category counts, null eligibility/analysis counts and the status.
+  const root = mkdtempSync(join(tmpdir(), 'vibe-s-f05-'));
+  try {
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src', 'Dockerfile'), 'FROM alpine:3.20\n', 'utf8');
+    const provider = createHadolintProvider({
+      attemptRunner: async (_c, args, _o) => {
+        if (args[0] === '--version') return { status: 0, stdout: 'Haskell Dockerfile Linter 2.12.0', signal: null };
+        return {
+          status: 0,
+          signal: null,
+          stdout: JSON.stringify([
+            diag('DL3006', 'warning', join(root, 'src', 'Dockerfile'), 'tag it'), // retained
+            { code: 'DL3006', level: 'warning', file: join(root, 'src', 'Dockerfile'), line: 0, column: 1, message: 'bad' }, // malformed
+            diag('X1', 'error', join(root, 'src', 'Dockerfile'), 'x'), // unsupported identifier
+            diag('DL3006', 'warning', join(tmpdir(), 'elsewhere', 'Dockerfile'), 'not ours'), // unattributable
+          ]),
+        };
+      },
+    });
+    const ctx = /** @type {RunContext} */ ({
+      repoRoot: root,
+      targets: [join(root, 'src')],
+      stack: {},
+      log: () => {},
+      noteDisabled: () => {},
+      noteNotVerifiable: () => {},
+    });
+    const { findings, executions } = await runProviders([provider], makeConfig(), ctx);
+    assessFindings(findings);
+    for (const f of findings) {
+      assignObservationIdentities(f);
+      assignFindingIdentities(f);
+    }
+    const normalized = executions.map((execution) => normalizeExecution(execution));
+    const report = /** @type {import('../src/types.mjs').Report} */ (/** @type {unknown} */ ({
+      schemaVersion: 2,
+      engine: { name: 'vibe-check', version: '0.1.0', commit: 'test' },
+      generatedAt: '2026-12-17T12:00:00Z',
+      riskScore: { total: 0, max: 350, tier: 'green', riskPercentage: 0 },
+      pillars: [],
+      findings,
+      dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
+      skippedProviders: [],
+      providerExecution: normalized,
+    }));
+    const errors = validate(createValidator(), await loadSchema(REPORT_SCHEMA_V2_PATH), report);
+    assert.equal(errors.length, 0, `report validates: ${errors.map((e) => JSON.stringify(e)).join('; ')}`);
+    const read = normalizeForConsumers(JSON.parse(JSON.stringify(report)), 2);
+    const exec = read.providerExecution?.[0];
+    assert.ok(exec);
+    assert.equal(exec.status, 'partially-completed', 'malformed/unsupported/unattributable entries are blockers');
+    assert.equal(exec.completeness, 'partial', 'malformed/unsupported entries establish a partial returned population');
+    assert.equal(exec.eligibleFiles, null, 'B01 counts stay null through persistence');
+    assert.equal(exec.analyzedFiles, null);
+    assert.equal(read.findings?.filter((f) => f.source?.ruleId === 'DL3006').length, 1, 'only the retained diagnostic persists as a finding');
+    const limitations = exec.limitations ?? [];
+    assert.ok(limitations.some((l) => /1 malformed diagnostic entrie/.test(l)), 'malformed count persists as a disclosure');
+    assert.ok(limitations.some((l) => /1 unsupported diagnostic value/.test(l)), 'unsupported count persists as a disclosure');
+    assert.ok(limitations.some((l) => /1 diagnostic entrie\(s\) could not be attributed/.test(l)), 'unattributable count persists as a disclosure');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('C3B legacy: parseHadolintJson keeps the application-only legacy contract', async () => {
   const { parseHadolintJson } = await import('../src/providers/hadolint.mjs');
