@@ -56,16 +56,29 @@ test('findDockerfiles collects Dockerfile* under targets + root', () => {
   }
 });
 
-test('hadolint provider skips gracefully when the repo has no Dockerfiles', async () => {
+test('hadolint provider reports excluded-by-scope when the repo has no Dockerfiles', async () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-hadolint-'));
   try {
     mkdirSync(join(root, 'src'), { recursive: true });
     writeFileSync(join(root, 'src', 'app.js'), 'export const x = 1;\n');
-    const findings = await hadolintProvider.run(
+    const result = await hadolintProvider.run(
       /** @type {any} */ ({}),
       /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src')], log: () => {} }),
     );
-    assert.deepEqual(findings, []);
+    // C3-B: non-execution returns an explicit status record (REG-006/023) —
+    // never a bare array, never an implied invocation.
+    assert.ok(result !== null && !Array.isArray(result), 'a provider record is returned');
+    const record = /** @type {import('../src/types.mjs').ProviderResult} */ (/** @type {unknown} */ (result));
+    assert.equal(record.status, 'excluded-by-scope');
+    assert.deepEqual(record.findings, []);
+    assert.equal(record.completeness, 'unknown');
+    assert.equal(record.semanticContext, 'unknown');
+    assert.deepEqual(record.counts, {
+      eligibleFiles: null,
+      analyzedFiles: null,
+      skippedFiles: null,
+      executedRules: null,
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

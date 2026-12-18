@@ -10,9 +10,13 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commandAvailable, runCommandCapture } from '../src/proc.mjs';
-import { parseHadolintJson } from '../src/providers/hadolint.mjs';
+import { createHadolintProvider, parseHadolintJson } from '../src/providers/hadolint.mjs';
+import { runProviders } from '../src/providers/registry.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/hadolint/Dockerfile', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url)); // tests/ → repo root
@@ -32,3 +36,56 @@ test('hadolint golden: bad Dockerfile fires DL rules as advisory runtime finding
     assert.equal(f.advisory, true);
   }
 });
+
+test('hadolint golden: REAL production path — provider discovery, invocation and registry status', { skip: skipReason }, async () => {
+  // Real binary through the REAL provider implementation: discovery plan →
+  // invocation (cwd pinned) → admission → registry-derived status. The
+  // fixture emits ordinary quality diagnostics (exit 1, no parser classes)
+  // → completed-with-findings with unknown completeness under D02.
+  const root = mkdtempSync(join(tmpdir(), 'vibe-hd-golden-'));
+  try {
+    writeFileSync(join(root, 'Dockerfile'), readFileSync(FIXTURE, 'utf8'), 'utf8');
+    const provider = createHadolintProvider();
+    const ctx = /** @type {import('../src/types.mjs').RunContext} */ ({
+      repoRoot: root,
+      targets: [root],
+      stack: {},
+      log: () => {},
+      noteDisabled: () => {},
+      noteNotVerifiable: () => {},
+    });
+    const { findings, executions } = await runProviders([provider], makeConfig(), ctx);
+    const codes = findings.map((f) => f.source.ruleId);
+    assert.ok(codes.includes('DL3006'), `expected DL3006, got ${codes.join(', ')}`);
+    assert.ok(codes.includes('DL3008'), `expected DL3008, got ${codes.join(', ')}`);
+    for (const f of findings) {
+      assert.equal(f.advisory, true, 'all hadolint findings stay advisory');
+      assert.equal(f.kind, 'hygiene');
+      assert.equal(f.pillar, 'runtime');
+    }
+    const execution = executions[0];
+    assert.ok(execution);
+    assert.equal(execution.status, 'completed-with-findings', 'exit 1 with ordinary diagnostics completes with findings');
+    assert.equal(execution.completeness, 'unknown', 'complete is unreachable under the flat-array contract');
+    assert.equal(execution.semanticContext, 'unknown');
+    assert.equal(execution.eligibleFiles, null);
+    assert.equal(execution.analyzedFiles, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** Minimal config for the registry harness. */
+function makeConfig() {
+  return /** @type {import('../src/types.mjs').ScanConfig} */ ({
+    version: 1,
+    engine: '>=0.1.0',
+    targets: ['.'],
+    languages: [],
+    enabledRules: [],
+    ruleParams: {},
+    exclude: [],
+    scoring: { weights: { security: 1, runtime: 1, architecture: 1, qa: 1 } },
+    quiz: undefined,
+  });
+}
