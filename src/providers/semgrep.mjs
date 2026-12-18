@@ -90,6 +90,15 @@ const OBSERVED_TOOLING_TYPES = new Set(['Rule parse error', 'SemgrepError']);
 /** Storage bound for the legitimate application-finding message (C3-B precedent). */
 const MESSAGE_MAX_CHARS = 1000;
 
+/**
+ * Representation bounds for finding titles and fix summaries (REV 4 §5.2
+ * "optional bounded strings" — C3-B bounded-representation precedent).
+ * Representation only, NEVER validity: classification always happens on the
+ * original text before any bound.
+ */
+const TITLE_MAX_CHARS = 300;
+const FIX_SUMMARY_MAX_CHARS = 1000;
+
 /** Bounded declared-version token from the output JSON (`version` key). */
 const VERSION_OUTPUT_MAX = 80;
 const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?$/;
@@ -385,7 +394,7 @@ function declaredLanguagesDetailed(file) {
  * change; R-C4-19 uses the injected seam).
  * @param {ScanConfig} config
  * @param {RunContext} ctx
- * @param {{ discoverPeek?: (config: ScanConfig) => SemgrepDiscovery; discoverHygiene?: (config: ScanConfig) => SemgrepDiscovery; discoverVendored?: (config: ScanConfig, ctx: RunContext) => SemgrepDiscovery; inspectTarget?: (abs: string) => { ok: boolean; kind?: 'file' | 'directory'; reason?: string } }} [deps]
+ * @param {{ discoverPeek?: (config: ScanConfig) => SemgrepDiscovery; discoverHygiene?: (config: ScanConfig) => SemgrepDiscovery; discoverVendored?: (config: ScanConfig, ctx: RunContext) => SemgrepDiscovery; inspectTarget?: (abs: string) => { ok: boolean; kind?: 'file' | 'directory'; reason?: string }; materializeTenant?: (columnOrColumns: string | string[], scopedEntities?: string[] | null, dir?: string) => string }} [deps]
  * @returns {SemgrepInvocationPlan}
  */
 export function planSemgrepInvocation(config, ctx, deps = {}) {
@@ -393,6 +402,7 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
   const discoverHygiene = deps.discoverHygiene ?? discoverHygieneRules;
   const discoverVendored = deps.discoverVendored ?? discoverVendoredPhpRules;
   const inspectTarget = deps.inspectTarget ?? defaultInspectTarget;
+  const materializeTenant = deps.materializeTenant ?? materializeTenantRule;
 
   const peek = discoverPeek(config);
   const hygiene = discoverHygiene(config);
@@ -424,6 +434,10 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
   // go-only config language-filters the TS variant out, but the materialized
   // rule carries its own Go variant. SEMANTICS PRESERVED VERBATIM (G02) —
   // only failure RECORDING was added (C4-B §4.1).
+  // F07: on materialization failure the ORIGINAL peek set (INCLUDING the
+  // generic TS variant) is retained — the recorded diagnostic
+  // "generic TS variant retained" is therefore accurate.
+  const originalPeek = plan.discovered.peek;
   const hasTd008 = plan.requestedRules.includes('TD-008');
   if (hasTd008) {
     const withoutGeneric = plan.discovered.peek.filter(
@@ -441,7 +455,7 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
       try {
         plan.discovered.tenant = [
           {
-            abs: materializeTenantRule([explicitColumn], null, process.env.VIBE_CHECK_RULE_DIR),
+            abs: materializeTenant([explicitColumn], null, process.env.VIBE_CHECK_RULE_DIR),
             kind: 'tenant',
             provenance: 'TD-008 explicit tenant column',
           },
@@ -450,7 +464,7 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
         ctx.log(`  TD-008 tenant scope: ${explicitColumn} (from config)`);
       } catch {
         plan.failed.push({ target: 'TD-008 tenant rule materialization', reason: 'materialization failed — generic TS variant retained' });
-        plan.discovered.peek = withoutGeneric;
+        plan.discovered.peek = originalPeek;
         ctx.log('  TD-008: tenant rule materialization failed — generic TS variant retained');
       }
     } else if (discovery?.descriptor) {
@@ -474,7 +488,7 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
         try {
           plan.discovered.tenant = [
             {
-              abs: materializeTenantRule(descriptor.scopeColumns, descriptor.scopedEntities, process.env.VIBE_CHECK_RULE_DIR),
+              abs: materializeTenant(descriptor.scopeColumns, descriptor.scopedEntities, process.env.VIBE_CHECK_RULE_DIR),
               kind: 'tenant',
               provenance: `TD-008 auto-detected (${descriptor.tenantEntity})`,
             },
@@ -485,7 +499,7 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
           );
         } catch {
           plan.failed.push({ target: 'TD-008 tenant rule materialization', reason: 'materialization failed — generic TS variant retained' });
-          plan.discovered.peek = withoutGeneric;
+          plan.discovered.peek = originalPeek;
           ctx.log('  TD-008: tenant rule materialization failed — generic TS variant retained');
         }
       }
@@ -700,6 +714,8 @@ export function createSemgrepProvider(deps = {}) {
       const findings = [];
       let policyExcluded = 0;
       let retainedRestricted = 0;
+      let titlesBounded = 0;
+      let fixSummariesBounded = 0;
       for (const item of analysis.admitted) {
         if (isIgnoredDir(item.file) || isVendoredPath(item.file)) {
           policyExcluded += 1;
@@ -711,6 +727,16 @@ export function createSemgrepProvider(deps = {}) {
           continue;
         }
         let finding = authorizedToFinding(item);
+        // F06: representation bounds (REV 4 §5.2 "bounded strings") — applied
+        // AFTER classification; disclosed, never silently trimmed.
+        if (finding.title.length > TITLE_MAX_CHARS) {
+          finding.title = finding.title.slice(0, TITLE_MAX_CHARS);
+          titlesBounded += 1;
+        }
+        if (finding.fixSummary !== null && finding.fixSummary.length > FIX_SUMMARY_MAX_CHARS) {
+          finding.fixSummary = finding.fixSummary.slice(0, FIX_SUMMARY_MAX_CHARS);
+          fixSummariesBounded += 1;
+        }
         // A3 (existing semantics): TD-016 findings from ANY provider go
         // through the shared secret classifier so they agree on what is a
         // real secret. Deliberate A3 drops are policy exclusions.
@@ -833,6 +859,12 @@ export function createSemgrepProvider(deps = {}) {
         }
         if (policyExcluded > 0) {
           limitations.push(`semgrep ${policyExcluded} attributed result entrie(s) excluded by deliberate policy (ignored dirs, vendored paths, A3 secret classification)`);
+        }
+        if (titlesBounded > 0) {
+          limitations.push(`semgrep ${titlesBounded} finding title(s) bounded to ${TITLE_MAX_CHARS} chars for safe representation`);
+        }
+        if (fixSummariesBounded > 0) {
+          limitations.push(`semgrep ${fixSummariesBounded} fix summary(ies) bounded to ${FIX_SUMMARY_MAX_CHARS} chars for safe representation`);
         }
         if (analysis.scannedPaths !== null) {
           limitations.push(`semgrep reported ${analysis.scannedPaths} scanned path(s) — this does not establish successful per-file analysis`);
@@ -1092,10 +1124,7 @@ export function analyzeSemgrepOutput(stdout, repoRoot, plan, options = {}) {
       }
 
       const checkId = normalizeCheckId(d.check_id);
-      const metadataRaw = extra.metadata;
-      const metadataOk = metadataRaw !== null && typeof metadataRaw === 'object' && !Array.isArray(metadataRaw);
-      const metadata = metadataOk ? /** @type {Record<string, unknown>} */ (metadataRaw) : {};
-      const classified = classifyEntry(metadata, extra, checkId, knownTeardowns, legacyAdmission);
+      const classified = classifyEntry(extra.metadata, extra, checkId, knownTeardowns, legacyAdmission);
       analysis.admitted.push({
         file,
         line: /** @type {number} */ (lineRaw),
@@ -1158,16 +1187,25 @@ export function analyzeSemgrepOutput(stdout, repoRoot, plan, options = {}) {
 /**
  * Relational admission (C4-B §5.2) — mutually exclusive populations assigned
  * ONCE at admission. Legacy mode preserves the historical mapping verbatim.
- * @param {Record<string, unknown>} metadata
+ * @param {unknown} metadataRaw
  * @param {Record<string, unknown>} extra
  * @param {string} checkId
  * @param {ReadonlySet<string>} knownTeardowns
  * @param {boolean} legacy
  * @returns {{ classification: 'teardown' | 'hygiene' | 'vendored' | 'restricted'; severity: Severity; severityFallback: boolean; pillar: Pillar; teardownId: string | null; ruleId: string; title: string | null; fixSummary: string | null; advisory: boolean }}
  */
-function classifyEntry(metadata, extra, checkId, knownTeardowns, legacy) {
-  const peekRaw = 'peek' in metadata ? metadata.peek : undefined;
-  const hasPeek = peekRaw !== null && peekRaw !== undefined && typeof peekRaw === 'object' && !Array.isArray(peekRaw);
+function classifyEntry(metadataRaw, extra, checkId, knownTeardowns, legacy) {
+  // F01/F02: the RAW metadata state decides the family. `peek` ABSENT → the
+  // external/vendored family. `peek` (or metadata itself) PRESENT but not an
+  // object → restricted-unsupported (wrong field type — NEVER the vendored
+  // family, which carries the promotion path).
+  const metadataIsObject =
+    metadataRaw !== null && metadataRaw !== undefined && typeof metadataRaw === 'object' && !Array.isArray(metadataRaw);
+  const metadataPresentInvalid = metadataRaw !== undefined && metadataRaw !== null && !metadataIsObject;
+  const metadata = metadataIsObject ? /** @type {Record<string, unknown>} */ (metadataRaw) : {};
+  const peekPresent = metadataIsObject && 'peek' in metadata;
+  const peekRaw = peekPresent ? metadata.peek : undefined;
+  const hasPeek = peekPresent && peekRaw !== null && typeof peekRaw === 'object' && !Array.isArray(peekRaw);
   const peek = hasPeek ? /** @type {Record<string, unknown>} */ (peekRaw) : {};
   const extSeverity =
     typeof extra.severity === 'string' && SEMGREP_SEVERITY[extra.severity] !== undefined
@@ -1208,9 +1246,9 @@ function classifyEntry(metadata, extra, checkId, knownTeardowns, legacy) {
     (!('title' in peek) || typeof peek.title === 'string') &&
     (!('fixSummary' in peek) || typeof peek.fixSummary === 'string');
 
-  // External/vendored rules (no `metadata.peek`) default to hygiene
-  // advisories; taint-proven promotion applies only after admission.
-  if (!hasPeek) {
+  // External/vendored family: the `peek` key is ABSENT (F01/F02). Present-but-
+  // invalid peek/metadata is NEVER this family (it carries the promotion path).
+  if (!peekPresent && !metadataPresentInvalid) {
     return {
       classification: 'vendored',
       severity: extSeverity ?? 'low',
@@ -1251,9 +1289,10 @@ function classifyEntry(metadata, extra, checkId, knownTeardowns, legacy) {
       advisory: peek.advisory === true,
     };
   }
-  // peek present but outside the supported relational families
-  // (contradictions, unknown teardown ids, out-of-domain values, wrong field
-  // types) → restricted-unsupported (C4-B §5.9).
+  // peek (or metadata itself) present but outside the supported relational
+  // families — contradictions, unknown teardown ids, out-of-domain values,
+  // wrong field types (incl. non-object peek/metadata) → restricted
+  // (C4-B §5.9; F01/F02).
   return {
     classification: 'restricted',
     severity: extSeverity ?? 'low',

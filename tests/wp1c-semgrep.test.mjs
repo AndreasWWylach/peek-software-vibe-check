@@ -341,6 +341,9 @@ test('R-C4-01b: exit 2 with valid results + EMPTY errors → partially-completed
   assert.equal(result.status, 'partially-completed', 'exit 2 never completes regardless of errors content');
   assert.equal(result.findings.length, 1);
   assert.ok((result.limitations ?? []).some((l) => /exited 2/.test(l)));
+  // S01: exit 2 alone establishes EXECUTION incompleteness (status), not
+  // POPULATION incompleteness (completeness) — consistent with §5.6/§5.8.
+  assert.equal(result.completeness, 'unknown');
 });
 
 test('R-C4-01 negative control: exit 0 + valid results + empty errors + no blockers → completed-with-findings, unknown completeness', async () => {
@@ -635,10 +638,15 @@ test('R-C4-17: peek contradictions → restricted-unsupported, never teardown au
     teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: { peek: { teardownId: 'TD-999', pillar: 'security', severity: 'critical' } } } }),
     teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: { peek: { teardownId: 'TD-042', pillar: 'security', severity: 'banana' } } } }),
     teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: { peek: { teardownId: 'TD-042', pillar: 'not-a-pillar', severity: 'critical' } } } }),
+    // F01/F02: present-but-non-object peek / metadata is a wrong field type —
+    // never the external/vendored family (the promotion path).
+    teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: { peek: 'garbage' } } }),
+    teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: { peek: 42 } } }),
+    teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: 'garbage' } }),
   ];
   const stdout = doc(cases, []);
   const analysis = analyzeSemgrepOutput(stdout, '/repo', null, { knownTeardowns: new Set(['TD-042']) });
-  assert.equal(analysis.admitted.length, 4);
+  assert.equal(analysis.admitted.length, 7);
   assert.ok(analysis.admitted.every((item) => item.classification === 'restricted'));
   assert.ok(analysis.admitted.every((item) => item.teardownId === null));
 });
@@ -1206,4 +1214,178 @@ test('identity: declared version bounded; unknown otherwise', () => {
   assert.equal(good.declaredVersion, '1.189.0');
   const bad = analyzeSemgrepOutput(JSON.stringify({ version: '1.189.0 && rm -rf /', results: [], errors: [] }), '/repo', null);
   assert.equal(bad.declaredVersion, null);
+});
+
+// ---------------------------------------------------------------------------
+// Closure-package regressions: F01/F02, F04, F05, F06, S01, F07
+// ---------------------------------------------------------------------------
+
+test('F01/F02: present-but-non-object peek metadata never reaches the vendored promotion path', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-s-f01-'));
+  try {
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src', 'cmd.ts'), 'x\n', 'utf8');
+    const vendoredFile = '/tmp/fake/rules/vendored/php/lang/security/injection/tainted-exec.yaml';
+    const entry = {
+      check_id: 'tmp.fake.rules.vendored.php.lang.security.injection.tainted-exec',
+      path: '__ROOT__/src/cmd.ts',
+      start: { line: 3, col: 1 },
+      extra: { severity: 'ERROR', message: 'm', metadata: { peek: 'garbage' } },
+    };
+    const provider = createSemgrepProvider({
+      available: () => true,
+      attemptRunner: async () => ({ status: 0, signal: null, stdout: doc([entry], []).replaceAll('__ROOT__', root) }),
+      planDeps: {
+        discoverPeek: EMPTY_DISCOVERY,
+        discoverHygiene: EMPTY_DISCOVERY,
+        discoverVendored: () => ({ files: [vendoredFile], failures: [], languageFallbacks: 0 }),
+      },
+    });
+    const ctx = makeCtx(root);
+    const config = makeConfig({ enabledRules: ['TD-042'], languages: ['php'] });
+    const { findings, executions } = await runProviders([provider], config, ctx);
+    assert.equal(findings.length, 1, 'retained as restricted');
+    assert.equal(findings[0].teardownId, null, 'never promoted');
+    assert.equal(findings[0].advisory, true);
+    const { codeFindings, scores, serialized, markdown } = await productionChain(findings, executions);
+    assert.equal(codeFindings.length, 0);
+    assert.equal(scores.total, 0);
+    assert.ok(!serialized.includes('TD-042'), 'no teardown authority in the persisted report');
+    assert.ok(!markdown.includes('**Fix:**'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('F04: status/completeness consistency — partial completeness never coexists with a completed declaration', async () => {
+  const scenarios = [
+    { name: 'exit2+errors', stdout: doc([teardownRes()], [errEntry('Rule parse error')]), status: 2 },
+    { name: 'exit2+empty-errors', stdout: doc([teardownRes()], []), status: 2 },
+    { name: 'clean', stdout: doc([teardownRes()], []), status: 0 },
+    {
+      name: 'restricted',
+      stdout: doc([teardownRes({ extra: { severity: 'ERROR', message: 'm', metadata: { peek: { teardownId: 'TD-999', pillar: 'security', severity: 'critical' } } } })], []),
+      status: 0,
+    },
+    { name: 'not-json', stdout: 'garbage{', status: 0 },
+    { name: 'results-missing', stdout: JSON.stringify({ version: '1.189.0', errors: [] }), status: 0 },
+  ];
+  for (const scenario of scenarios) {
+    const { result } = await runSemgrep({
+      enabledRules: ['TD-042'],
+      planDeps: { discoverPeek: fakePeekDiscovery('/tmp/fake/rules.yaml'), discoverHygiene: EMPTY_DISCOVERY, discoverVendored: EMPTY_DISCOVERY },
+      responses: [{ status: scenario.status, signal: null, stdout: scenario.stdout }],
+    });
+    assert.ok(
+      result.status === 'partially-completed' || result.completeness !== 'partial',
+      `${scenario.name}: partial completeness never coexists with a completed declaration`,
+    );
+  }
+});
+
+test('F05: optional end/offset are never read, never persisted and never gate admission', async () => {
+  const weirdEnd = teardownRes({ end: 'not-an-object', start: { line: 3, col: 1, offset: 7 } });
+  const validEnd = teardownRes({ end: { line: 4, col: 9, offset: 999 }, start: { line: 3, col: 1, offset: 7 } });
+  const { findings, executions } = await runChainCustom({ stdout: doc([weirdEnd, validEnd], []) });
+  assert.equal(findings.length, 2, 'end/offset shapes never gate admission — start coordinates alone admit');
+  assert.ok(findings.every((f) => f.line === 3 && f.column === 1));
+  assert.ok(!JSON.stringify(findings).includes('"end"'), 'end never persisted');
+  assert.ok(!JSON.stringify(findings).includes('"offset"'), 'offset never persisted');
+  const { serialized } = await productionChain(findings, executions);
+  assert.ok(!serialized.includes('"end"'), 'end absent from the serialized report');
+  assert.ok(!serialized.includes('"offset"'), 'offset absent from the serialized report');
+});
+
+test('F06: title and fixSummary representation bounds are enforced and disclosed', async () => {
+  const longTitle = 'T'.repeat(500);
+  const longFix = 'F'.repeat(1500);
+  const tailMarker = `${MARKER}-TAIL`;
+  const entry = teardownRes({
+    extra: {
+      severity: 'ERROR',
+      message: 'm',
+      metadata: {
+        peek: {
+          teardownId: 'TD-042',
+          pillar: 'security',
+          severity: 'critical',
+          title: `${longTitle}${tailMarker}`,
+          fixSummary: `${longFix}${tailMarker}`,
+        },
+      },
+    },
+  });
+  const { result } = await runSemgrep({
+    enabledRules: ['TD-042'],
+    planDeps: { discoverPeek: fakePeekDiscovery('/tmp/fake/rules.yaml'), discoverHygiene: EMPTY_DISCOVERY, discoverVendored: EMPTY_DISCOVERY },
+    responses: [{ status: 0, signal: null, stdout: doc([entry], []) }],
+  });
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0].title.length, 300, 'title bounded to 300');
+  assert.equal(result.findings[0].fixSummary?.length, 1000, 'fixSummary bounded to 1000');
+  assert.ok(!result.findings[0].title.includes(tailMarker), 'content beyond the bound is never persisted');
+  assert.ok(!result.findings[0].fixSummary?.includes(tailMarker));
+  const limitations = result.limitations ?? [];
+  assert.ok(limitations.some((l) => /finding title\(s\) bounded to 300/.test(l)), 'title bound disclosed');
+  assert.ok(limitations.some((l) => /fix summary\(ies\) bounded to 1000/.test(l)), 'fix-summary bound disclosed');
+});
+
+test('F07: TD-008 materialization failure retains the generic TS variant (diagnostic now accurate)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-s-f07-'));
+  try {
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src', 'app.ts'), 'x\n', 'utf8');
+    const config = makeConfig({ enabledRules: ['TD-008'], languages: ['typescript'], ruleParams: { tenantColumn: 'organizationId' } });
+    const plan = planSemgrepInvocation(config, makeCtx(root), {
+      materializeTenant: () => {
+        throw new Error('materialization failure (injected)');
+      },
+    });
+    assert.ok(
+      plan.failed.some((f) => /materialization failed — generic TS variant retained/.test(f.reason)),
+      'failure recorded with the retained-variant diagnostic',
+    );
+    assert.ok(
+      plan.discovered.peek.some((file) => file.abs.endsWith(join('TD-008', 'typescript.yaml'))),
+      'the generic TS variant is actually retained (F07)',
+    );
+    assert.equal(plan.discovered.tenant.length, 0, 'no materialized tenant rule');
+    assert.ok(
+      plan.configFiles.some((file) => file.abs.endsWith(join('TD-008', 'typescript.yaml'))),
+      'the generic variant is submitted',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('F07 provider: materialization failure with usable configs → partially-completed, generic variant submitted', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-s-f07p-'));
+  try {
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src', 'app.ts'), 'x\n', 'utf8');
+    /** @type {string[][]} */
+    const submitted = [];
+    const provider = createSemgrepProvider({
+      available: () => true,
+      attemptRunner: async (_c, args) => {
+        submitted.push([...args]);
+        return { status: 0, signal: null, stdout: doc([], []) };
+      },
+      planDeps: {
+        materializeTenant: () => {
+          throw new Error('materialization failure (injected)');
+        },
+      },
+    });
+    const ctx = makeCtx(root);
+    const config = makeConfig({ enabledRules: ['TD-008'], languages: ['typescript'], ruleParams: { tenantColumn: 'organizationId' } });
+    const result = /** @type {SemgrepResultRecord} */ (/** @type {unknown} */ (await provider.run(config, ctx)));
+    assert.equal(submitted.length, 1, 'invocation proceeds with the generic variant');
+    assert.ok(submitted[0].some((arg) => arg.endsWith(join('TD-008', 'typescript.yaml'))), 'generic TS variant in the invocation args');
+    assert.equal(result.status, 'partially-completed', 'recorded materialization failure is a blocker');
+    assert.ok((result.limitations ?? []).some((l) => /rule-discovery\/preparation failure/.test(l)));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
