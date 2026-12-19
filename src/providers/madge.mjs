@@ -287,6 +287,7 @@ export function createMadgeProvider(deps = {}) {
       let malformedTotal = 0;
       let unattributableTotal = 0;
       let outOfScopeTotal = 0;
+      let cleanTargets = 0;
       let partitionsReconciled = true;
 
       // B1-D03: per-target invocation strategy preserved; a failed target
@@ -318,6 +319,11 @@ export function createMadgeProvider(deps = {}) {
         malformedTotal += analysis.malformed;
         unattributableTotal += analysis.unattributable;
         outOfScopeTotal += analysis.outOfScope;
+        // MC01: a genuinely clean `[]` target outcome is usable analysis
+        // evidence (an established clean completion for that target).
+        if (analysis.entries === 0 && analysis.malformed === 0 && analysis.unattributable === 0 && analysis.outOfScope === 0) {
+          cleanTargets += 1;
+        }
         for (const cycle of analysis.retained) {
           cycles.add(cycle.files.slice().sort().join(' → '));
         }
@@ -359,13 +365,16 @@ export function createMadgeProvider(deps = {}) {
       const fact = await lookupTeardown(TEARDOWN_ID);
       const findings = [...cycles].sort().map((signature) => toFinding(signature, fact));
 
-      // B1-R04: ALL target invocations unsuccessful = a failed run — never
-      // partial completion. Mixed outcomes keep the successful targets'
-      // evidence and declare partial completion.
-      const allFailed = targetFailures.length === existing.length;
+      // B1-R04/MC01: partial completion requires USABLE analysis evidence
+      // (retained cycles OR a genuinely clean target outcome). ALL target
+      // invocations unsuccessful implies zero consumption ⇒ zero usable
+      // evidence ⇒ failed — covered by the same decision, no separate
+      // all-failed guard needed (MT59 retired: subsumed by MC01).
+      const usableEvidence = findings.length > 0 || cleanTargets > 0;
       return {
         findings,
-        status: allFailed ? 'failed' : blockers.length > 0 ? 'partially-completed' : undefined,
+        status: blockers.length > 0 ? (usableEvidence ? 'partially-completed' : 'failed') : undefined,
+        reason: blockers.length > 0 && !usableEvidence ? `madge produced no usable analysis evidence: ${blockers[0]}` : undefined,
         limitations: [...new Set(limitations)],
         completeness: 'unknown',
         semanticContext: 'unknown',

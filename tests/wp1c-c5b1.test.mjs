@@ -149,7 +149,7 @@ test('B1 bandit: clean exit 0 with empty results is completed-without-findings',
   assert.equal(result.findings?.length, 0);
 });
 
-test('B1 bandit MT42: exit 0 with in-band errors is NEVER an unqualified clean outcome', async () => {
+test('B1 bandit MT42: exit 0 with in-band errors and NOTHING retained is a FAILED run (MC01)', async () => {
   const { result } = await runBandit({
     languages: ['python'],
     probe: { status: 0, stdout: 'bandit 1.9.4\n', signal: null },
@@ -160,8 +160,10 @@ test('B1 bandit MT42: exit 0 with in-band errors is NEVER an unqualified clean o
       stdout: banditDoc([], [{ filename: '/gone/x', reason: 'No such file or directory' }]),
     }],
   });
-  assert.equal(result.status, 'partially-completed', 'in-band errors are blockers (B1-D02)');
+  assert.equal(result.status, 'failed', 'tooling failures without usable analysis evidence never establish partial completion (MC01)');
+  assert.equal(result.findings?.length, 0);
   assert.ok((result.limitations ?? []).some((l) => /1 in-band target error/.test(l)));
+  assert.match(result.reason ?? '', /no usable analysis evidence/);
 });
 
 test('B1 bandit: mixed findings + in-band errors — findings retained, partially-completed', async () => {
@@ -250,7 +252,7 @@ test('B1 bandit MT52 (R03): a non-array errors container is malformed tooling ev
     create: ['src/a.py'],
     responses: [{ status: 0, signal: null, stdout: JSON.stringify({ errors: 'oops', generated_at: 'x', metrics: {}, results: [] }) }],
   });
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed', 'malformed tooling evidence with nothing retained never establishes partial completion (MC01)');
   assert.ok((result.limitations ?? []).some((l) => /errors population is not a JSON array/.test(l)));
 });
 
@@ -343,7 +345,7 @@ test('B1 bandit MT43: structurally invalid results are malformed — valid sibli
   assert.ok((result.limitations ?? []).some((l) => /2 malformed result entrie/.test(l)));
 });
 
-test('B1 bandit: out-of-repository paths are unattributable and excluded', async () => {
+test('B1 bandit: out-of-repository paths are unattributable and excluded — nothing usable → FAILED (MC01)', async () => {
   const { result } = await runBandit({
     languages: ['python'],
     probe: { status: 0, stdout: 'bandit 1.9.4\n', signal: null },
@@ -355,7 +357,7 @@ test('B1 bandit: out-of-repository paths are unattributable and excluded', async
     }],
   });
   assert.equal(result.findings?.length, 0);
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed');
   assert.ok((result.limitations ?? []).some((l) => /could not be attributed/.test(l)));
 });
 
@@ -483,7 +485,7 @@ test('B1 gosec: structurally invalid issues are malformed; valid siblings surviv
   assert.ok((result.limitations ?? []).some((l) => /2 malformed issue entrie/.test(l)));
 });
 
-test('B1 gosec: out-of-repository paths are unattributable (B1-F01)', async () => {
+test('B1 gosec: out-of-repository paths are unattributable (B1-F01) — nothing usable → FAILED (MC01)', async () => {
   const { result } = await runGosec({
     languages: ['go'],
     probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
@@ -496,7 +498,7 @@ test('B1 gosec: out-of-repository paths are unattributable (B1-F01)', async () =
     }],
   });
   assert.equal(result.findings?.length, 0);
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed');
   assert.ok((result.limitations ?? []).some((l) => /could not be attributed/.test(l)));
 });
 
@@ -563,7 +565,7 @@ test('B1 gosec (R02/B1-F01): no root go.mod (go.sum-only prerequisite) → membe
     }],
   });
   assert.equal(result.findings?.length, 0, 'membership uncertainty is never equated to containment (B1-F01)');
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed', 'nothing usable retained — never partial completion (MC01)');
   assert.ok((result.limitations ?? []).some((l) => /unestablished package-scope membership/.test(l)));
 });
 
@@ -575,7 +577,7 @@ test('B1 gosec MT56 (R03): a non-object Golang errors container is malformed too
     createContent: { 'go.mod': 'module m\n\ngo 1.18\n' },
     responses: [{ status: 0, signal: null, stdout: JSON.stringify({ 'Golang errors': 'oops', Issues: [], Stats: { files: 1, lines: 5, nosec: 0, found: 0 }, GosecVersion: '2.30.0' }) }],
   });
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed', 'nothing usable retained — never partial completion (MC01)');
   assert.ok((result.limitations ?? []).some((l) => /Golang errors population is not a JSON object/.test(l)));
 });
 
@@ -587,7 +589,7 @@ test('B1 gosec MT56b (R03): non-array members of the Golang errors container are
     createContent: { 'go.mod': 'module m\n\ngo 1.18\n' },
     responses: [{ status: 0, signal: null, stdout: JSON.stringify({ 'Golang errors': { x: 'not-an-array' }, Issues: [], Stats: { files: 1, lines: 5, nosec: 0, found: 0 }, GosecVersion: '2.30.0' }) }],
   });
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed', 'nothing usable retained — never partial completion (MC01)');
   assert.ok((result.limitations ?? []).some((l) => /1 malformed Golang error entrie/.test(l)));
   assert.ok(!(result.limitations ?? []).some((l) => /1 Golang type error/.test(l)), 'malformed members are never measured type errors');
 });
@@ -640,6 +642,32 @@ test('B1 gosec (R06): message-bound disclosure corresponds to ACTUAL truncation'
   });
   assert.equal(result.findings?.[0]?.message?.length, 1000, 'advisory message actually bounded');
   assert.ok((result.limitations ?? []).some((l) => /message\(s\) bounded to 1000/.test(l)));
+});
+
+test('B1 bandit (MC02): an absent or malformed errors container leaves independent results accounting intact', async () => {
+  // Direct analysis-level fixtures: the errors stream is represented as
+  // not-applicable (RC-2), NEVER as a measured-zero stream — and the results
+  // population reconciles on its own (MC02).
+  const root = mkdtempSync(join(tmpdir(), 'vibe-c5b1-mc02-'));
+  try {
+    const pyDir = join(root, 'src');
+    mkdirSync(pyDir, { recursive: true });
+    const submitted = [pyDir];
+    const good = { test_id: 'B105', issue_severity: 'HIGH', issue_text: 'pwd', filename: join(pyDir, 'a.py'), line_number: 1, issue_confidence: 'HIGH' };
+
+    const absent = analyzeBanditOutput(JSON.stringify({ generated_at: 'x', metrics: {}, results: [good] }), root, submitted);
+    assert.equal(absent.output, 'valid-object');
+    assert.equal(absent.errorsState, 'absent');
+    assert.equal(absent.partitionReconciled, true, 'results reconcile independently when errors are absent');
+    assert.equal(absent.retained.length, 1);
+
+    const malformed = analyzeBanditOutput(JSON.stringify({ errors: 'oops', generated_at: 'x', metrics: {}, results: [good] }), root, submitted);
+    assert.equal(malformed.errorsState, 'malformed-container');
+    assert.equal(malformed.partitionReconciled, true, 'results reconcile independently when the errors container is malformed');
+    assert.equal(malformed.retained.length, 1, 'valid application results preserved');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -718,7 +746,7 @@ test('B1 madge MT58 (R02/B1-F01): absolute cycle entries violate the target-rela
     responses: [{ status: 1, signal: null, stdout: JSON.stringify([['__ROOT__/src/a.js', '__ROOT__/src/b.js']]) }],
   });
   assert.equal(result.findings?.length, 0, 'containment alone never admits absolute entries');
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed', 'nothing usable retained — never partial completion (MC01)');
   assert.ok((result.limitations ?? []).some((l) => /absolute entries outside the target-relative/.test(l)));
 });
 
@@ -787,7 +815,7 @@ test('B1 madge: ignored/vendored cycles are deliberate policy exclusions', async
   assert.equal(result.status, undefined, 'policy exclusion is not a failure');
 });
 
-test('B1 madge: out-of-repository re-anchored paths are unattributable', async () => {
+test('B1 madge: out-of-repository re-anchored paths are unattributable — nothing usable → FAILED (MC01)', async () => {
   const { result } = await runMadge({
     languages: ['typescript'],
     probe: { status: 0, stdout: '8.0.0\n', signal: null },
@@ -795,7 +823,23 @@ test('B1 madge: out-of-repository re-anchored paths are unattributable', async (
     responses: [{ status: 1, signal: null, stdout: JSON.stringify([['../../outside/a.js', '../../outside/b.js']]) }],
   });
   assert.equal(result.findings?.length, 0);
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed');
+});
+
+test('B1 madge (MC01): a genuinely clean target outcome is usable analysis evidence — mixed clean + failed stays partially-completed', async () => {
+  const { result } = await runMadge({
+    languages: ['typescript'],
+    probe: { status: 0, stdout: '8.0.0\n', signal: null },
+    targets: ['app', 'web'],
+    create: ['app/index.js', 'web/index.js'],
+    responses: [
+      { status: 0, signal: null, stdout: '[]' },
+      { status: 1, signal: null, stdout: '✖ Error: ENOENT' },
+    ],
+  });
+  assert.equal(result.status, 'partially-completed', 'clean success + failed sibling = partial, never failed');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /1 target invocation\(s\) failed/.test(l)));
 });
 
 test('B1 madge: all configured targets missing → typed non-execution — a FAILED run', async () => {

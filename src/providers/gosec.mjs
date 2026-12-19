@@ -37,13 +37,15 @@
  *   EVIDENCE ADMISSION (B1-R01): an incompatible process outcome admits NO
  *   payload — findings are never constructed from retained entries when the
  *   process outcome is outside the accepted contract.
- * - Attribution (B1-F01): repository containment is only the first gate;
- *   PACKAGE-SCOPE MEMBERSHIP is established against the actual supported
- *   boundary — the nearest enclosing go.mod must be the root module's.
- *   Nested-module files are out-of-scope; when no root go.mod exists
- *   (go.sum-only prerequisite) membership is explicitly UNESTABLISHED and
- *   the issue is excluded with that disclosure. No package discovery
- *   subprocesses, no dependency retrieval, no scope expansion.
+ * - Attribution (B1-F01/MC03): repository containment is only the first gate;
+ *   ROOT-MODULE BOUNDARY MEMBERSHIP is established as bounded static evidence
+ *   (the nearest enclosing go.mod must be the root module's). Nested-module
+ *   files are out-of-scope; when no root go.mod exists (go.sum-only
+ *   prerequisite) membership is explicitly UNESTABLISHED and the issue is
+ *   excluded with that disclosure. The analyzer's ACTUAL runtime package
+ *   membership under `./...` is NOT independently verified — boundary
+ *   membership is static evidence, not a membership proof. No package
+ *   discovery subprocesses, no dependency retrieval, no scope expansion.
  * - The `Golang errors` container state is preserved exactly (B1-R03):
  *   absent = uncertainty (never a measured zero), non-object = malformed
  *   tooling evidence (blocker), non-array members = malformed members
@@ -292,9 +294,11 @@ export function analyzeGosecOutput(stdout, repoRoot) {
       continue;
     }
 
-    // B1-F01: package-scope membership against the actual supported
-    // boundary — the nearest enclosing go.mod must be the root module's.
-    // No subprocess discovery; bounded filesystem lookups only.
+    // B1-F01/MC03: boundary membership is bounded STATIC module-boundary
+    // evidence — the nearest enclosing go.mod must be the root module's.
+    // It does NOT establish the analyzer's actual runtime package
+    // membership under `./...` (which remains unverified). No subprocess
+    // discovery; bounded filesystem lookups only.
     const rootHasGoMod = existsSync(join(root, 'go.mod'));
     if (!rootHasGoMod) {
       // go.sum-only prerequisite: membership cannot be established —
@@ -563,18 +567,22 @@ export function createGosecProvider(deps = {}) {
         limitations.push(`gosec ${analysis.messagesBounded} finding message(s) bounded to ${REPRESENTATION_BOUNDS.message} chars for safe storage`);
       }
       limitations.push('gosec package scope is a root-level module (./...); nested modules are not analyzed (documented limitation)');
+      limitations.push('gosec membership is bounded static module-boundary evidence (nearest go.mod) — the analyzer\'s actual runtime package membership is not independently verified (MC03)');
       if (analysis.analyzedFiles !== null) {
         limitations.push(`gosec declared ${analysis.analyzedFiles} analyzed file(s) — analyzer-declared, never eligible-file coverage or complete-analysis evidence`);
       }
       limitations.push(...identityLimitations());
 
       const findings = analysis.retained.map((item) => toFinding(item, ctx.repoRoot));
-      // B1-R04: a declared tooling failure with NOTHING retained is a failed
-      // analysis — partial completion requires retainable analysis evidence.
-      const hardFailure = analysis.golangErrors > 0 && findings.length === 0;
+      // MC01: partial completion requires USABLE analysis evidence — tooling
+      // failures with nothing retained are a FAILED run; zero retained
+      // findings alone never implies failure (a clean zero-findings run stays
+      // a normal completed-without-findings outcome).
+      const usableEvidence = findings.length > 0;
       return {
         findings: await enrichTeardowns(findings),
-        status: hardFailure ? 'failed' : blockers.length > 0 ? 'partially-completed' : undefined,
+        status: blockers.length > 0 ? (usableEvidence ? 'partially-completed' : 'failed') : undefined,
+        reason: blockers.length > 0 && !usableEvidence ? `gosec produced no usable analysis evidence: ${blockers[0]}` : undefined,
         limitations: [...new Set(limitations)],
         completeness: 'unknown',
         semanticContext: 'unknown',

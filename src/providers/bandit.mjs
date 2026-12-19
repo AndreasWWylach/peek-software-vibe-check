@@ -307,6 +307,9 @@ export function analyzeBanditOutput(stdout, repoRoot, submitted = []) {
   // and in-band errors are separate, measurable populations. Exclusions
   // (attribution, membership, ignore policy) are part of the retained/excluded
   // partition — a failed reconciliation is never silent (B1-R05).
+  // MC02: the errors stream participates in reconciliation ONLY when it is
+  // actually enumerable — an absent or malformed container is represented as
+  // not-applicable, never as a measured-zero stream.
   const validApplication = analysis.retained.length + analysis.unattributable + analysis.outOfScope + analysis.excludedByPolicy;
   const resultsStream = {
     admission: { raw: analysis.entries, validApplication, tooling: 0, malformed: analysis.malformed },
@@ -316,10 +319,12 @@ export function analyzeBanditOutput(stdout, repoRoot, submitted = []) {
       excluded: analysis.unattributable + analysis.outOfScope + analysis.excludedByPolicy,
     },
   };
-  const errorsStream = {
-    admission: { raw: analysis.errorsEntries, validApplication: 0, tooling: analysis.errorsValid, malformed: analysis.errorsMalformed },
-    retention: { validApplication: 0, retained: 0, excluded: 0 },
-  };
+  const errorsStream = analysis.errorsState === 'enumerated'
+    ? {
+        admission: { raw: analysis.errorsEntries, validApplication: 0, tooling: analysis.errorsValid, malformed: analysis.errorsMalformed },
+        retention: { validApplication: 0, retained: 0, excluded: 0 },
+      }
+    : null;
   const reconciliation = reconcilePopulations([resultsStream, errorsStream]);
   analysis.partitionReconciled = reconciliation.reconciled === true;
   return analysis;
@@ -498,9 +503,15 @@ export function createBanditProvider(deps = {}) {
       const findings = analysis.retained
         .map((item) => toFinding(item))
         .filter((finding) => finding !== null);
+      // MC01: partial completion requires USABLE analysis evidence. Tooling
+      // failures with nothing retained are a FAILED run — but zero retained
+      // findings alone never implies failure (a clean zero-findings run stays
+      // a normal completed-without-findings outcome).
+      const usableEvidence = findings.length > 0;
       return {
         findings: await enrichTeardowns(findings),
-        status: blockers.length > 0 ? 'partially-completed' : undefined,
+        status: blockers.length > 0 ? (usableEvidence ? 'partially-completed' : 'failed') : undefined,
+        reason: blockers.length > 0 && !usableEvidence ? `bandit produced no usable analysis evidence: ${blockers[0]}` : undefined,
         limitations: [...new Set(limitations)],
         completeness: 'unknown',
         semanticContext: 'unknown',
