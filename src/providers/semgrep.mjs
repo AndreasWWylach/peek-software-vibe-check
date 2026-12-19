@@ -23,6 +23,24 @@
  * invocation scans the entire cwd (capture A) and is forbidden. Legacy exports
  * (`parseSemgrepJson`, `normalizeCheckId`, `classifyVendoredFile`,
  * `isClassifiedSecret`) are preserved for fixture contracts.
+ *
+ * WP1-R3-A (selective shared-contract adoption):
+ * - RC-5 ADOPTED: the representation bounds (title 300 / message 1000 /
+ *   fixSummary 1000) are consumed from the shared `REPRESENTATION_BOUNDS`
+ *   policy — the three provider-local constants were deleted.
+ * - RC-1 NOT APPLICABLE (recorded mismatch): semgrep has TWO independent
+ *   container states (`resultsState`/`errorsState`) with a `'missing'` state
+ *   that has no canonical counterpart, plus per-family admission data. A
+ *   single `AnalyzerOutcome` cannot represent the accepted dual-container
+ *   contract without manufacturing counters or losing the `'missing'`
+ *   distinction — the shared type is therefore not adopted here.
+ * - RC-2 NOT APPLICABLE (recorded mismatch): `reconcilePopulations` yields
+ *   ONE boolean per stream (admission ∧ retention ∧ cross-partition
+ *   consistency), while the accepted C4-B contract
+ *   (`reconcileSemgrepPartitions`, R-C4-31 fixtures) exposes the four
+ *   partition propositions individually (results/errors × admission/
+ *   retention). The provider keeps consuming the shared C1 predicates
+ *   directly — they remain the semantic core the primitive wraps.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative, sep } from 'node:path';
@@ -37,6 +55,7 @@ import {
   admissionPartitionReconciled,
   classifyProcessOutcome,
   retainedExcludedPartitionReconciled,
+  REPRESENTATION_BOUNDS,
 } from './execution-outcome.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
@@ -87,17 +106,13 @@ const SEVERITY_DOMAIN = /** @type {ReadonlySet<Severity>} */ (new Set(['critical
 /** The only diagnostic types observed in the accepted captures (C4-B §5.3 — bounded whitelist). */
 const OBSERVED_TOOLING_TYPES = new Set(['Rule parse error', 'SemgrepError']);
 
-/** Storage bound for the legitimate application-finding message (C3-B precedent). */
-const MESSAGE_MAX_CHARS = 1000;
-
 /**
- * Representation bounds for finding titles and fix summaries (REV 4 §5.2
- * "optional bounded strings" — C3-B bounded-representation precedent).
- * Representation only, NEVER validity: classification always happens on the
- * original text before any bound.
+ * Representation bounds (RC-5 shared policy): message 1000, title 300,
+ * fixSummary 1000 — consumed from `REPRESENTATION_BOUNDS` (single canonical
+ * declaration in the shared execution-outcome module). Representation only,
+ * NEVER validity: classification always happens on the original text before
+ * any bound.
  */
-const TITLE_MAX_CHARS = 300;
-const FIX_SUMMARY_MAX_CHARS = 1000;
 
 /** Bounded declared-version token from the output JSON (`version` key). */
 const VERSION_OUTPUT_MAX = 80;
@@ -140,7 +155,8 @@ const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?$/;
 /**
  * One admitted results-stream entry (attributed + classified — C4-B §5.2).
  * `message` is the RAW rule-authored message; persisted only for AUTHORIZED
- * findings bounded to MESSAGE_MAX_CHARS — never for restricted entries.
+ * findings bounded to the shared `REPRESENTATION_BOUNDS.message` (RC-5) —
+ * never for restricted entries.
  * @typedef {{
  *   file: string; line: number; column: number; checkId: string; ruleId: string;
  *   classification: 'teardown' | 'hygiene' | 'vendored' | 'restricted';
@@ -728,13 +744,14 @@ export function createSemgrepProvider(deps = {}) {
         }
         let finding = authorizedToFinding(item);
         // F06: representation bounds (REV 4 §5.2 "bounded strings") — applied
-        // AFTER classification; disclosed, never silently trimmed.
-        if (finding.title.length > TITLE_MAX_CHARS) {
-          finding.title = finding.title.slice(0, TITLE_MAX_CHARS);
+        // AFTER classification; disclosed, never silently trimmed (RC-5:
+        // the shared `REPRESENTATION_BOUNDS` policy).
+        if (finding.title.length > REPRESENTATION_BOUNDS.title) {
+          finding.title = finding.title.slice(0, REPRESENTATION_BOUNDS.title);
           titlesBounded += 1;
         }
-        if (finding.fixSummary !== null && finding.fixSummary.length > FIX_SUMMARY_MAX_CHARS) {
-          finding.fixSummary = finding.fixSummary.slice(0, FIX_SUMMARY_MAX_CHARS);
+        if (finding.fixSummary !== null && finding.fixSummary.length > REPRESENTATION_BOUNDS.fixSummary) {
+          finding.fixSummary = finding.fixSummary.slice(0, REPRESENTATION_BOUNDS.fixSummary);
           fixSummariesBounded += 1;
         }
         // A3 (existing semantics): TD-016 findings from ANY provider go
@@ -861,10 +878,10 @@ export function createSemgrepProvider(deps = {}) {
           limitations.push(`semgrep ${policyExcluded} attributed result entrie(s) excluded by deliberate policy (ignored dirs, vendored paths, A3 secret classification)`);
         }
         if (titlesBounded > 0) {
-          limitations.push(`semgrep ${titlesBounded} finding title(s) bounded to ${TITLE_MAX_CHARS} chars for safe representation`);
+          limitations.push(`semgrep ${titlesBounded} finding title(s) bounded to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
         }
         if (fixSummariesBounded > 0) {
-          limitations.push(`semgrep ${fixSummariesBounded} fix summary(ies) bounded to ${FIX_SUMMARY_MAX_CHARS} chars for safe representation`);
+          limitations.push(`semgrep ${fixSummariesBounded} fix summary(ies) bounded to ${REPRESENTATION_BOUNDS.fixSummary} chars for safe representation`);
         }
         if (analysis.scannedPaths !== null) {
           limitations.push(`semgrep reported ${analysis.scannedPaths} scanned path(s) — this does not establish successful per-file analysis`);
@@ -1312,8 +1329,8 @@ function classifyEntry(metadataRaw, extra, checkId, knownTeardowns, legacy) {
 /**
  * Build a finding from one admitted AUTHORIZED entry (mapping preserved from
  * the historical `toFinding`; the rule-authored message is persisted bounded
- * to MESSAGE_MAX_CHARS — C3-B precedent; source excerpts and metavars are
- * never persisted).
+ * to the shared `REPRESENTATION_BOUNDS.message` — RC-5; source excerpts and
+ * metavars are never persisted).
  * @param {SemgrepAdmittedItem} item
  * @returns {Finding}
  */
@@ -1332,8 +1349,8 @@ function authorizedToFinding(item) {
     teardownId: kind === 'teardown' ? item.teardownId : null,
     title,
     message:
-      item.message !== null && item.message.length > MESSAGE_MAX_CHARS
-        ? item.message.slice(0, MESSAGE_MAX_CHARS)
+      item.message !== null && item.message.length > REPRESENTATION_BOUNDS.message
+        ? item.message.slice(0, REPRESENTATION_BOUNDS.message)
         : item.message,
     fixSummary: item.fixSummary,
     source: { provider: 'semgrep', ruleId: item.ruleId },
@@ -1405,8 +1422,8 @@ function legacyToFinding(item) {
     teardownId: kind === 'teardown' ? item.teardownId : null,
     title,
     message:
-      item.message !== null && item.message.length > MESSAGE_MAX_CHARS
-        ? item.message.slice(0, MESSAGE_MAX_CHARS)
+      item.message !== null && item.message.length > REPRESENTATION_BOUNDS.message
+        ? item.message.slice(0, REPRESENTATION_BOUNDS.message)
         : item.message,
     fixSummary: item.fixSummary,
     source: { provider: 'semgrep', ruleId: item.ruleId },
