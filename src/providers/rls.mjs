@@ -220,6 +220,21 @@ function unprotectedTableFinding(table, clientDirect) {
             confidence: 'medium',
             artifactRole: 'production',
             rationale: 'RLS missing on a table without a demonstrated client-direct access path (REG-004) — defense-in-depth opportunity, not a demonstrated tenant vulnerability.',
+            // DEF-CHECKOV-01 (assessment schema contract violation): `evidence`
+            // and `confirmation` are required by peek-report.v2.schema.json.
+            // Observation-level confirmation records occurrence only — the
+            // hardening recommendation is never promoted to a confirmed
+            // vulnerability.
+            evidence: {
+              origin: 'application-evidence',
+              proposition: 'observation-occurred',
+              trustBoundary: 'unknown',
+              limitations: [
+                'Row-level-security absence is observed in the submitted schema; tenant scope, client-direct access and exposure are not established.',
+                'The finding is a defense-in-depth opportunity — never a demonstrated tenant vulnerability.',
+              ],
+            },
+            confirmation: 'observation',
           },
         }),
   };

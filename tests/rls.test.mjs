@@ -187,6 +187,14 @@ CREATE TABLE logs (id BIGINT PRIMARY KEY);
   assert.equal(finding.severity, 'medium');
   assert.equal(finding.assessment?.disposition, 'hardening');
   assert.equal(finding.assessment?.mode, 'harden');
+  // DEF-CHECKOV-01: the assessment must satisfy the complete report-schema
+  // contract (evidence + confirmation) — occurrence-level confirmation only,
+  // never promoted to a confirmed vulnerability.
+  assert.equal(finding.assessment?.confirmation, 'observation');
+  assert.equal(finding.assessment?.evidence?.origin, 'application-evidence');
+  assert.equal(finding.assessment?.evidence?.proposition, 'observation-occurred');
+  assert.equal(finding.assessment?.evidence?.trustBoundary, 'unknown');
+  assert.ok((finding.assessment?.evidence?.limitations ?? []).length >= 1, 'limitations disclosed');
   assert.match(finding.assessment?.rationale ?? '', /defense-in-depth/i);
   assert.match(finding.message ?? '', /depends on how the application accesses/i);
 });

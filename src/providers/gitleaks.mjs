@@ -278,6 +278,20 @@ function syntheticFinding(leak, repoRoot) {
       confidence: 'high',
       artifactRole: 'unknown',
       rationale: 'Deterministic synthetic credential shape (A3 secret classification) — reported, not scored.',
+      // DEF-CHECKOV-01 (assessment schema contract violation): `evidence` and
+      // `confirmation` are required by peek-report.v2.schema.json. The
+      // observation-level confirmation records occurrence only — no defect
+      // claim, no promotion, no action prescribed.
+      evidence: {
+        origin: 'application-evidence',
+        proposition: 'observation-occurred',
+        trustBoundary: 'unknown',
+        limitations: [
+          "The reported value matches a known synthetic/placeholder credential shape under the engine's deterministic classifier — the classifier does not verify provenance; confirm the value is not a real credential before ignoring it.",
+          'The observation is reproduced from the provider output and is never interpreted as an application defect.',
+        ],
+      },
+      confirmation: 'observation',
     },
   };
 }
