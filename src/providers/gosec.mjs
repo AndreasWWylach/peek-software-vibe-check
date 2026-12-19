@@ -20,16 +20,39 @@
  * literal to a secret-named field (`clientSecret = "…"`), otherwise advisory.
  * gitleaks/trivy remain the real secret hunters (TD-016 corroboration).
  *
- * Caveat (verified against gosec 2.30.0): the SQL rules (G201/G202/G701) are
- * **taint-driven** — they only fire when the input traces back to a real source
- * (`os.Args`, `http.Request`, …), so a bare function parameter is *not* flagged.
- * G101 hardcoded-credential detection is name-pattern based and misses some
- * secrets — gitleaks/trivy cover TD-016 on Go in that case.
+ * WP1-C5-B1 execution-integrity adoption (empirical contract, gosec 2.30.0,
+ * captures gosec-01/02/03/04 + gosec-d01-*):
+ * - Invocation: `gosec -fmt json ./...` (NON-quiet, B1-D01 decision) — log
+ *   headers go to STDERR and stdout is pure JSON; `-quiet` suppresses the
+ *   JSON on clean runs (empty stdout), so it was removed to restore evidence.
+ * - Findings-bearing exit is 1 with `Issues[]` populated; clean is exit 0
+ *   with `Issues: []`.
+ * - Package TYPE ERRORS exit 1 with `Golang errors` populated — actual
+ *   tooling failure, recognized independently of application findings
+ *   (B1-D02). EMPTY STDOUT NEVER establishes a successful clean analysis.
+ * - `Stats.files` is the analyzer-declared analyzed-file count (B1-F03:
+ *   validated as a safe nonnegative integer before persistence; never
+ *   eligible-file coverage or complete-analysis evidence).
+ * - Attribution uses repository containment of the reported absolute path;
+ *   package-scope membership equates to repository containment for a
+ *   root-level module — a documented limitation (B1-F01); non-contained
+ *   paths are excluded and disclosed.
+ * - C1 process-outcome classification + single-stream population
+ *   reconciliation via `reconcilePopulations` (RC-2); titles/messages bounded
+ *   to `REPRESENTATION_BOUNDS` (RC-5), disclosed.
+ *
+ * Legacy export `parseGosecJson` preserves the historical loose-attribution
+ * parse contract (provider fixtures).
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { commandAvailable, runCommandCapture } from '../proc.mjs';
+import { isAbsolute, join, normalize, relative, sep } from 'node:path';
+import { commandAvailable, resolveBinary, runCommandCapture } from '../proc.mjs';
 import { enrichTeardowns } from '../catalog.mjs';
+import {
+  REPRESENTATION_BOUNDS,
+  classifyProcessOutcome,
+  reconcilePopulations,
+} from './execution-outcome.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').ScanConfig} ScanConfig */
@@ -71,53 +94,415 @@ const GOSEC_FIX_SUMMARIES = Object.freeze({
  * only G101 shape treated as a real hardcoded credential (TD-016). OAuth
  * client IDs, middleware-name constants and field assignments from settings
  * (`ClientSecret: o.clientSecret`) stay advisory.
- *
- * `[:=]{1,2}` covers all three Go assignment shapes: `x := "…"` (short
- * declaration), `Field: "…"` (struct literal) and `x = "…"` (var/assignment).
- * The Track B baseline caught the `:=` gap: canonical Go secrets were demoted
- * to advisory.
  */
 const HARDCODED_SECRET_LINE_RE =
   /(secret|password|passwd|api[_-]?key|apikey|credential)[^=:]*[:=]{1,2}[^=]*"[^"]/i;
 
-/** @type {Provider} */
-export const gosecProvider = {
-  id: 'gosec',
-  name: 'gosec (Go)',
-  available: () => commandAvailable('gosec'),
-  applicable: (config, ctx) =>
-    hasLanguage(config, 'go') ||
-    // Bare-config exception: with NO languages listed, semgrep already runs
-    // every rule variant, but language-gated tools (gosec, bandit, …) would
-    // silently skip. A go.mod/go.sum at the repo root is unambiguous evidence
-    // that this is a Go codebase — run gosec for it.
-    (config.languages.length === 0 &&
-      ctx !== undefined &&
-      (existsSync(join(ctx.repoRoot, 'go.mod')) || existsSync(join(ctx.repoRoot, 'go.sum')))),
-  async run(_config, ctx) {
-    // gosec needs a Go module to analyze (`./...` resolves from the module
-    // root). Run from the repo root — Go modules in subdirs are not yet
-    // supported (documented limitation).
-    if (!existsSync(join(ctx.repoRoot, 'go.mod')) && !existsSync(join(ctx.repoRoot, 'go.sum'))) {
-      ctx.log('  no go.mod/go.sum at repo root — skipping');
-      return [];
-    }
-    const { stdout } = await runCommandCapture('gosec', ['-fmt', 'json', '-quiet', './...'], { cwd: ctx.repoRoot });
-    const enriched = await enrichTeardowns(parseGosecJson(stdout, ctx.repoRoot));
-    // A5: gosec reports the number of analyzed files in its own Stats block.
-    let analyzedFiles = /** @type {number | null} */ (null);
-    try {
-      const stats = /** @type {{ Stats?: { files?: number } }} */ (JSON.parse(stdout));
-      analyzedFiles = typeof stats.Stats?.files === 'number' ? stats.Stats.files : null;
-    } catch {
-      analyzedFiles = null;
-    }
-    return /** @type {any} */ ({ findings: enriched, counts: { analyzedFiles } });
-  },
-};
+/** Bounded declared-version token from `gosec -version` ("Version: 2.30.0"). */
+const VERSION_OUTPUT_MAX = 80;
+const VERSION_RE = /^Version: (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/m;
 
 /**
- * Parse `gosec -fmt json` into findings.
+ * One admitted gosec issue (original evidence).
+ * @typedef {Object} GosecAdmittedItem
+ * @property {string} ruleId
+ * @property {string} severityText
+ * @property {string} details
+ * @property {string} file — repo-relative attributed path.
+ * @property {string} absFile — the ORIGINAL absolute path (G101 window evidence).
+ * @property {string} confidenceText — the analyzer's declared confidence.
+ * @property {number | null} line
+ * @property {number | null} column
+ */
+
+/**
+ * One gosec `-fmt json` output population analysis.
+ * @typedef {Object} GosecAnalysis
+ * @property {'absent' | 'not-json' | 'non-object' | 'valid-object'} output
+ * @property {string | null} reason
+ * @property {number} entries — raw `Issues[]` entries.
+ * @property {number} malformed — structurally invalid issues.
+ * @property {number} golangErrors — typed package errors from `Golang errors`.
+ * @property {number} unattributable — valid issues excluded from retention.
+ * @property {number} truncated — titles bounded (RC-5).
+ * @property {number} messagesBounded — advisory messages bounded (RC-5).
+ * @property {GosecAdmittedItem[]} retained
+ * @property {number | null} analyzedFiles — validated `Stats.files`, else null.
+ * @property {boolean} partitionReconciled
+ */
+
+/**
+ * Analyze one gosec `-fmt json` output population. Deterministic and
+ * order-independent; structural admission on the original shape.
+ * @param {string} stdout
+ * @param {string} repoRoot — normalized absolute repository root.
+ * @returns {GosecAnalysis}
+ */
+export function analyzeGosecOutput(stdout, repoRoot) {
+  const text = String(stdout ?? '').trim();
+  /** @type {GosecAnalysis} */
+  const analysis = {
+    output: 'absent',
+    reason: null,
+    entries: 0,
+    malformed: 0,
+    golangErrors: 0,
+    unattributable: 0,
+    truncated: 0,
+    messagesBounded: 0,
+    retained: [],
+    analyzedFiles: null,
+    partitionReconciled: false,
+  };
+  if (!text) {
+    analysis.output = 'absent';
+    analysis.reason = 'gosec produced no output';
+    return analysis;
+  }
+  /** @type {unknown} */
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    analysis.output = 'not-json';
+    analysis.reason = 'gosec output is not JSON';
+    return analysis;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    analysis.output = 'non-object';
+    analysis.reason = 'gosec output is not a JSON object';
+    return analysis;
+  }
+  const doc = /** @type {Record<string, unknown>} */ (parsed);
+  const issues = doc.Issues;
+  if (!Array.isArray(issues)) {
+    analysis.output = 'non-object';
+    analysis.reason = 'gosec output has no Issues array';
+    return analysis;
+  }
+  analysis.output = 'valid-object';
+
+  // Golang errors population (B1-D02): actual tooling failure, recognized
+  // independently of application findings. Only typed arrays are counted.
+  const golang = doc['Golang errors'];
+  if (golang !== null && typeof golang === 'object' && !Array.isArray(golang)) {
+    for (const list of Object.values(/** @type {Record<string, unknown>} */ (golang))) {
+      if (Array.isArray(list)) analysis.golangErrors += list.length;
+    }
+  }
+
+  // B1-F03: validate the consumed declared count before persistence.
+  const stats = doc.Stats;
+  if (stats !== null && typeof stats === 'object' && !Array.isArray(stats)) {
+    const files = /** @type {Record<string, unknown>} */ (stats).files;
+    if (typeof files === 'number' && Number.isSafeInteger(files) && files >= 0) {
+      analysis.analyzedFiles = files;
+    }
+  }
+
+  const root = normalize(repoRoot);
+  const rootBoundary = root.endsWith(sep) ? root : root + sep;
+
+  for (const entry of issues) {
+    analysis.entries += 1;
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      analysis.malformed += 1;
+      continue;
+    }
+    const issue = /** @type {Record<string, unknown>} */ (entry);
+    // B1-F02: structural validity FIRST — every consumed field validated.
+    if (typeof issue.rule_id !== 'string' || issue.rule_id.length === 0) {
+      analysis.malformed += 1;
+      continue;
+    }
+    if (typeof issue.severity !== 'string' || issue.severity.length === 0) {
+      analysis.malformed += 1;
+      continue;
+    }
+    if (typeof issue.details !== 'string') {
+      analysis.malformed += 1;
+      continue;
+    }
+    if (typeof issue.file !== 'string' || issue.file.length === 0) {
+      analysis.malformed += 1;
+      continue;
+    }
+    // B1-F02: the consumed confidence field is validated as a string.
+    const confidenceText =
+      typeof issue.confidence === 'string' && issue.confidence.length > 0
+        ? issue.confidence
+        : '?';
+    const lineRaw = issue.line;
+    // Empirical contract (gosec 2.30.0): `line`/`column` are STRING digits
+    // in the observed JSON. Both the observed string-digit shape and the
+    // defensive safe-integer shape are admitted; anything else is malformed.
+    const lineNum = coordinateValue(lineRaw);
+    const columnNum = coordinateValue(issue.column);
+    if (lineNum === null || columnNum === null) {
+      analysis.malformed += 1;
+      continue;
+    }
+
+    // B1-F01 attribution: repository containment of the reported absolute
+    // path; package-scope membership equates to containment for a root-level
+    // module (documented limitation — nested modules unsupported).
+    let attributedFile = null;
+    if (isAbsolute(issue.file)) {
+      const normalized = normalize(issue.file);
+      if (normalized === root || normalized.startsWith(rootBoundary)) {
+        attributedFile = relative(root, normalized).replace(/^[/\\]+/, '');
+      }
+    }
+    if (attributedFile === null) {
+      analysis.unattributable += 1;
+      continue;
+    }
+
+    if (issue.details.length > REPRESENTATION_BOUNDS.title) analysis.truncated += 1;
+    analysis.retained.push({
+      ruleId: issue.rule_id,
+      severityText: issue.severity,
+      details: issue.details,
+      file: attributedFile,
+      absFile: issue.file,
+      confidenceText,
+      line: lineNum,
+      column: columnNum,
+    });
+  }
+
+  // C1 population equations (single measurable stream; golangErrors are a
+  // separate tooling population, disclosed, never in the finding equations).
+  const validApplication = analysis.retained.length + analysis.unattributable;
+  const stream = {
+    admission: { raw: analysis.entries, validApplication, tooling: 0, malformed: analysis.malformed },
+    retention: { validApplication, retained: analysis.retained.length, excluded: analysis.unattributable },
+  };
+  const reconciliation = reconcilePopulations([stream]);
+  analysis.partitionReconciled = reconciliation.reconciled === true;
+  return analysis;
+}
+
+/**
+ * Validate one gosec coordinate (line/column). Observed contract: a string
+ * of digits; the defensive safe-integer shape is also admitted. Returns the
+ * positive integer, or null when invalid.
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function coordinateValue(value) {
+  if (typeof value === 'string' && /^[0-9]{1,10}$/.test(value)) {
+    const parsed = Number.parseInt(value, 10);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+    return null;
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
+  return null;
+}
+
+/**
+ * Probe the analyzer's own declared version. Only the exact observed shape
+ * ("Version: 2.30.0") under a zero-exit conclusion establishes a declared
+ * version.
+ * @param {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }>} probeRunner
+ * @param {string} cwd
+ * @returns {Promise<string | null>}
+ */
+async function probeGosecVersion(probeRunner, cwd) {
+  try {
+    const capture = await probeRunner('gosec', ['-version'], { cwd });
+    const outcome = classifyProcessOutcome(capture.status, capture.signal);
+    if (outcome.conclusion !== 'zero-exit') return null;
+    const token = String(capture.stdout ?? '').trim();
+    if (token.length > VERSION_OUTPUT_MAX) return null;
+    // Empirical contract (gosec 2.30.0): the stdout is MULTI-LINE
+    // ("Version: 2.30.0\nGit tag: …\nBuild date: …"). Only a version
+    // declaration on the FIRST line establishes the declared version.
+    const match = VERSION_RE.exec(token);
+    return match !== null && match.index === 0 ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Create the gosec provider over injectable runner seams (production uses
+ * `runCommandCapture`; deterministic fixtures inject scripted runners).
+ * @param {{ attemptRunner?: (command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; stderr?: string; signal?: string | null }>; probeRunner?: (command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }> }} [deps]
+ * @returns {Provider}
+ */
+export function createGosecProvider(deps = {}) {
+  const attemptRunner =
+    deps.attemptRunner ??
+    /** @type {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }>} */ (runCommandCapture);
+  const probeRunner = deps.probeRunner ?? attemptRunner;
+
+  /** @type {Provider} */
+  const provider = {
+    id: 'gosec',
+    name: 'gosec (Go)',
+    available: () => commandAvailable('gosec'),
+    applicable: (config, ctx) =>
+      hasLanguage(config, 'go') ||
+      // Bare-config exception: with NO languages listed, semgrep already runs
+      // every rule variant, but language-gated tools (gosec, bandit, …) would
+      // silently skip. A go.mod/go.sum at the repo root is unambiguous evidence
+      // that this is a Go codebase — run gosec for it.
+      (config.languages.length === 0 &&
+        ctx !== undefined &&
+        (existsSync(join(ctx.repoRoot, 'go.mod')) || existsSync(join(ctx.repoRoot, 'go.sum')))),
+    async run(_config, ctx) {
+      // Prerequisite (typed non-execution): gosec needs a Go module at the
+      // repo root (`./...` resolves from the module root; subdir modules are
+      // a documented limitation).
+      if (!existsSync(join(ctx.repoRoot, 'go.mod')) && !existsSync(join(ctx.repoRoot, 'go.sum'))) {
+        ctx.log('  no go.mod/go.sum at repo root — prerequisite unavailable, the analyzer did not execute');
+        return {
+          findings: [],
+          status: 'missing-prerequisite',
+          reason: 'no go.mod/go.sum at repo root — the analyzer did not execute',
+          limitations: ['gosec requires a Go module at the repository root; modules in subdirectories are not supported (documented limitation)'],
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null },
+        };
+      }
+
+      // B1-D01: `gosec -fmt json ./...` (non-quiet) — log headers on stderr,
+      // pure JSON on stdout; clean runs emit a JSON payload (never empty).
+      const capture = await attemptRunner('gosec', ['-fmt', 'json', './...'], { cwd: ctx.repoRoot });
+      const outcome = classifyProcessOutcome(capture.status, capture.signal);
+      const compatible =
+        outcome.conclusion === 'zero-exit' ||
+        (outcome.conclusion === 'non-zero-exit' && outcome.status === 1);
+      const analysis = analyzeGosecOutput(capture.stdout ?? '', ctx.repoRoot);
+      const version = await probeGosecVersion(probeRunner, ctx.repoRoot);
+      const launcher = resolveBinary('gosec');
+
+      /** @type {string[]} */
+      const blockers = [];
+      if (!compatible) {
+        blockers.push(`gosec invocation outcome: ${outcome.reason}`);
+      } else if (analysis.output !== 'valid-object') {
+        // EMPTY STDOUT NEVER establishes a successful clean analysis
+        // (B1-D01/D02).
+        blockers.push(`gosec produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`);
+      }
+      // B1-D02: Golang type errors are an actual tooling failure, recognized
+      // independently of application findings.
+      if (analysis.golangErrors > 0) {
+        blockers.push(`gosec ${analysis.golangErrors} Golang type error(s) — package analysis skipped, findings unestablished`);
+      }
+      if (analysis.malformed > 0) {
+        blockers.push(`gosec ${analysis.malformed} malformed issue entrie(s) — excluded, never findings`);
+      }
+      if (analysis.unattributable > 0) {
+        blockers.push(`gosec ${analysis.unattributable} issue entrie(s) could not be attributed to the repository — excluded`);
+      }
+
+      /** @type {string[]} */
+      const limitations = [];
+      if (analysis.golangErrors > 0) {
+        limitations.push(`gosec ${analysis.golangErrors} Golang type error(s) — package analysis skipped, findings unestablished`);
+      }
+      if (analysis.malformed > 0) {
+        limitations.push(`gosec ${analysis.malformed} malformed issue entrie(s) — excluded, never findings`);
+      }
+      if (analysis.unattributable > 0) {
+        limitations.push(`gosec ${analysis.unattributable} issue entrie(s) could not be attributed to the repository — excluded`);
+      }
+      if (analysis.truncated > 0) {
+        limitations.push(`gosec ${analysis.truncated} finding title(s) bounded to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
+      }
+      if (analysis.messagesBounded > 0) {
+        limitations.push(`gosec ${analysis.messagesBounded} finding message(s) bounded to ${REPRESENTATION_BOUNDS.message} chars for safe storage`);
+      }
+      limitations.push('gosec package scope is a root-level module (./...); nested modules are not analyzed (documented limitation)');
+      if (analysis.analyzedFiles !== null) {
+        limitations.push(`gosec declared ${analysis.analyzedFiles} analyzed file(s) — analyzer-declared, never eligible-file coverage or complete-analysis evidence`);
+      }
+      if (launcher.path === null) {
+        limitations.push('gosec identity: launcher not resolved');
+      }
+      if (version === null) {
+        limitations.push('gosec identity: version declaration unavailable');
+      }
+
+      const findings = analysis.retained.map((item) => toFinding(item, ctx.repoRoot));
+      return {
+        findings: await enrichTeardowns(findings),
+        status: blockers.length > 0 ? 'partially-completed' : undefined,
+        limitations: [...new Set([...blockers, ...limitations])],
+        completeness: 'unknown',
+        semanticContext: 'unknown',
+        counts: {
+          eligibleFiles: null,
+          analyzedFiles: analysis.analyzedFiles,
+          skippedFiles: null,
+          executedRules: null,
+        },
+        effectiveIdentity: {
+          binary: launcher.path,
+          version,
+          provenance: /** @type {'path' | 'project-local' | 'declared' | 'unknown'} */ (launcher.path ? 'path' : 'unknown'),
+        },
+      };
+    },
+  };
+  return provider;
+}
+
+/** The registry instance (production runners). */
+export const gosecProvider = createGosecProvider();
+
+/**
+ * Build a finding from one admitted issue. Classification happened on the
+ * ORIGINAL text; presentation bounds (RC-5) apply here, disclosed.
+ * @param {GosecAdmittedItem} item
+ * @param {string} repoRoot
+ * @returns {Finding}
+ */
+function toFinding(item, repoRoot) {
+  void repoRoot; // retained for signature symmetry with the legacy mapper
+  const ruleId = item.ruleId;
+  const severity = /** @type {Severity} */ (
+    GOSEC_SEVERITY[item.severityText.toUpperCase()] ?? 'low'
+  );
+  const title =
+    item.details.length > REPRESENTATION_BOUNDS.title
+      ? item.details.slice(0, REPRESENTATION_BOUNDS.title)
+      : item.details;
+  const teardownId =
+    GOSEC_TD_MAP[ruleId] ?? (ruleId === 'G101' ? g101TeardownFromAbs(item.absFile, item.line ?? 0) : null);
+  const kind = teardownId ? 'teardown' : 'hygiene';
+  const rawMessage = `${title} (confidence: ${item.confidenceText})`;
+  const message = teardownId
+    ? null
+    : rawMessage.length > REPRESENTATION_BOUNDS.message
+      ? rawMessage.slice(0, REPRESENTATION_BOUNDS.message)
+      : rawMessage;
+
+  return {
+    id: `gosec:${ruleId}:${item.file}:${item.line ?? 0}`,
+    kind,
+    file: item.file,
+    line: item.line,
+    column: null, // preserved historical behavior: coordinates are never persisted
+    severity,
+    pillar: 'security',
+    teardownId,
+    title,
+    message,
+    fixSummary: teardownId ? (GOSEC_FIX_SUMMARIES[teardownId] ?? null) : null,
+    source: { provider: 'gosec', ruleId },
+    dependency: null,
+    advisory: !teardownId,
+  };
+}
+
+/**
+ * Legacy parse contract (provider fixtures): attributed observations without
+ * submission membership; the historical loose path handling is preserved.
  * @param {string} stdout
  * @param {string} repoRoot
  * @returns {Finding[]}
@@ -131,16 +516,16 @@ export function parseGosecJson(stdout, repoRoot) {
   }
   const issues = /** @type {Array<Record<string, any>> | undefined} */ (parsed?.Issues);
   if (!Array.isArray(issues)) return [];
-  return issues.map((issue) => toFinding(issue, repoRoot));
+  return issues.map((issue) => legacyToFinding(issue, repoRoot));
 }
 
 /**
- * Convert one gosec issue into a finding.
+ * Legacy finding construction (historical `toFinding` semantics).
  * @param {Record<string, any>} issue
  * @param {string} repoRoot
  * @returns {Finding}
  */
-function toFinding(issue, repoRoot) {
+function legacyToFinding(issue, repoRoot) {
   const ruleId = String(issue.rule_id ?? 'gosec');
   const severity = /** @type {Severity} */ (
     GOSEC_SEVERITY[String(issue.severity ?? '').toUpperCase()] ?? 'low'
@@ -183,6 +568,31 @@ function toFinding(issue, repoRoot) {
  */
 function hasLanguage(config, language) {
   return config.languages.some((lang) => lang.toLowerCase() === language);
+}
+
+/**
+ * Decide whether a G101 issue is a real hardcoded secret from the ORIGINAL
+ * absolute path (admitted-item path is repo-relative). Window semantics are
+ * identical to the legacy `g101Teardown`.
+ * @param {string} absFile
+ * @param {number} line
+ * @returns {string | null}
+ */
+function g101TeardownFromAbs(absFile, line) {
+  if (!absFile || !Number.isFinite(line) || line <= 0) return null;
+  let text = '';
+  try {
+    text = readFileSync(absFile, 'utf8');
+  } catch {
+    return null;
+  }
+  const lines = text.split('\n');
+  const from = Math.max(0, line - 2); // 0-based: line-1 index minus one more.
+  const to = Math.min(lines.length, line + 6);
+  for (let i = from; i < to; i += 1) {
+    if (HARDCODED_SECRET_LINE_RE.test(lines[i])) return 'TD-016';
+  }
+  return null;
 }
 
 /**
