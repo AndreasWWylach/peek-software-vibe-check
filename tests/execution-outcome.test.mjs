@@ -16,15 +16,18 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DIAGNOSTIC_POPULATIONS,
+  REPRESENTATION_BOUNDS,
   SIGNAL_LABEL_RE,
   admissionPartitionReconciled,
   classifyProcessOutcome,
   classifySignalObservation,
   classifyStatusObservation,
+  reconcilePopulations,
   retainedExcludedPartitionReconciled,
 } from '../src/providers/execution-outcome.mjs';
 
 /** @typedef {import('../src/providers/execution-outcome.mjs').ProcessConclusion} ProcessConclusion */
+/** @typedef {import('../src/providers/execution-outcome.mjs').AnalyzerOutcome<{ code: string }>} ItemOutcome */
 
 test('C1/A01: exhaustive cross-product matrix — every status × signal cell has its deterministic conclusion', () => {
   /** @type {Array<[unknown, unknown, ProcessConclusion]>} */
@@ -289,4 +292,132 @@ test('C1/F01: valid safe-integer boundary populations reconcile', () => {
   assert.equal(admissionPartitionReconciled({ raw: 0, validApplication: 0, tooling: 0, malformed: 0 }), true, 'empty population');
   assert.equal(retainedExcludedPartitionReconciled({ validApplication: Number.MAX_SAFE_INTEGER, retained: Number.MAX_SAFE_INTEGER, excluded: 0 }), true);
   assert.equal(retainedExcludedPartitionReconciled({ validApplication: 0, retained: 0, excluded: 0 }), true, 'empty population');
+});
+
+// ---------------------------------------------------------------------------
+// WP1-R1 shared contracts (accepted REV 2 + binding clarifications)
+// ---------------------------------------------------------------------------
+
+test('RC-1 type contract: enumerable, unavailable and not-applicable variants are distinguishable', () => {
+  /** @type {ItemOutcome} */
+  const enumerableZero = {
+    output: 'valid',
+    reason: null,
+    enumeration: 'enumerable',
+    entries: 0,
+    malformed: 0,
+    tooling: 0,
+    unsupported: 0,
+    unattributable: 0,
+    retained: [],
+    partitionReconciled: true,
+  };
+  /** @type {ItemOutcome} */
+  const unavailable = {
+    output: 'not-json',
+    reason: 'analyzer output is not JSON',
+    enumeration: 'unavailable',
+    retained: [],
+    partitionReconciled: 'not-applicable',
+  };
+  /** @type {ItemOutcome} */
+  const notApplicable = {
+    output: 'valid',
+    reason: null,
+    enumeration: 'not-applicable',
+    retained: [],
+    partitionReconciled: 'not-applicable',
+  };
+  // Runtime confirmation of the discriminated union's shape: the
+  // non-enumerable variants carry NO counters — measured zero is
+  // distinguishable from unavailability and non-applicability.
+  assert.equal(enumerableZero.entries, 0, 'measured zero is a legitimate enumerable value');
+  assert.ok(!('entries' in unavailable), 'unavailable carries no numeric counters');
+  assert.ok(!('entries' in notApplicable), 'not-applicable carries no numeric counters');
+  assert.deepEqual(unavailable.retained, []);
+  assert.deepEqual(notApplicable.retained, []);
+  assert.equal(unavailable.partitionReconciled, 'not-applicable');
+  assert.equal(notApplicable.partitionReconciled, 'not-applicable');
+  // Compile-time rejection of invalid combinations (e.g. an 'unavailable'
+  // outcome WITH entries) is enforced by the type contract under
+  // `npm run typecheck` — this fixture itself is the positive proof.
+});
+
+test('RC-2: accepted H01 population fixtures reconcile', () => {
+  const resultsStream = {
+    admission: { raw: 5, validApplication: 4, tooling: 0, malformed: 1 },
+    retention: { validApplication: 4, retained: 2, excluded: 2 },
+  };
+  const errorsStream = {
+    admission: { raw: 3, validApplication: 0, tooling: 2, malformed: 1 },
+    retention: { validApplication: 0, retained: 0, excluded: 0 },
+  };
+  assert.deepEqual(reconcilePopulations([resultsStream]), { perStream: [true], reconciled: true });
+  assert.deepEqual(reconcilePopulations([errorsStream]), { perStream: [true], reconciled: true });
+  assert.deepEqual(reconcilePopulations([resultsStream, errorsStream]), {
+    perStream: [true, true],
+    reconciled: true,
+  }, 'dual-stream topology works without naming streams');
+});
+
+test('RC-2: single-stream (hadolint-style) populations reconcile', () => {
+  const stream = {
+    admission: { raw: 3, validApplication: 1, tooling: 1, malformed: 1 },
+    retention: { validApplication: 1, retained: 1, excluded: 0 },
+  };
+  assert.deepEqual(reconcilePopulations([stream]), { perStream: [true], reconciled: true });
+});
+
+test('RC-2: enumerable ZERO reconciles — distinct from unavailability', () => {
+  const zeroStream = {
+    admission: { raw: 0, validApplication: 0, tooling: 0, malformed: 0 },
+    retention: { validApplication: 0, retained: 0, excluded: 0 },
+  };
+  assert.deepEqual(reconcilePopulations([zeroStream]), { perStream: [true], reconciled: true },
+    'a measured zero population is a legitimate enumeration, not unavailability');
+});
+
+test('RC-2: failed reconciliation is distinct from not-applicable reconciliation', () => {
+  const mismatched = {
+    admission: { raw: 5, validApplication: 4, tooling: 0, malformed: 0 }, // one entry unaccounted
+    retention: { validApplication: 4, retained: 2, excluded: 2 },
+  };
+  const valid = {
+    admission: { raw: 5, validApplication: 4, tooling: 0, malformed: 1 },
+    retention: { validApplication: 4, retained: 2, excluded: 2 },
+  };
+  assert.deepEqual(reconcilePopulations([mismatched]), { perStream: [false], reconciled: false });
+  assert.deepEqual(reconcilePopulations([null]), { perStream: ['not-applicable'], reconciled: true });
+  assert.deepEqual(reconcilePopulations([valid, null]), {
+    perStream: [true, 'not-applicable'],
+    reconciled: true,
+  });
+  assert.deepEqual(reconcilePopulations([mismatched, null]), {
+    perStream: [false, 'not-applicable'],
+    reconciled: false,
+  }, 'a failed stream is never masked by a not-applicable sibling');
+  assert.deepEqual(reconcilePopulations([]), { perStream: [], reconciled: true });
+});
+
+test('RC-2: C1-F01 safe-integer guards are preserved through the primitive', () => {
+  const fractional = {
+    admission: { raw: 5, validApplication: 4.5, tooling: 0, malformed: 0.5 },
+    retention: { validApplication: 4.5, retained: 2, excluded: 2.5 },
+  };
+  assert.equal(reconcilePopulations([fractional]).reconciled, false, 'fractional components refuse');
+  const negative = {
+    admission: { raw: -1, validApplication: 0, tooling: 0, malformed: 0 },
+    retention: { validApplication: 0, retained: 0, excluded: 0 },
+  };
+  assert.equal(reconcilePopulations([negative]).reconciled, false, 'negative components refuse');
+  const overflow = {
+    admission: { raw: Number.MAX_SAFE_INTEGER, validApplication: Number.MAX_SAFE_INTEGER, tooling: 1, malformed: 0 },
+    retention: { validApplication: Number.MAX_SAFE_INTEGER, retained: Number.MAX_SAFE_INTEGER, excluded: 1 },
+  };
+  assert.equal(reconcilePopulations([overflow]).reconciled, false, 'aggregate overflow refuses');
+});
+
+test('RC-5: shared representation bounds carry exactly the approved policy', () => {
+  assert.deepEqual(REPRESENTATION_BOUNDS, { title: 300, message: 1000, fixSummary: 1000 });
+  assert.equal(Object.isFrozen(REPRESENTATION_BOUNDS), true, 'policy is immutable');
 });

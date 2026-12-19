@@ -224,3 +224,104 @@ export function retainedExcludedPartitionReconciled(partition) {
   if (!Number.isSafeInteger(accounted)) return false;
   return validApplication === accounted;
 }
+
+// ---------------------------------------------------------------------------
+// WP1-R1 shared infrastructure (accepted REV 2 + binding clarifications)
+// ---------------------------------------------------------------------------
+
+/**
+ * Shared representation-bound policy (RC-5 — approved narrow scope): title
+ * 300, message 1000, fixSummary 1000. C3-B precedent adopted by C4-B — these
+ * are the ONLY shared policy constants. Tool-specific identifier regexes,
+ * version parsing and severity mappings are deliberately NOT consolidated
+ * (coincidentally equal values that must evolve independently).
+ * Provider adoption (replacing provider-local duplicates) happens in R2/R3;
+ * R1 introduces the policy only.
+ * @type {Readonly<{ title: number; message: number; fixSummary: number }>}
+ */
+export const REPRESENTATION_BOUNDS = Object.freeze({ title: 300, message: 1000, fixSummary: 1000 });
+
+/**
+ * RC-1 — canonical analyzer-outcome shape (accepted REV 2 + binding
+ * clarifications). Discriminated union on `enumeration`:
+ *
+ * - `'enumerable'` — the population was enumerated; numeric counters exist and
+ *   are MEANINGFUL. Measured zero is a legitimate value and is NEVER
+ *   representable as the other variants.
+ * - `'unavailable'` — the payload was unusable (absent / not-json / non-array
+ *   / non-object). No counters exist; the type prevents consuming a
+ *   non-enumerable population as numeric zero (invalid state combinations are
+ *   rejected at compile time).
+ * - `'not-applicable'` — the provider's accepted contract does not enumerate
+ *   this population (e.g. the legacy-mode errors stream, or a single-stream
+ *   provider's absent second stream). No counters exist.
+ *
+ * `partitionReconciled: 'not-applicable'` is distinct from `false` (a FAILED
+ * reconciliation). Provider-specific population and classification semantics
+ * stay provider-local; providers MAY attach extension fields beside the
+ * canonical core (e.g. semgrep's independent results/errors container
+ * states). This is a TYPE contract only — no runtime representation or
+ * conversion machinery.
+ *
+ * @template T — provider-specific admitted-item type.
+ * @typedef {(
+ *   {
+ *     output: 'valid';
+ *     reason: null;
+ *     enumeration: 'enumerable';
+ *     entries: number;
+ *     malformed: number;
+ *     tooling: number;
+ *     unsupported: number;
+ *     unattributable: number;
+ *     retained: T[];
+ *     partitionReconciled: boolean | 'not-applicable';
+ *   } | {
+ *     output: 'valid';
+ *     reason: null;
+ *     enumeration: 'not-applicable';
+ *     retained: [];
+ *     partitionReconciled: 'not-applicable';
+ *   } | {
+ *     output: 'absent' | 'not-json' | 'non-array' | 'non-object';
+ *     reason: string;
+ *     enumeration: 'unavailable';
+ *     retained: [];
+ *     partitionReconciled: 'not-applicable';
+ *   }
+ * )} AnalyzerOutcome
+ */
+
+/**
+ * One enumerated stream's accepted C1 population record (RC-2, H01 mapping).
+ * The admission components feed `admissionPartitionReconciled`; the retention
+ * components feed `retainedExcludedPartitionReconciled`. The component values
+ * are runtime-validated by the predicates' safe-integer guards (C1-F01).
+ * @typedef {{
+ *   admission: { raw: number; validApplication: number; tooling: number; malformed: number };
+ *   retention: { validApplication: number; retained: number; excluded: number };
+ * }} PopulationStream
+ */
+
+/**
+ * RC-2 — smallest useful shared population-reconciliation primitive.
+ *
+ * Evaluates the ACCEPTED C1 predicates (byte-identical, still the semantic
+ * core) for every enumerated stream the provider's contract produced.
+ * `null` marks a stream whose reconciliation is NOT-APPLICABLE under the
+ * provider's accepted contract — recorded distinctly from a FAILED
+ * reconciliation (`false`). Single-stream providers pass one entry;
+ * dual-stream providers pass two. No stream topology is encoded: entries are
+ * ordered, unnamed stream records; stream identity stays provider-local.
+ * @param {readonly (PopulationStream | null)[]} streams
+ * @returns {{ perStream: (boolean | 'not-applicable')[]; reconciled: boolean }}
+ */
+export function reconcilePopulations(streams) {
+  const perStream = streams.map((stream) =>
+    stream === null
+      ? 'not-applicable'
+      : admissionPartitionReconciled(stream.admission) &&
+        retainedExcludedPartitionReconciled(stream.retention),
+  );
+  return { perStream, reconciled: perStream.every((result) => result !== false) };
+}
