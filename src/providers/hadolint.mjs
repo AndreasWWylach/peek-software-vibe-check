@@ -133,39 +133,28 @@ const VERSION_OUTPUT_MAX = 80;
  */
 
 /**
- * RC-1 adoption: the complete analysis of one hadolint `--format json` output
- * population is the shared `AnalyzerOutcome` discriminated union, refined
- * with hadolint's provider-local extension counters (recognized parser
- * diagnostics, representation truncation, bounded-message storage — no
- * canonical slot exists for these provider-local facts). Canonical counter
- * vocabulary: `tooling` = typed-unsupported identifier/severity values
- * (C02, one combined counter — the identifier/severity split was never
- * disclosed separately), `unsupported` = valid-format diagnostics with
- * unresolved semantics (B05/F02), `unattributable` = valid entries excluded
- * from retention (B06). The unavailable variants carry NO counters.
+ * The shared outcome contract, instantiated with the hadolint admitted-item
+ * type (RC-1).
+ * @typedef {import('./execution-outcome.mjs').AnalyzerOutcome<HadolintAdmittedItem>} AnalyzerOutcomeAlias
+ */
+/**
+ * RC-1 adoption (R2-F01 refinement): `HadolintAnalysis` is DERIVED from the
+ * shared `AnalyzerOutcome` generic — the canonical field set and variant
+ * structure are declared exactly once, in `execution-outcome.mjs`. The only
+ * local refinement: hadolint's extension counters, attached to the
+ * enumerable variant only (a non-enumerable population carries no
+ * counters). Canonical counter vocabulary: `tooling` = typed-unsupported
+ * identifier/severity values (C02, one combined counter — the split was
+ * never disclosed separately), `unsupported` = valid-format diagnostics
+ * with unresolved semantics (B05/F02), `unattributable` = valid entries
+ * excluded from retention (B06).
  * @typedef {(
- *   {
- *     output: 'valid';
- *     reason: null;
- *     enumeration: 'enumerable';
- *     entries: number;
- *     malformed: number;
- *     tooling: number;
- *     unsupported: number;
- *     unattributable: number;
- *     retained: HadolintAdmittedItem[];
- *     partitionReconciled: boolean | 'not-applicable';
+ *   Extract<AnalyzerOutcomeAlias, { enumeration: 'enumerable' }> & {
  *     parserDiagnostics: number;
  *     truncated: number;
  *     messagesBounded: number;
- *   } | {
- *     output: 'absent' | 'not-json' | 'non-array';
- *     reason: string;
- *     enumeration: 'unavailable';
- *     retained: [];
- *     partitionReconciled: 'not-applicable';
  *   }
- * )} HadolintAnalysis
+ * ) | Exclude<AnalyzerOutcomeAlias, { enumeration: 'enumerable' }>} HadolintAnalysis
  */
 
 /**
@@ -808,11 +797,15 @@ export function createHadolintProvider(deps = {}) {
         (outcome.conclusion === 'non-zero-exit' && outcome.status === 1);
 
       const analysis = analyzeHadolintOutput(capture.stdout ?? '', ctx.repoRoot, plan.submitted);
-      // RC-1 narrowing: population counters exist ONLY on the enumerable
-      // variant. The shared contract makes consuming a non-enumerable
-      // population as numeric zero a compile-time error, so the disclosure
-      // counters below read through the narrowed view (an unavailable
-      // payload discloses no counters — exactly as before).
+      // R2-F02: explicit narrowing. The shared contract makes counter access
+      // on a non-enumerable population a compile-time error, so the
+      // enumerable view is narrowed ONCE; the counter-dependent blockers,
+      // completeness and limitations read it directly (no repeated
+      // `?? 0`). An unavailable payload never enters those blocks and
+      // discloses no counters — exactly as before; a measured-zero
+      // population enters them and simply produces no entries (the
+      // unavailable-vs-measured-zero distinction is preserved at the
+      // `enumeration` level).
       const population = analysis.enumeration === 'enumerable' ? analysis : null;
       const version = await probeHadolintVersion(probeRunner, ctx.repoRoot);
       const launcher = resolveBinary('hadolint');
@@ -831,29 +824,34 @@ export function createHadolintProvider(deps = {}) {
         // b8: exit 1 with an empty array — valid payload, unexplained outcome.
         blockers.push('hadolint exited 1 with an empty diagnostic array — outcome unexplained');
       }
-      // b3: recognized parser diagnostics (proven parser failure).
-      if ((population?.parserDiagnostics ?? 0) > 0) {
-        blockers.push(`hadolint ${population?.parserDiagnostics ?? 0} recognized parser diagnostic(s) — the analyzer could not parse at least part of the submitted input`);
-      }
-      // b4: malformed output entries (evidence-processing limitation).
-      if ((population?.malformed ?? 0) > 0) {
-        blockers.push(`hadolint ${population?.malformed ?? 0} malformed diagnostic entrie(s) — excluded, never findings`);
+      // b3/b4: enumerated-population limitations (narrowed once above — the
+      // extension counters exist ONLY on the enumerable variant).
+      if (population !== null) {
+        // b3: recognized parser diagnostics (proven parser failure).
+        if (population.parserDiagnostics > 0) {
+          blockers.push(`hadolint ${population.parserDiagnostics} recognized parser diagnostic(s) — the analyzer could not parse at least part of the submitted input`);
+        }
+        // b4: malformed output entries (evidence-processing limitation).
+        if (population.malformed > 0) {
+          blockers.push(`hadolint ${population.malformed} malformed diagnostic entrie(s) — excluded, never findings`);
+        }
       }
       // b5: discovery or inspection failures anywhere in the intended scope —
       // a clean reported result never erases them.
       if (plan.failures.length > 0) {
         blockers.push(discoveryFailureNote(plan.failures));
       }
-      // b6: unsupported diagnostic values (typed-unsupported identifier or
-      // severity) — tooling population, never findings, never a fallback
-      // (RC-1: one combined canonical tooling counter).
-      const tooling = population?.tooling ?? 0;
-      if (tooling > 0) {
-        blockers.push(`hadolint ${tooling} unsupported diagnostic value(s) (identifier or severity outside the supported sets) — excluded`);
-      }
-      // b7: unattributable diagnostic entries.
-      if ((population?.unattributable ?? 0) > 0) {
-        blockers.push(`hadolint ${population?.unattributable ?? 0} diagnostic entrie(s) could not be attributed to a submitted file — excluded`);
+      if (population !== null) {
+        // b6: unsupported diagnostic values (typed-unsupported identifier or
+        // severity) — tooling population, never findings, never a fallback
+        // (RC-1: one combined canonical tooling counter).
+        if (population.tooling > 0) {
+          blockers.push(`hadolint ${population.tooling} unsupported diagnostic value(s) (identifier or severity outside the supported sets) — excluded`);
+        }
+        // b7: unattributable diagnostic entries.
+        if (population.unattributable > 0) {
+          blockers.push(`hadolint ${population.unattributable} diagnostic entrie(s) could not be attributed to a submitted file — excluded`);
+        }
       }
 
       // D02 completeness — describes the RETURNED diagnostic population.
@@ -869,35 +867,37 @@ export function createHadolintProvider(deps = {}) {
 
       /** @type {string[]} */
       const limitations = [];
-      if (analysis.enumeration !== 'enumerable') {
+      if (population === null) {
         limitations.push(`hadolint produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`);
-      } else if (population !== null && population.entries === 0 && outcome.conclusion === 'zero-exit') {
-        // F01: the clean-outcome note requires the AUTHORITATIVE zero-exit
-        // conclusion (valid status 0, no signal) AND a valid empty array —
-        // unsupported exits, missing/malformed observations and signal
-        // termination never produce clean-outcome language.
-        limitations.push('hadolint clean reported outcome — per-file completion is not established under the flat-array contract');
-      }
-      if ((population?.parserDiagnostics ?? 0) > 0) {
-        limitations.push(`hadolint ${population?.parserDiagnostics ?? 0} recognized parser diagnostic(s) — the analyzer could not parse at least part of the submitted input; applicability is unresolved`);
-      }
-      if ((population?.malformed ?? 0) > 0) {
-        limitations.push(`hadolint ${population?.malformed ?? 0} malformed diagnostic entrie(s) — excluded, never findings`);
-      }
-      if (tooling > 0) {
-        limitations.push(`hadolint ${tooling} unsupported diagnostic value(s) (identifier or severity outside the supported sets) — excluded`);
-      }
-      if ((population?.unsupported ?? 0) > 0) {
-        limitations.push(`hadolint ${population?.unsupported ?? 0} diagnostic(s) with unrecognized or unresolved semantics — reported without quality-rule authority`);
-      }
-      if ((population?.unattributable ?? 0) > 0) {
-        limitations.push(`hadolint ${population?.unattributable ?? 0} diagnostic entrie(s) could not be attributed to a submitted file — excluded`);
-      }
-      if ((population?.truncated ?? 0) > 0) {
-        limitations.push(`hadolint ${population?.truncated ?? 0} diagnostic title(s) truncated to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
-      }
-      if ((population?.messagesBounded ?? 0) > 0) {
-        limitations.push(`hadolint ${population?.messagesBounded ?? 0} diagnostic message(s) bounded to ${REPRESENTATION_BOUNDS.message} chars for safe storage`);
+      } else {
+        if (population.entries === 0 && outcome.conclusion === 'zero-exit') {
+          // F01: the clean-outcome note requires the AUTHORITATIVE zero-exit
+          // conclusion (valid status 0, no signal) AND a valid empty array —
+          // unsupported exits, missing/malformed observations and signal
+          // termination never produce clean-outcome language.
+          limitations.push('hadolint clean reported outcome — per-file completion is not established under the flat-array contract');
+        }
+        if (population.parserDiagnostics > 0) {
+          limitations.push(`hadolint ${population.parserDiagnostics} recognized parser diagnostic(s) — the analyzer could not parse at least part of the submitted input; applicability is unresolved`);
+        }
+        if (population.malformed > 0) {
+          limitations.push(`hadolint ${population.malformed} malformed diagnostic entrie(s) — excluded, never findings`);
+        }
+        if (population.tooling > 0) {
+          limitations.push(`hadolint ${population.tooling} unsupported diagnostic value(s) (identifier or severity outside the supported sets) — excluded`);
+        }
+        if (population.unsupported > 0) {
+          limitations.push(`hadolint ${population.unsupported} diagnostic(s) with unrecognized or unresolved semantics — reported without quality-rule authority`);
+        }
+        if (population.unattributable > 0) {
+          limitations.push(`hadolint ${population.unattributable} diagnostic entrie(s) could not be attributed to a submitted file — excluded`);
+        }
+        if (population.truncated > 0) {
+          limitations.push(`hadolint ${population.truncated} diagnostic title(s) truncated to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
+        }
+        if (population.messagesBounded > 0) {
+          limitations.push(`hadolint ${population.messagesBounded} diagnostic message(s) bounded to ${REPRESENTATION_BOUNDS.message} chars for safe storage`);
+        }
       }
       if (plan.failures.length > 0) {
         limitations.push(discoveryFailureNote(plan.failures));
