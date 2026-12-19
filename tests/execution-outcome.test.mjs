@@ -29,6 +29,16 @@ import {
 /** @typedef {import('../src/providers/execution-outcome.mjs').ProcessConclusion} ProcessConclusion */
 /** @typedef {import('../src/providers/execution-outcome.mjs').AnalyzerOutcome<{ code: string }>} ItemOutcome */
 
+/**
+ * R1-F01 helper: a typed acceptance boundary that exercises fresh-literal
+ * checking — ONLY valid `AnalyzerOutcome` variants may pass this call.
+ * @param {ItemOutcome} outcome
+ * @returns {ItemOutcome}
+ */
+function acceptOutcome(outcome) {
+  return outcome;
+}
+
 test('C1/A01: exhaustive cross-product matrix — every status × signal cell has its deterministic conclusion', () => {
   /** @type {Array<[unknown, unknown, ProcessConclusion]>} */
   const matrix = [
@@ -387,7 +397,7 @@ test('RC-2: failed reconciliation is distinct from not-applicable reconciliation
     retention: { validApplication: 4, retained: 2, excluded: 2 },
   };
   assert.deepEqual(reconcilePopulations([mismatched]), { perStream: [false], reconciled: false });
-  assert.deepEqual(reconcilePopulations([null]), { perStream: ['not-applicable'], reconciled: true });
+  assert.deepEqual(reconcilePopulations([null]), { perStream: ['not-applicable'], reconciled: 'not-applicable' });
   assert.deepEqual(reconcilePopulations([valid, null]), {
     perStream: [true, 'not-applicable'],
     reconciled: true,
@@ -396,7 +406,99 @@ test('RC-2: failed reconciliation is distinct from not-applicable reconciliation
     perStream: [false, 'not-applicable'],
     reconciled: false,
   }, 'a failed stream is never masked by a not-applicable sibling');
-  assert.deepEqual(reconcilePopulations([]), { perStream: [], reconciled: true });
+  assert.deepEqual(reconcilePopulations([]), { perStream: [], reconciled: 'not-applicable' });
+});
+
+test('R1-F02: cross-partition disagreement refuses reconciliation — both predicates individually succeed', () => {
+  const disagreeing = {
+    admission: { raw: 5, validApplication: 4, tooling: 0, malformed: 1 },
+    retention: { validApplication: 3, retained: 2, excluded: 1 },
+  };
+  // Discriminating pre-condition: EACH C1 predicate succeeds on its own
+  // partition — only the shared application population disagrees (4 vs 3).
+  assert.equal(admissionPartitionReconciled(disagreeing.admission), true);
+  assert.equal(retainedExcludedPartitionReconciled(disagreeing.retention), true);
+  assert.deepEqual(reconcilePopulations([disagreeing]), {
+    perStream: [false],
+    reconciled: false,
+  }, 'cross-partition disagreement is never silently reconciled');
+  const agreeing = {
+    admission: { raw: 5, validApplication: 4, tooling: 0, malformed: 1 },
+    retention: { validApplication: 4, retained: 2, excluded: 2 },
+  };
+  assert.deepEqual(reconcilePopulations([agreeing]), { perStream: [true], reconciled: true });
+});
+
+test('R1-F03: aggregate reconciliation preserves failed / reconciled / not-applicable', () => {
+  const ok = {
+    admission: { raw: 1, validApplication: 1, tooling: 0, malformed: 0 },
+    retention: { validApplication: 1, retained: 1, excluded: 0 },
+  };
+  const bad = {
+    admission: { raw: 2, validApplication: 1, tooling: 0, malformed: 0 },
+    retention: { validApplication: 1, retained: 1, excluded: 0 },
+  };
+  // Any applicable stream fails → false (never masked by siblings).
+  assert.deepEqual(reconcilePopulations([ok, bad]), { perStream: [true, false], reconciled: false });
+  assert.deepEqual(reconcilePopulations([bad, null]), { perStream: [false, 'not-applicable'], reconciled: false });
+  // At least one applicable stream, all applicable streams reconcile → true.
+  assert.deepEqual(reconcilePopulations([ok]), { perStream: [true], reconciled: true });
+  assert.deepEqual(reconcilePopulations([ok, null]), { perStream: [true, 'not-applicable'], reconciled: true });
+  // No applicable streams → 'not-applicable' (never true).
+  assert.deepEqual(reconcilePopulations([]), { perStream: [], reconciled: 'not-applicable' });
+  assert.deepEqual(reconcilePopulations([null]), { perStream: ['not-applicable'], reconciled: 'not-applicable' });
+  assert.deepEqual(reconcilePopulations([null, null]), {
+    perStream: ['not-applicable', 'not-applicable'],
+    reconciled: 'not-applicable',
+  });
+});
+
+test('R1-F01: negative type contract — invalid variants and unsafe counter consumption are compile-time rejected', () => {
+  // Compile-time-only evidence, verified by `npm run typecheck`.
+  // This file is inside the typecheck scope (tsconfig.json:
+  // "include": ["bin", "src", "tests"]). Every @ts-expect-error directive
+  // below is self-verifying: if its line ever stops producing a compile
+  // error, the directive becomes unused and the typecheck FAILS.
+  /** @type {ItemOutcome} */
+  const unavailableFixture = {
+    output: 'not-json',
+    reason: 'analyzer output is not JSON',
+    enumeration: 'unavailable',
+    retained: [],
+    partitionReconciled: 'not-applicable',
+  };
+  /** @type {ItemOutcome} */
+  const notApplicableFixture = {
+    output: 'valid',
+    reason: null,
+    enumeration: 'not-applicable',
+    retained: [],
+    partitionReconciled: 'not-applicable',
+  };
+
+  // @ts-expect-error — unsafe consumption of a non-enumerable population's counters
+  const unsafeEntries = unavailableFixture.entries;
+
+  // @ts-expect-error — narrowed 'unavailable' variant still carries no counters
+  const unavailableCounter = unavailableFixture.enumeration === 'unavailable' ? unavailableFixture.entries : -1;
+
+  // @ts-expect-error — narrowed 'not-applicable' variant still carries no counters
+  const notApplicableCounter = notApplicableFixture.enumeration === 'not-applicable' ? notApplicableFixture.entries : -1;
+
+  // Invalid enumeration/counter combinations are rejected at the parameter
+  // boundary (fresh-literal excess/missing-property checking).
+  // @ts-expect-error — an 'unavailable' outcome can never carry an enumerated population
+  acceptOutcome({ output: 'absent', reason: 'payload unusable', enumeration: 'unavailable', retained: [], partitionReconciled: 'not-applicable', entries: 1 });
+
+  // @ts-expect-error — an 'enumerable' outcome missing its mandatory counters
+  acceptOutcome({ output: 'valid', reason: null, enumeration: 'enumerable', retained: [] });
+
+  // Runtime sanity only — the invalid accesses above are compile-time facts.
+  // At runtime the non-enumerable variants carry no `entries` property, so
+  // every rejected access evaluates to undefined.
+  assert.equal(unsafeEntries, undefined);
+  assert.equal(unavailableCounter, undefined);
+  assert.equal(notApplicableCounter, undefined);
 });
 
 test('RC-2: C1-F01 safe-integer guards are preserved through the primitive', () => {

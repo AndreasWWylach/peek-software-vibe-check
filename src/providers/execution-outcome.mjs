@@ -313,15 +313,36 @@ export const REPRESENTATION_BOUNDS = Object.freeze({ title: 300, message: 1000, 
  * reconciliation (`false`). Single-stream providers pass one entry;
  * dual-stream providers pass two. No stream topology is encoded: entries are
  * ordered, unnamed stream records; stream identity stays provider-local.
+ *
+ * Cross-partition consistency (R1-F02): the shared `validApplication`
+ * population must agree between a stream's admission and retention
+ * partitions. A disagreement refuses reconciliation (`false`) — the accepted
+ * C1 predicates are never called with a manufactured value and remain
+ * byte-identical.
+ *
+ * Aggregate semantics (R1-F03): `reconciled` is `false` when ANY applicable
+ * stream fails; `true` only when at least one applicable stream exists and
+ * ALL applicable streams reconcile; `'not-applicable'` when NO applicable
+ * stream exists. Per-stream results are preserved in `perStream`; a
+ * not-applicable sibling never masks a failed stream and never upgrades an
+ * entirely inapplicable aggregate to success.
  * @param {readonly (PopulationStream | null)[]} streams
- * @returns {{ perStream: (boolean | 'not-applicable')[]; reconciled: boolean }}
+ * @returns {{ perStream: (boolean | 'not-applicable')[]; reconciled: boolean | 'not-applicable' }}
  */
 export function reconcilePopulations(streams) {
-  const perStream = streams.map((stream) =>
-    stream === null
+  const perStream = streams.map((stream) => {
+    if (stream === null) return 'not-applicable';
+    const { admission, retention } = stream;
+    if (admission.validApplication !== retention.validApplication) return false;
+    return (
+      admissionPartitionReconciled(admission) &&
+      retainedExcludedPartitionReconciled(retention)
+    );
+  });
+  const applicable = perStream.filter((result) => result !== 'not-applicable');
+  const reconciled =
+    applicable.length === 0
       ? 'not-applicable'
-      : admissionPartitionReconciled(stream.admission) &&
-        retainedExcludedPartitionReconciled(stream.retention),
-  );
-  return { perStream, reconciled: perStream.every((result) => result !== false) };
+      : applicable.every((result) => result === true);
+  return { perStream, reconciled };
 }
