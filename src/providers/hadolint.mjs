@@ -39,15 +39,24 @@
  * actual submission membership). All findings stay ADVISORY — hadolint
  * diagnostics never acquire scoring or code-modifying remediation authority
  * (D01: the shared `applyDockerContext` preserves `ADD --checksum` controls).
+ *
+ * WP1-R2 (Hadolint pilot, RC-1/RC-2/RC-5 adoption): the analysis record now
+ * conforms to the shared `AnalyzerOutcome` discriminated union
+ * (enumerable/unavailable), partition accounting flows through the shared
+ * `reconcilePopulations` primitive (single stream — no second stream is
+ * manufactured), and the representation bounds come from the shared
+ * `REPRESENTATION_BOUNDS` policy. Provider-local population definitions,
+ * parser classification, attribution, status precedence, authority
+ * decisions and truncation semantics are preserved unchanged.
  */
 import { readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { commandAvailable, resolveBinary, runCommandCapture } from '../proc.mjs';
 import { isIgnoredDir } from '../ignore.mjs';
 import {
-  admissionPartitionReconciled,
+  REPRESENTATION_BOUNDS,
   classifyProcessOutcome,
-  retainedExcludedPartitionReconciled,
+  reconcilePopulations,
 } from './execution-outcome.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
@@ -105,12 +114,6 @@ const RECOGNIZED_ORDINARY_RULES = new Set([
   'SC2164', // empirical capture (cd || exit — ordinary ShellCheck)
 ]);
 
-/** Presentation bound for finding titles (S09 precedent: representation, not validity). */
-const MESSAGE_TITLE_MAX = 300;
-
-/** Storage bound for the original diagnostic message (F07: bounded raw diagnostic storage — the parser-class prefix is always preserved). */
-const MESSAGE_MAX_CHARS = 1000;
-
 /** The observed `hadolint --version` shape ("Haskell Dockerfile Linter 2.12.0") — only the exact observed shape establishes a declared version. */
 const VERSION_OUTPUT_RE = /^Haskell Dockerfile Linter (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/;
 const VERSION_OUTPUT_MAX = 80;
@@ -130,23 +133,39 @@ const VERSION_OUTPUT_MAX = 80;
  */
 
 /**
- * The complete analysis of one hadolint `--format json` output population.
- * @typedef {Object} HadolintAnalysis
- * @property {'absent' | 'not-json' | 'non-array' | 'valid-array'} output
- * @property {string | null} reason
- * @property {number} entries — raw enumerated entries (valid-array only).
- * @property {number} malformed
- * @property {number} unsupportedIdentifier
- * @property {number} unsupportedSeverity
- * @property {number} parserDiagnostics
- * @property {number} unresolvedSemantics
- * @property {number} unattributable — valid entries excluded from retention (B06).
- * @property {number} truncated — admitted diagnostics exceeding the presentation bound.
- * @property {number} messagesBounded — diagnostics whose stored message hit the storage bound.
- * @property {HadolintAdmittedItem[]} retained
- * @property {number} excluded
- * @property {{ raw: number; validApplication: number; tooling: number; malformed: number; retained: number; excluded: number } | null} partition
- * @property {boolean} partitionReconciled
+ * RC-1 adoption: the complete analysis of one hadolint `--format json` output
+ * population is the shared `AnalyzerOutcome` discriminated union, refined
+ * with hadolint's provider-local extension counters (recognized parser
+ * diagnostics, representation truncation, bounded-message storage — no
+ * canonical slot exists for these provider-local facts). Canonical counter
+ * vocabulary: `tooling` = typed-unsupported identifier/severity values
+ * (C02, one combined counter — the identifier/severity split was never
+ * disclosed separately), `unsupported` = valid-format diagnostics with
+ * unresolved semantics (B05/F02), `unattributable` = valid entries excluded
+ * from retention (B06). The unavailable variants carry NO counters.
+ * @typedef {(
+ *   {
+ *     output: 'valid';
+ *     reason: null;
+ *     enumeration: 'enumerable';
+ *     entries: number;
+ *     malformed: number;
+ *     tooling: number;
+ *     unsupported: number;
+ *     unattributable: number;
+ *     retained: HadolintAdmittedItem[];
+ *     partitionReconciled: boolean | 'not-applicable';
+ *     parserDiagnostics: number;
+ *     truncated: number;
+ *     messagesBounded: number;
+ *   } | {
+ *     output: 'absent' | 'not-json' | 'non-array';
+ *     reason: string;
+ *     enumeration: 'unavailable';
+ *     retained: [];
+ *     partitionReconciled: 'not-applicable';
+ *   }
+ * )} HadolintAnalysis
  */
 
 /**
@@ -190,28 +209,14 @@ const VERSION_OUTPUT_MAX = 80;
  */
 export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
   const text = String(stdout ?? '').trim();
-  /** @type {HadolintAnalysis} */
-  const analysis = {
-    output: 'absent',
-    reason: null,
-    entries: 0,
-    malformed: 0,
-    unsupportedIdentifier: 0,
-    unsupportedSeverity: 0,
-    parserDiagnostics: 0,
-    unresolvedSemantics: 0,
-    unattributable: 0,
-    truncated: 0,
-    messagesBounded: 0,
-    retained: [],
-    excluded: 0,
-    partition: null,
-    partitionReconciled: false,
-  };
   if (!text) {
-    analysis.output = 'absent';
-    analysis.reason = 'hadolint produced no output';
-    return analysis;
+    return /** @type {HadolintAnalysis} */ ({
+      output: 'absent',
+      reason: 'hadolint produced no output',
+      enumeration: 'unavailable',
+      retained: [],
+      partitionReconciled: 'not-applicable',
+    });
   }
 
   /** @type {unknown} */
@@ -219,16 +224,23 @@ export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
   try {
     parsed = JSON.parse(text);
   } catch {
-    analysis.output = 'not-json';
-    analysis.reason = 'hadolint output is not JSON';
-    return analysis;
+    return /** @type {HadolintAnalysis} */ ({
+      output: 'not-json',
+      reason: 'hadolint output is not JSON',
+      enumeration: 'unavailable',
+      retained: [],
+      partitionReconciled: 'not-applicable',
+    });
   }
   if (!Array.isArray(parsed)) {
-    analysis.output = 'non-array';
-    analysis.reason = 'hadolint output is not a JSON array';
-    return analysis;
+    return /** @type {HadolintAnalysis} */ ({
+      output: 'non-array',
+      reason: 'hadolint output is not a JSON array',
+      enumeration: 'unavailable',
+      retained: [],
+      partitionReconciled: 'not-applicable',
+    });
   }
-  analysis.output = 'valid-array';
 
   const root = normalize(repoRoot);
   const rootBoundary = root.endsWith(sep) ? root : root + sep;
@@ -236,10 +248,24 @@ export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
   const submittedSet =
     submitted === null ? null : new Set(submitted.map((entry) => normalize(entry.abs)));
 
+  // RC-1: enumeration counters are locals; the canonical enumerable record
+  // is constructed ONCE at the end, so invalid intermediate states (e.g. an
+  // unavailable outcome carrying counters) are unrepresentable.
+  /** @type {HadolintAdmittedItem[]} */
+  const retained = [];
+  let entries = 0;
+  let malformed = 0;
+  let tooling = 0;
+  let parserDiagnostics = 0;
+  let unsupported = 0;
+  let unattributable = 0;
+  let truncated = 0;
+  let messagesBounded = 0;
+
   for (const entry of parsed) {
-    analysis.entries += 1;
+    entries += 1;
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
-      analysis.malformed += 1;
+      malformed += 1;
       continue;
     }
     const d = /** @type {Record<string, unknown>} */ (entry);
@@ -248,19 +274,19 @@ export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
     // field TYPE or structurally invalid required field → malformed (never a
     // finding, never echoed).
     if (typeof d.code !== 'string') {
-      analysis.malformed += 1;
+      malformed += 1;
       continue;
     }
     if (typeof d.level !== 'string') {
-      analysis.malformed += 1;
+      malformed += 1;
       continue;
     }
     if (typeof d.file !== 'string' || d.file.length === 0) {
-      analysis.malformed += 1;
+      malformed += 1;
       continue;
     }
     if (typeof d.message !== 'string') {
-      analysis.malformed += 1;
+      malformed += 1;
       continue;
     }
     const lineRaw = d.line;
@@ -268,20 +294,22 @@ export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
     const columnRaw = d.column;
     const columnOk = columnRaw === undefined || columnRaw === null || (typeof columnRaw === 'number' && Number.isSafeInteger(columnRaw) && columnRaw > 0);
     if (!lineOk || !columnOk) {
-      analysis.malformed += 1;
+      malformed += 1;
       continue;
     }
 
     // C02 #2/#3: correctly typed but UNSUPPORTED identifier / severity →
     // tooling population (never malformed, never findings, no fallback).
+    // RC-1: the canonical contract carries ONE combined tooling counter;
+    // the identifier/severity split was never disclosed separately.
     const code = d.code;
     if (!HADOLINT_CODE_RE.test(code)) {
-      analysis.unsupportedIdentifier += 1;
+      tooling += 1;
       continue;
     }
     const level = d.level;
     if (!HADOLINT_LEVELS.has(level)) {
-      analysis.unsupportedSeverity += 1;
+      tooling += 1;
       continue;
     }
 
@@ -292,14 +320,15 @@ export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
     let category;
     if (code === 'SC1072' || (code === 'DL1000' && DL1000_PARSER_MSG_RE.test(d.message))) {
       category = 'parser';
-      analysis.parserDiagnostics += 1;
+      parserDiagnostics += 1;
     } else if (RECOGNIZED_ORDINARY_RULES.has(code)) {
       category = 'ordinary';
     } else {
       // Includes DL1000 with an UNRECOGNIZED message and unknown DL/SC codes:
-      // unresolved parser/diagnostic semantics — restricted authority.
+      // unresolved parser/diagnostic semantics — restricted authority
+      // (RC-1: counted in the canonical `unsupported` counter).
       category = 'unresolved';
-      analysis.unresolvedSemantics += 1;
+      unsupported += 1;
     }
 
     // B06: attribution = normalized lexical containment + submission
@@ -318,13 +347,13 @@ export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
       }
     }
     if (attributedFile === null) {
-      analysis.unattributable += 1;
+      unattributable += 1;
       continue;
     }
 
-    if (d.message.length > MESSAGE_TITLE_MAX) analysis.truncated += 1;
-    if (d.message.length > MESSAGE_MAX_CHARS) analysis.messagesBounded += 1;
-    analysis.retained.push({
+    if (d.message.length > REPRESENTATION_BOUNDS.title) truncated += 1;
+    if (d.message.length > REPRESENTATION_BOUNDS.message) messagesBounded += 1;
+    retained.push({
       file: attributedFile,
       code,
       level,
@@ -336,31 +365,35 @@ export function analyzeHadolintOutput(stdout, repoRoot, submitted) {
     });
   }
 
-  // C1 partition invariants consumed verbatim (enumerable array only).
-  const tooling = analysis.unsupportedIdentifier + analysis.unsupportedSeverity;
-  const validApplication = analysis.retained.length + analysis.unattributable;
-  analysis.excluded = analysis.unattributable;
-  analysis.partition = {
-    raw: analysis.entries,
-    validApplication,
-    tooling,
-    malformed: analysis.malformed,
-    retained: analysis.retained.length,
-    excluded: analysis.unattributable,
+  // C1 partition invariants via the shared reconciliation primitive (RC-2):
+  // the canonical PopulationStream shape replaces the provider-local flat
+  // partition record, and the accepted predicates are consumed ONLY through
+  // `reconcilePopulations` — a single stream, no second stream manufactured.
+  const validApplication = retained.length + unattributable;
+  /** @type {import('./execution-outcome.mjs').PopulationStream} */
+  const partition = {
+    admission: { raw: entries, validApplication, tooling, malformed },
+    retention: { validApplication, retained: retained.length, excluded: unattributable },
   };
-  analysis.partitionReconciled =
-    admissionPartitionReconciled({
-      raw: analysis.entries,
-      validApplication,
-      tooling,
-      malformed: analysis.malformed,
-    }) &&
-    retainedExcludedPartitionReconciled({
-      validApplication,
-      retained: analysis.retained.length,
-      excluded: analysis.unattributable,
-    });
-  return analysis;
+  const reconciliation = reconcilePopulations([partition]);
+  // Exactly one non-null stream: the aggregate is never 'not-applicable'.
+  const partitionReconciled = reconciliation.reconciled === true;
+
+  return {
+    output: 'valid',
+    reason: null,
+    enumeration: 'enumerable',
+    entries,
+    malformed,
+    tooling,
+    unsupported,
+    unattributable,
+    retained,
+    partitionReconciled,
+    parserDiagnostics,
+    truncated,
+    messagesBounded,
+  };
 }
 
 /**
@@ -401,11 +434,11 @@ function admissionToFinding(item, _repoRoot) {
     pillar: 'runtime',
     teardownId: null,
     // Hadolint's message is both the description and the actionable guidance.
-    title: item.message.length > MESSAGE_TITLE_MAX ? item.message.slice(0, MESSAGE_TITLE_MAX) : item.message,
+    title: item.message.length > REPRESENTATION_BOUNDS.title ? item.message.slice(0, REPRESENTATION_BOUNDS.title) : item.message,
     // Original diagnostic evidence preserved for downstream assessment
     // (D01 grade B reads the message; the parser-class prefix is at the
     // start and always survives the storage bound).
-    message: item.message.length > MESSAGE_MAX_CHARS ? item.message.slice(0, MESSAGE_MAX_CHARS) : item.message,
+    message: item.message.length > REPRESENTATION_BOUNDS.message ? item.message.slice(0, REPRESENTATION_BOUNDS.message) : item.message,
     fixSummary: null,
     source: { provider: 'hadolint', ruleId: item.code },
     dependency: null,
@@ -775,6 +808,12 @@ export function createHadolintProvider(deps = {}) {
         (outcome.conclusion === 'non-zero-exit' && outcome.status === 1);
 
       const analysis = analyzeHadolintOutput(capture.stdout ?? '', ctx.repoRoot, plan.submitted);
+      // RC-1 narrowing: population counters exist ONLY on the enumerable
+      // variant. The shared contract makes consuming a non-enumerable
+      // population as numeric zero a compile-time error, so the disclosure
+      // counters below read through the narrowed view (an unavailable
+      // payload discloses no counters — exactly as before).
+      const population = analysis.enumeration === 'enumerable' ? analysis : null;
       const version = await probeHadolintVersion(probeRunner, ctx.repoRoot);
       const launcher = resolveBinary('hadolint');
 
@@ -784,21 +823,21 @@ export function createHadolintProvider(deps = {}) {
       if (!compatible) {
         // b1: incompatible or invalid process outcome.
         blockers.push(`hadolint invocation outcome: ${outcome.reason}`);
-      } else if (analysis.output !== 'valid-array') {
+      } else if (analysis.enumeration !== 'enumerable') {
         // b2: unusable diagnostic payload — cause unestablished (B03:
         // NEVER an established input-file failure).
         blockers.push(`hadolint produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`);
-      } else if (analysis.entries === 0 && outcome.status === 1) {
+      } else if (population !== null && population.entries === 0 && outcome.status === 1) {
         // b8: exit 1 with an empty array — valid payload, unexplained outcome.
         blockers.push('hadolint exited 1 with an empty diagnostic array — outcome unexplained');
       }
       // b3: recognized parser diagnostics (proven parser failure).
-      if (analysis.parserDiagnostics > 0) {
-        blockers.push(`hadolint ${analysis.parserDiagnostics} recognized parser diagnostic(s) — the analyzer could not parse at least part of the submitted input`);
+      if ((population?.parserDiagnostics ?? 0) > 0) {
+        blockers.push(`hadolint ${population?.parserDiagnostics ?? 0} recognized parser diagnostic(s) — the analyzer could not parse at least part of the submitted input`);
       }
       // b4: malformed output entries (evidence-processing limitation).
-      if (analysis.malformed > 0) {
-        blockers.push(`hadolint ${analysis.malformed} malformed diagnostic entrie(s) — excluded, never findings`);
+      if ((population?.malformed ?? 0) > 0) {
+        blockers.push(`hadolint ${population?.malformed ?? 0} malformed diagnostic entrie(s) — excluded, never findings`);
       }
       // b5: discovery or inspection failures anywhere in the intended scope —
       // a clean reported result never erases them.
@@ -806,14 +845,15 @@ export function createHadolintProvider(deps = {}) {
         blockers.push(discoveryFailureNote(plan.failures));
       }
       // b6: unsupported diagnostic values (typed-unsupported identifier or
-      // severity) — tooling population, never findings, never a fallback.
-      const tooling = analysis.unsupportedIdentifier + analysis.unsupportedSeverity;
+      // severity) — tooling population, never findings, never a fallback
+      // (RC-1: one combined canonical tooling counter).
+      const tooling = population?.tooling ?? 0;
       if (tooling > 0) {
         blockers.push(`hadolint ${tooling} unsupported diagnostic value(s) (identifier or severity outside the supported sets) — excluded`);
       }
       // b7: unattributable diagnostic entries.
-      if (analysis.unattributable > 0) {
-        blockers.push(`hadolint ${analysis.unattributable} diagnostic entrie(s) could not be attributed to a submitted file — excluded`);
+      if ((population?.unattributable ?? 0) > 0) {
+        blockers.push(`hadolint ${population?.unattributable ?? 0} diagnostic entrie(s) could not be attributed to a submitted file — excluded`);
       }
 
       // D02 completeness — describes the RETURNED diagnostic population.
@@ -823,41 +863,41 @@ export function createHadolintProvider(deps = {}) {
       // `complete` is unreachable under the flat-array contract.
       /** @type {'complete' | 'partial' | 'unknown'} */
       let completeness = 'unknown';
-      if (analysis.output === 'valid-array' && (analysis.parserDiagnostics > 0 || analysis.malformed > 0 || tooling > 0)) {
+      if (population !== null && (population.parserDiagnostics > 0 || population.malformed > 0 || population.tooling > 0)) {
         completeness = 'partial';
       }
 
       /** @type {string[]} */
       const limitations = [];
-      if (analysis.output !== 'valid-array') {
+      if (analysis.enumeration !== 'enumerable') {
         limitations.push(`hadolint produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`);
-      } else if (analysis.entries === 0 && outcome.conclusion === 'zero-exit') {
+      } else if (population !== null && population.entries === 0 && outcome.conclusion === 'zero-exit') {
         // F01: the clean-outcome note requires the AUTHORITATIVE zero-exit
         // conclusion (valid status 0, no signal) AND a valid empty array —
         // unsupported exits, missing/malformed observations and signal
         // termination never produce clean-outcome language.
         limitations.push('hadolint clean reported outcome — per-file completion is not established under the flat-array contract');
       }
-      if (analysis.parserDiagnostics > 0) {
-        limitations.push(`hadolint ${analysis.parserDiagnostics} recognized parser diagnostic(s) — the analyzer could not parse at least part of the submitted input; applicability is unresolved`);
+      if ((population?.parserDiagnostics ?? 0) > 0) {
+        limitations.push(`hadolint ${population?.parserDiagnostics ?? 0} recognized parser diagnostic(s) — the analyzer could not parse at least part of the submitted input; applicability is unresolved`);
       }
-      if (analysis.malformed > 0) {
-        limitations.push(`hadolint ${analysis.malformed} malformed diagnostic entrie(s) — excluded, never findings`);
+      if ((population?.malformed ?? 0) > 0) {
+        limitations.push(`hadolint ${population?.malformed ?? 0} malformed diagnostic entrie(s) — excluded, never findings`);
       }
       if (tooling > 0) {
         limitations.push(`hadolint ${tooling} unsupported diagnostic value(s) (identifier or severity outside the supported sets) — excluded`);
       }
-      if (analysis.unresolvedSemantics > 0) {
-        limitations.push(`hadolint ${analysis.unresolvedSemantics} diagnostic(s) with unrecognized or unresolved semantics — reported without quality-rule authority`);
+      if ((population?.unsupported ?? 0) > 0) {
+        limitations.push(`hadolint ${population?.unsupported ?? 0} diagnostic(s) with unrecognized or unresolved semantics — reported without quality-rule authority`);
       }
-      if (analysis.unattributable > 0) {
-        limitations.push(`hadolint ${analysis.unattributable} diagnostic entrie(s) could not be attributed to a submitted file — excluded`);
+      if ((population?.unattributable ?? 0) > 0) {
+        limitations.push(`hadolint ${population?.unattributable ?? 0} diagnostic entrie(s) could not be attributed to a submitted file — excluded`);
       }
-      if (analysis.truncated > 0) {
-        limitations.push(`hadolint ${analysis.truncated} diagnostic title(s) truncated to ${MESSAGE_TITLE_MAX} chars for safe representation`);
+      if ((population?.truncated ?? 0) > 0) {
+        limitations.push(`hadolint ${population?.truncated ?? 0} diagnostic title(s) truncated to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
       }
-      if (analysis.messagesBounded > 0) {
-        limitations.push(`hadolint ${analysis.messagesBounded} diagnostic message(s) bounded to ${MESSAGE_MAX_CHARS} chars for safe storage`);
+      if ((population?.messagesBounded ?? 0) > 0) {
+        limitations.push(`hadolint ${population?.messagesBounded ?? 0} diagnostic message(s) bounded to ${REPRESENTATION_BOUNDS.message} chars for safe storage`);
       }
       if (plan.failures.length > 0) {
         limitations.push(discoveryFailureNote(plan.failures));

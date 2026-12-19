@@ -39,6 +39,32 @@ import { renderFixPrompts } from '../src/fix-prompts.mjs';
 /** @typedef {import('../src/types.mjs').RunContext} RunContext */
 /** @typedef {import('../src/types.mjs').Finding} Finding */
 
+/**
+ * R2 RC-1 adoption proof: the shared acceptance boundary. Hadolint analysis
+ * records must be structurally assignable to the canonical
+ * `AnalyzerOutcome` contract — these calls compile only while that holds
+ * (`npm run typecheck` enforces it; the R1-F01 fixtures prove the contract
+ * rejects invalid variants).
+ * @param {import('../src/providers/execution-outcome.mjs').AnalyzerOutcome<unknown>} outcome
+ * @returns {import('../src/providers/execution-outcome.mjs').AnalyzerOutcome<unknown>}
+ */
+function acceptSharedOutcome(outcome) {
+  return outcome;
+}
+
+/**
+ * Narrow an analysis record to its enumerable variant. The fixtures above
+ * always enumerate a valid array — a non-enumerable result would be a test
+ * bug and fails here. (The shared contract makes counter access on the
+ * union a compile-time error, so tests narrow explicitly.)
+ * @param {ReturnType<typeof analyzeHadolintOutput>} analysis
+ * @returns {Extract<ReturnType<typeof analyzeHadolintOutput>, { enumeration: 'enumerable' }>}
+ */
+function enumerableOf(analysis) {
+  if (analysis.enumeration !== 'enumerable') throw new Error('fixture expected an enumerable analysis');
+  return analysis;
+}
+
 /** A complete 64-character hexadecimal digest (syntactically complete, never verified). */
 const SHA256_64 = '1ca5ca4ed44656cf6a169e24eaa3d1aa551f6ee408ac5d2b88cf799bfd25d832';
 
@@ -600,9 +626,10 @@ test('C3B: structural field violations are malformed — valid siblings survive'
     '/repo',
     [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }],
   );
-  assert.equal(analysis.malformed, 4, 'type violations and non-positive coordinates are malformed');
-  assert.equal(analysis.retained.length, 1, 'the valid sibling survives');
-  assert.ok(analysis.partitionReconciled, 'partitions reconcile exactly');
+  const enumerated = enumerableOf(analysis);
+  assert.equal(enumerated.malformed, 4, 'type violations and non-positive coordinates are malformed');
+  assert.equal(enumerated.retained.length, 1, 'the valid sibling survives');
+  assert.ok(enumerated.partitionReconciled, 'partitions reconcile exactly');
 });
 
 test('C3B MT22r: unsupported identifier is tooling evidence, never malformed', async () => {
@@ -793,13 +820,16 @@ test('C3B: C1 partition invariants hold across a mixed population', () => {
     '/repo',
     [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }],
   );
-  assert.equal(analysis.entries, 5);
-  assert.equal(analysis.retained.length, 1);
-  assert.equal(analysis.unattributable, 2);
-  assert.equal(analysis.unsupportedIdentifier, 1);
-  assert.equal(analysis.malformed, 1);
-  assert.ok(analysis.partitionReconciled, 'raw === validApplication + tooling + malformed; validApplication === retained + excluded');
-  assert.deepEqual(analysis.partition, { raw: 5, validApplication: 3, tooling: 1, malformed: 1, retained: 1, excluded: 2 });
+  const enumerated = enumerableOf(analysis);
+  assert.equal(enumerated.entries, 5);
+  assert.equal(enumerated.retained.length, 1);
+  assert.equal(enumerated.unattributable, 2);
+  assert.equal(enumerated.tooling, 1, 'typed-unsupported identifier counts in the canonical tooling counter');
+  assert.equal(enumerated.malformed, 1);
+  assert.ok(enumerated.partitionReconciled, 'raw === validApplication + tooling + malformed; validApplication === retained + excluded');
+  // RC-2: the canonical PopulationStream shape feeds reconcilePopulations —
+  // no provider-local flat partition record remains.
+  assert.equal(enumerated.unsupported, 0);
 });
 
 test('C3B MT22k: eligibleFiles and analyzedFiles stay null, diagnostics never derive eligibility', async () => {
@@ -854,7 +884,7 @@ test('C3B: DL1000 recognized message classes are parser diagnostics', () => {
     '/repo',
     [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }],
   );
-  assert.equal(analysis.parserDiagnostics, 3, 'the three recognized DL1000 message classes');
+  assert.equal(enumerableOf(analysis).parserDiagnostics, 3, 'the three recognized DL1000 message classes');
   assert.equal(analysis.retained.length, 3);
 });
 
@@ -864,8 +894,8 @@ test('C3B F02: DL1000 with a non-recognized message has unresolved semantics, ne
     '/repo',
     [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }],
   );
-  assert.equal(analysis.parserDiagnostics, 0, 'DL1000 alone does not establish parser failure');
-  assert.equal(analysis.unresolvedSemantics, 1, 'the diagnostic is unresolved, never promoted to ordinary');
+  assert.equal(enumerableOf(analysis).parserDiagnostics, 0, 'DL1000 alone does not establish parser failure');
+  assert.equal(enumerableOf(analysis).unsupported, 1, 'the diagnostic is unresolved, never promoted to ordinary');
   assert.equal(analysis.retained.length, 1);
   assert.equal(analysis.retained[0]?.category, 'unresolved');
 });
@@ -938,7 +968,7 @@ test('C3B MT22e: sibling-prefix paths are unattributable', () => {
     '/repo',
     [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }],
   );
-  assert.equal(analysis.unattributable, 1, 'boundary-aware containment rejects sibling repository prefixes');
+  assert.equal(enumerableOf(analysis).unattributable, 1, 'boundary-aware containment rejects sibling repository prefixes');
   assert.equal(analysis.retained.length, 0);
 });
 
@@ -956,7 +986,7 @@ test('C3B MT22p: submission membership is required for attribution', () => {
     [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }],
   );
   assert.equal(analysis.retained.length, 1, 'only the submitted path is attributed');
-  assert.equal(analysis.unattributable, 5, 'all six B06 distinctions are enforced');
+  assert.equal(enumerableOf(analysis).unattributable, 5, 'all six B06 distinctions are enforced');
 });
 
 test('C3B: unattributable valid entries are the excluded population — counted, disclosed, never findings', async () => {
@@ -1505,11 +1535,35 @@ test('C3B legacy: parseHadolintJson keeps the application-only legacy contract',
 test('C3B legacy: analyze keeps the plan contract — non-enumerable outputs never fabricate partitions', () => {
   const absent = analyzeHadolintOutput('', '/repo', [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }]);
   assert.equal(absent.output, 'absent');
-  assert.equal(absent.partition, null);
+  assert.equal(absent.enumeration, 'unavailable');
+  assert.equal(absent.partitionReconciled, 'not-applicable');
+  assert.deepEqual(absent.retained, []);
   const nonJson = analyzeHadolintOutput('nope', '/repo', [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }]);
   assert.equal(nonJson.output, 'not-json');
-  assert.equal(nonJson.partition, null);
+  assert.equal(nonJson.enumeration, 'unavailable');
+  assert.equal(nonJson.partitionReconciled, 'not-applicable');
+  assert.deepEqual(nonJson.retained, []);
   const nonArray = analyzeHadolintOutput('{"a":1}', '/repo', [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }]);
   assert.equal(nonArray.output, 'non-array');
-  assert.equal(nonArray.partition, null);
+  assert.equal(nonArray.enumeration, 'unavailable');
+  assert.equal(nonArray.partitionReconciled, 'not-applicable');
+  assert.deepEqual(nonArray.retained, []);
+});
+
+test('R2 RC-1: hadolint analysis records satisfy the shared AnalyzerOutcome contract', () => {
+  // Compile-time AND runtime evidence: `acceptSharedOutcome` is typed
+  // against the canonical `AnalyzerOutcome` contract, so these calls
+  // compile only while every hadolint variant is structurally assignable
+  // (verified by `npm run typecheck`).
+  const enumerable = analyzeHadolintOutput(
+    stdoutOf([diag('DL3006', 'warning', '/repo/Dockerfile', 'tag it')]),
+    '/repo',
+    [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }],
+  );
+  const unavailable = analyzeHadolintOutput('nope', '/repo', [{ abs: '/repo/Dockerfile', path: 'Dockerfile' }]);
+  acceptSharedOutcome(enumerable);
+  acceptSharedOutcome(unavailable);
+  assert.equal(enumerable.enumeration, 'enumerable');
+  assert.equal(unavailable.enumeration, 'unavailable');
+  assert.equal(unavailable.partitionReconciled, 'not-applicable');
 });
