@@ -33,19 +33,34 @@
  * - `Stats.files` is the analyzer-declared analyzed-file count (B1-F03:
  *   validated as a safe nonnegative integer before persistence; never
  *   eligible-file coverage or complete-analysis evidence).
- * - Attribution uses repository containment of the reported absolute path;
- *   package-scope membership equates to repository containment for a
- *   root-level module — a documented limitation (B1-F01); non-contained
- *   paths are excluded and disclosed.
+ * - C1 process-outcome classification applies to every invocation and GATES
+ *   EVIDENCE ADMISSION (B1-R01): an incompatible process outcome admits NO
+ *   payload — findings are never constructed from retained entries when the
+ *   process outcome is outside the accepted contract.
+ * - Attribution (B1-F01): repository containment is only the first gate;
+ *   PACKAGE-SCOPE MEMBERSHIP is established against the actual supported
+ *   boundary — the nearest enclosing go.mod must be the root module's.
+ *   Nested-module files are out-of-scope; when no root go.mod exists
+ *   (go.sum-only prerequisite) membership is explicitly UNESTABLISHED and
+ *   the issue is excluded with that disclosure. No package discovery
+ *   subprocesses, no dependency retrieval, no scope expansion.
+ * - The `Golang errors` container state is preserved exactly (B1-R03):
+ *   absent = uncertainty (never a measured zero), non-object = malformed
+ *   tooling evidence (blocker), non-array members = malformed members
+ *   (blocker), object = enumerated.
+ * - Unsupported severities are restricted to advisory hygiene (never
+ *   teardown authority through permissive fallback, B1-R06).
  * - C1 process-outcome classification + single-stream population
- *   reconciliation via `reconcilePopulations` (RC-2); titles/messages bounded
- *   to `REPRESENTATION_BOUNDS` (RC-5), disclosed.
+ *   reconciliation via `reconcilePopulations` (RC-2); a failed
+ *   reconciliation is a blocker (never silent, B1-R05); titles/messages
+ *   bounded to `REPRESENTATION_BOUNDS` (RC-5), disclosed — and disclosures
+ *   correspond to ACTUAL truncation.
  *
  * Legacy export `parseGosecJson` preserves the historical loose-attribution
  * parse contract (provider fixtures).
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { isAbsolute, join, normalize, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { commandAvailable, resolveBinary, runCommandCapture } from '../proc.mjs';
 import { enrichTeardowns } from '../catalog.mjs';
 import {
@@ -122,10 +137,15 @@ const VERSION_RE = /^Version: (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/m;
  * @property {string | null} reason
  * @property {number} entries — raw `Issues[]` entries.
  * @property {number} malformed — structurally invalid issues.
+ * @property {'absent' | 'malformed-container' | 'malformed-members' | 'enumerated'} golangState — the `Golang errors` container state (B1-R03).
  * @property {number} golangErrors — typed package errors from `Golang errors`.
- * @property {number} unattributable — valid issues excluded from retention.
+ * @property {number} golangErrorsMalformed — non-array members of the container.
+ * @property {number} unattributable — valid issues outside the repository.
+ * @property {number} outOfScope — repo-contained issues whose nearest go.mod is NOT the root module's (B1-F01 membership).
+ * @property {number} membershipUnestablished — repo-contained issues with no root go.mod to establish membership against.
+ * @property {number} severityUnsupported — retained issues whose severity is outside the accepted map (authority-restricted).
  * @property {number} truncated — titles bounded (RC-5).
- * @property {number} messagesBounded — advisory messages bounded (RC-5).
+ * @property {number} messagesBounded — advisory messages actually truncated (RC-5).
  * @property {GosecAdmittedItem[]} retained
  * @property {number | null} analyzedFiles — validated `Stats.files`, else null.
  * @property {boolean} partitionReconciled
@@ -146,8 +166,13 @@ export function analyzeGosecOutput(stdout, repoRoot) {
     reason: null,
     entries: 0,
     malformed: 0,
+    golangState: 'absent',
     golangErrors: 0,
+    golangErrorsMalformed: 0,
     unattributable: 0,
+    outOfScope: 0,
+    membershipUnestablished: 0,
+    severityUnsupported: 0,
     truncated: 0,
     messagesBounded: 0,
     retained: [],
@@ -183,12 +208,25 @@ export function analyzeGosecOutput(stdout, repoRoot) {
   analysis.output = 'valid-object';
 
   // Golang errors population (B1-D02): actual tooling failure, recognized
-  // independently of application findings. Only typed arrays are counted.
+  // independently of application findings. B1-R03: the container state is
+  // preserved exactly — absent = uncertainty, non-object = malformed
+  // evidence, non-array members = malformed members. NEVER a measured zero.
   const golang = doc['Golang errors'];
-  if (golang !== null && typeof golang === 'object' && !Array.isArray(golang)) {
+  if (golang === undefined) {
+    analysis.golangState = 'absent';
+  } else if (golang === null || typeof golang !== 'object' || Array.isArray(golang)) {
+    analysis.golangState = 'malformed-container';
+  } else {
+    let membersMalformed = false;
     for (const list of Object.values(/** @type {Record<string, unknown>} */ (golang))) {
-      if (Array.isArray(list)) analysis.golangErrors += list.length;
+      if (Array.isArray(list)) {
+        analysis.golangErrors += list.length;
+      } else {
+        membersMalformed = true;
+        analysis.golangErrorsMalformed += 1;
+      }
     }
+    analysis.golangState = membersMalformed ? 'malformed-members' : 'enumerated';
   }
 
   // B1-F03: validate the consumed declared count before persistence.
@@ -243,22 +281,47 @@ export function analyzeGosecOutput(stdout, repoRoot) {
       continue;
     }
 
-    // B1-F01 attribution: repository containment of the reported absolute
-    // path; package-scope membership equates to containment for a root-level
-    // module (documented limitation — nested modules unsupported).
+    // B1-F01 attribution: repository containment is only the first gate.
     let attributedFile = null;
-    if (isAbsolute(issue.file)) {
-      const normalized = normalize(issue.file);
-      if (normalized === root || normalized.startsWith(rootBoundary)) {
-        attributedFile = relative(root, normalized).replace(/^[/\\]+/, '');
-      }
+    const normalized = isAbsolute(issue.file) ? normalize(issue.file) : null;
+    if (normalized !== null && (normalized === root || normalized.startsWith(rootBoundary))) {
+      attributedFile = relative(root, normalized).replace(/^[/\\]+/, '');
     }
     if (attributedFile === null) {
       analysis.unattributable += 1;
       continue;
     }
 
+    // B1-F01: package-scope membership against the actual supported
+    // boundary — the nearest enclosing go.mod must be the root module's.
+    // No subprocess discovery; bounded filesystem lookups only.
+    const rootHasGoMod = existsSync(join(root, 'go.mod'));
+    if (!rootHasGoMod) {
+      // go.sum-only prerequisite: membership cannot be established —
+      // represented explicitly, never equated to containment.
+      analysis.membershipUnestablished += 1;
+      continue;
+    }
+    const nearestModule = nearestGoModAbove(dirname(/** @type {string} */ (normalized)), root);
+    if (nearestModule !== null && nearestModule !== root) {
+      // Nested module: NOT in the submitted root-module `./...` scope.
+      analysis.outOfScope += 1;
+      continue;
+    }
+
+    // B1-R06: an unsupported severity keeps the observation but NEVER acquires
+    // teardown authority through permissive fallback (toFinding mirrors this).
+    if (GOSEC_SEVERITY[issue.severity.toUpperCase()] === undefined) {
+      analysis.severityUnsupported += 1;
+    }
+
+    // RC-5 disclosure corresponds to ACTUAL truncation: the title bound and
+    // the message bound are computed from the same inputs as toFinding.
     if (issue.details.length > REPRESENTATION_BOUNDS.title) analysis.truncated += 1;
+    const effectiveTitleLength = Math.min(issue.details.length, REPRESENTATION_BOUNDS.title);
+    const messageLength = effectiveTitleLength + 14 + confidenceText.length;
+    if (messageLength > REPRESENTATION_BOUNDS.message) analysis.messagesBounded += 1;
+
     analysis.retained.push({
       ruleId: issue.rule_id,
       severityText: issue.severity,
@@ -273,10 +336,16 @@ export function analyzeGosecOutput(stdout, repoRoot) {
 
   // C1 population equations (single measurable stream; golangErrors are a
   // separate tooling population, disclosed, never in the finding equations).
-  const validApplication = analysis.retained.length + analysis.unattributable;
+  // Exclusions (attribution, membership) are part of the retained/excluded
+  // partition — a failed reconciliation is never silent (B1-R05).
+  const validApplication = analysis.retained.length + analysis.unattributable + analysis.outOfScope + analysis.membershipUnestablished;
   const stream = {
     admission: { raw: analysis.entries, validApplication, tooling: 0, malformed: analysis.malformed },
-    retention: { validApplication, retained: analysis.retained.length, excluded: analysis.unattributable },
+    retention: {
+      validApplication,
+      retained: analysis.retained.length,
+      excluded: analysis.unattributable + analysis.outOfScope + analysis.membershipUnestablished,
+    },
   };
   const reconciliation = reconcilePopulations([stream]);
   analysis.partitionReconciled = reconciliation.reconciled === true;
@@ -298,6 +367,26 @@ function coordinateValue(value) {
   }
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
   return null;
+}
+
+/**
+ * Walk from a reported file's directory up to (and including) the repository
+ * root, returning the nearest directory containing a `go.mod`, or null when
+ * none exists. Bounded filesystem lookups only — no subprocesses, no package
+ * loading, no dependency retrieval (B1-F01 membership boundary).
+ * @param {string} startDir — the reported file's directory (absolute, inside repoRoot).
+ * @param {string} root — normalized absolute repository root.
+ * @returns {string | null}
+ */
+function nearestGoModAbove(startDir, root) {
+  let current = startDir;
+  for (;;) {
+    if (existsSync(join(current, 'go.mod'))) return current;
+    if (current === root) return null;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
 }
 
 /**
@@ -375,18 +464,66 @@ export function createGosecProvider(deps = {}) {
       const compatible =
         outcome.conclusion === 'zero-exit' ||
         (outcome.conclusion === 'non-zero-exit' && outcome.status === 1);
-      const analysis = analyzeGosecOutput(capture.stdout ?? '', ctx.repoRoot);
-      const version = await probeGosecVersion(probeRunner, ctx.repoRoot);
       const launcher = resolveBinary('gosec');
+      const version = await probeGosecVersion(probeRunner, ctx.repoRoot);
+
+      const identity = () => ({
+        binary: launcher.path,
+        version,
+        provenance: /** @type {'path' | 'project-local' | 'declared' | 'unknown'} */ (launcher.path ? 'path' : 'unknown'),
+      });
+      const identityLimitations = () => {
+        const notes = [];
+        if (launcher.path === null) notes.push('gosec identity: launcher not resolved');
+        if (version === null) notes.push('gosec identity: version declaration unavailable');
+        return notes;
+      };
+      const nullCounts = { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null };
+
+      // B1-R01: C1 precedence gates EVIDENCE ADMISSION — an incompatible
+      // process outcome admits NO payload, whatever it contains.
+      if (!compatible) {
+        return {
+          findings: [],
+          status: 'failed',
+          reason: `gosec invocation outcome: ${outcome.reason}`,
+          limitations: [`gosec invocation outcome: ${outcome.reason}`, ...identityLimitations()],
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: nullCounts,
+          effectiveIdentity: identity(),
+        };
+      }
+
+      const analysis = analyzeGosecOutput(capture.stdout ?? '', ctx.repoRoot);
+
+      // B1-R04: EMPTY STDOUT / unusable payload NEVER establishes a
+      // successful clean analysis — and never establishes partial completion.
+      if (analysis.output !== 'valid-object') {
+        return {
+          findings: [],
+          status: 'failed',
+          reason: `gosec produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`,
+          limitations: [
+            `gosec produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`,
+            ...identityLimitations(),
+          ],
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: nullCounts,
+          effectiveIdentity: identity(),
+        };
+      }
 
       /** @type {string[]} */
       const blockers = [];
-      if (!compatible) {
-        blockers.push(`gosec invocation outcome: ${outcome.reason}`);
-      } else if (analysis.output !== 'valid-object') {
-        // EMPTY STDOUT NEVER establishes a successful clean analysis
-        // (B1-D01/D02).
-        blockers.push(`gosec produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`);
+      // B1-R03: malformed tooling-evidence containers are blockers — never
+      // silently measured zero.
+      if (analysis.golangState === 'malformed-container') {
+        blockers.push('gosec Golang errors population is not a JSON object — tooling evidence malformed, excluded');
+      }
+      if (analysis.golangErrorsMalformed > 0) {
+        blockers.push(`gosec ${analysis.golangErrorsMalformed} malformed Golang error entrie(s) — tooling evidence invalid, excluded`);
       }
       // B1-D02: Golang type errors are an actual tooling failure, recognized
       // independently of application findings.
@@ -399,17 +536,25 @@ export function createGosecProvider(deps = {}) {
       if (analysis.unattributable > 0) {
         blockers.push(`gosec ${analysis.unattributable} issue entrie(s) could not be attributed to the repository — excluded`);
       }
+      if (analysis.outOfScope > 0) {
+        blockers.push(`gosec ${analysis.outOfScope} issue entrie(s) outside the root-module package scope — excluded (B1-F01 membership)`);
+      }
+      if (analysis.membershipUnestablished > 0) {
+        blockers.push(`gosec ${analysis.membershipUnestablished} issue entrie(s) with unestablished package-scope membership — excluded (B1-F01)`);
+      }
+      // B1-R05: a failed population reconciliation participates in the
+      // declared integrity outcome.
+      if (!analysis.partitionReconciled) {
+        blockers.push('gosec issue populations do not reconcile — accounting unestablished');
+      }
 
       /** @type {string[]} */
-      const limitations = [];
-      if (analysis.golangErrors > 0) {
-        limitations.push(`gosec ${analysis.golangErrors} Golang type error(s) — package analysis skipped, findings unestablished`);
+      const limitations = [...blockers];
+      if (analysis.golangState === 'absent') {
+        limitations.push('gosec Golang errors population absent — type errors not measurable (uncertainty preserved)');
       }
-      if (analysis.malformed > 0) {
-        limitations.push(`gosec ${analysis.malformed} malformed issue entrie(s) — excluded, never findings`);
-      }
-      if (analysis.unattributable > 0) {
-        limitations.push(`gosec ${analysis.unattributable} issue entrie(s) could not be attributed to the repository — excluded`);
+      if (analysis.severityUnsupported > 0) {
+        limitations.push(`gosec ${analysis.severityUnsupported} issue entrie(s) with unsupported severity — restricted to advisory hygiene, no teardown authority (B1-R06)`);
       }
       if (analysis.truncated > 0) {
         limitations.push(`gosec ${analysis.truncated} finding title(s) bounded to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
@@ -421,18 +566,16 @@ export function createGosecProvider(deps = {}) {
       if (analysis.analyzedFiles !== null) {
         limitations.push(`gosec declared ${analysis.analyzedFiles} analyzed file(s) — analyzer-declared, never eligible-file coverage or complete-analysis evidence`);
       }
-      if (launcher.path === null) {
-        limitations.push('gosec identity: launcher not resolved');
-      }
-      if (version === null) {
-        limitations.push('gosec identity: version declaration unavailable');
-      }
+      limitations.push(...identityLimitations());
 
       const findings = analysis.retained.map((item) => toFinding(item, ctx.repoRoot));
+      // B1-R04: a declared tooling failure with NOTHING retained is a failed
+      // analysis — partial completion requires retainable analysis evidence.
+      const hardFailure = analysis.golangErrors > 0 && findings.length === 0;
       return {
         findings: await enrichTeardowns(findings),
-        status: blockers.length > 0 ? 'partially-completed' : undefined,
-        limitations: [...new Set([...blockers, ...limitations])],
+        status: hardFailure ? 'failed' : blockers.length > 0 ? 'partially-completed' : undefined,
+        limitations: [...new Set(limitations)],
         completeness: 'unknown',
         semanticContext: 'unknown',
         counts: {
@@ -441,11 +584,7 @@ export function createGosecProvider(deps = {}) {
           skippedFiles: null,
           executedRules: null,
         },
-        effectiveIdentity: {
-          binary: launcher.path,
-          version,
-          provenance: /** @type {'path' | 'project-local' | 'declared' | 'unknown'} */ (launcher.path ? 'path' : 'unknown'),
-        },
+        effectiveIdentity: identity(),
       };
     },
   };
@@ -458,6 +597,8 @@ export const gosecProvider = createGosecProvider();
 /**
  * Build a finding from one admitted issue. Classification happened on the
  * ORIGINAL text; presentation bounds (RC-5) apply here, disclosed.
+ * B1-R06: an unsupported severity restricts the finding to advisory hygiene —
+ * teardown authority NEVER arises from permissive severity fallback.
  * @param {GosecAdmittedItem} item
  * @param {string} repoRoot
  * @returns {Finding}
@@ -465,15 +606,17 @@ export const gosecProvider = createGosecProvider();
 function toFinding(item, repoRoot) {
   void repoRoot; // retained for signature symmetry with the legacy mapper
   const ruleId = item.ruleId;
-  const severity = /** @type {Severity} */ (
-    GOSEC_SEVERITY[item.severityText.toUpperCase()] ?? 'low'
-  );
+  const upper = item.severityText.toUpperCase();
+  const mappedSeverity = /** @type {Severity | undefined} */ (GOSEC_SEVERITY[upper]);
+  const severity = mappedSeverity ?? 'low';
   const title =
     item.details.length > REPRESENTATION_BOUNDS.title
       ? item.details.slice(0, REPRESENTATION_BOUNDS.title)
       : item.details;
   const teardownId =
-    GOSEC_TD_MAP[ruleId] ?? (ruleId === 'G101' ? g101TeardownFromAbs(item.absFile, item.line ?? 0) : null);
+    mappedSeverity === undefined
+      ? null
+      : (GOSEC_TD_MAP[ruleId] ?? (ruleId === 'G101' ? g101TeardownFromAbs(item.absFile, item.line ?? 0) : null));
   const kind = teardownId ? 'teardown' : 'hygiene';
   const rawMessage = `${title} (confidence: ${item.confidenceText})`;
   const message = teardownId
@@ -599,26 +742,16 @@ function g101TeardownFromAbs(absFile, line) {
  * Decide whether a G101 "potential hardcoded credentials" issue is a real
  * hardcoded secret. gosec points at the composite-literal opening line, so a
  * small window around the reported line is scanned for a quoted literal
- * assigned to a secret-named field.
+ * assigned to a secret-named field. Legacy delegation to the shared window
+ * core (behavior-identical; the historical repoRoot parameter is unused).
  * @param {Record<string, any>} issue
  * @param {string} repoRoot
  * @returns {string | null} TD-016 when the window shows a hardcoded secret.
  */
 function g101Teardown(issue, repoRoot) {
+  void repoRoot;
   const absolutePath = String(issue.file ?? '');
   const line = Number.parseInt(String(issue.line ?? ''), 10);
-  if (!absolutePath || !Number.isFinite(line)) return null;
-  let text = '';
-  try {
-    text = readFileSync(absolutePath, 'utf8');
-  } catch {
-    return null;
-  }
-  const lines = text.split('\n');
-  const from = Math.max(0, line - 2); // 0-based: line-1 index minus one more.
-  const to = Math.min(lines.length, line + 6);
-  for (let i = from; i < to; i += 1) {
-    if (HARDCODED_SECRET_LINE_RE.test(lines[i])) return 'TD-016';
-  }
-  return null;
+  if (!Number.isFinite(line)) return null;
+  return g101TeardownFromAbs(absolutePath, line);
 }

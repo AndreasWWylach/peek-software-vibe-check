@@ -182,26 +182,145 @@ test('B1 bandit: mixed findings + in-band errors — findings retained, partiall
   assert.equal(result.findings?.length, 1, 'valid findings retained alongside errors');
 });
 
-test('B1 bandit: all configured targets missing → typed non-execution, never a clean run', async () => {
+test('B1 bandit: all configured targets missing → typed non-execution — a FAILED run, never partial completion', async () => {
   const { result } = await runBandit({
     languages: ['python'],
     responses: [],
     targets: ['does-not-exist-dir'],
   });
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed', 'NO execution never establishes partial completion (B1-R04)');
   assert.equal(result.findings?.length, 0);
+  assert.equal(result.completeness, 'unknown', 'execution status and output completeness stay independent');
   assert.match(result.reason ?? '', /do not exist/);
 });
 
-test('B1 bandit: non-JSON stdout → unusable payload, partially-completed', async () => {
+test('B1 bandit: non-JSON stdout → unusable payload, a FAILED run', async () => {
   const { result } = await runBandit({
     languages: ['python'],
     probe: { status: 0, stdout: 'bandit 1.9.4\n', signal: null },
     create: ['src/a.py'],
     responses: [{ status: 0, signal: null, stdout: 'not json' }],
   });
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed', 'wholly unusable payload never establishes partial completion (B1-R04)');
+  assert.equal(result.findings?.length, 0);
   assert.ok((result.limitations ?? []).some((l) => /no usable diagnostic payload/.test(l)));
+});
+
+test('B1 bandit MT50 (R01): an INCOMPATIBLE process outcome admits NO payload — valid findings JSON never survives it', async () => {
+  const { result } = await runBandit({
+    languages: ['python'],
+    probe: { status: 0, stdout: 'bandit 1.9.4\n', signal: null },
+    create: ['src/a.py'],
+    responses: [{
+      status: 2,
+      signal: null,
+      stdout: banditDoc([{ test_id: 'B105', issue_severity: 'HIGH', issue_text: 'hardcoded password', filename: '__ROOT__/src/a.py', line_number: 1, issue_confidence: 'HIGH' }]),
+    }],
+  });
+  assert.equal(result.status, 'failed', 'C1 precedence gates evidence admission (B1-R01)');
+  assert.equal(result.findings?.length, 0, 'otherwise-valid findings payload is NOT admitted');
+  assert.ok((result.limitations ?? []).some((l) => /invocation outcome/.test(l)));
+});
+
+test('B1 bandit (R02/B1-F01): repository containment is NOT submission membership — out-of-scope files are excluded', async () => {
+  const { result } = await runBandit({
+    languages: ['python'],
+    probe: { status: 0, stdout: 'bandit 1.9.4\n', signal: null },
+    create: ['src/a.py'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: banditDoc([
+        { test_id: 'B105', issue_severity: 'HIGH', issue_text: 'pwd', filename: '__ROOT__/src/a.py', line_number: 1, issue_confidence: 'HIGH' },
+        { test_id: 'B602', issue_severity: 'MEDIUM', issue_text: 'shell', filename: '__ROOT__/other.py', line_number: 2, issue_confidence: 'HIGH' },
+      ]),
+    }],
+  });
+  assert.equal(result.findings?.length, 1, 'only the submitted-target observation is admitted');
+  assert.equal(result.findings?.[0]?.file, 'src/a.py');
+  assert.equal(result.status, 'partially-completed');
+  assert.ok((result.limitations ?? []).some((l) => /outside the submitted targets/.test(l)));
+  assert.ok(!(result.limitations ?? []).some((l) => /do not reconcile/.test(l)), 'populations reconcile (MT57b negative control)');
+});
+
+test('B1 bandit MT52 (R03): a non-array errors container is malformed tooling evidence — never a measured zero', async () => {
+  const { result } = await runBandit({
+    languages: ['python'],
+    probe: { status: 0, stdout: 'bandit 1.9.4\n', signal: null },
+    create: ['src/a.py'],
+    responses: [{ status: 0, signal: null, stdout: JSON.stringify({ errors: 'oops', generated_at: 'x', metrics: {}, results: [] }) }],
+  });
+  assert.equal(result.status, 'partially-completed');
+  assert.ok((result.limitations ?? []).some((l) => /errors population is not a JSON array/.test(l)));
+});
+
+test('B1 bandit (R03): an absent errors container preserves uncertainty — findings retained, no invented error', async () => {
+  const { result } = await runBandit({
+    languages: ['python'],
+    probe: { status: 0, stdout: 'bandit 1.9.4\n', signal: null },
+    create: ['src/a.py'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: JSON.stringify({ generated_at: 'x', metrics: {}, results: [{ test_id: 'B105', issue_severity: 'HIGH', issue_text: 'pwd', filename: '__ROOT__/src/a.py', line_number: 1, issue_confidence: 'HIGH' }] }),
+    }],
+  });
+  assert.equal(result.findings?.length, 1, 'legitimately retainable evidence preserved');
+  assert.equal(result.status, undefined, 'absent container is uncertainty, not a blocker');
+  assert.ok((result.limitations ?? []).some((l) => /errors population absent/.test(l)));
+  assert.ok(!(result.limitations ?? []).some((l) => /reported \d+ in-band target error/.test(l)), 'no invented errors');
+});
+
+test('B1 bandit MT53 (R05): ignore-policy exclusions happen at ADMISSION, before reconciliation', async () => {
+  const { result } = await runBandit({
+    languages: ['python'],
+    probe: { status: 0, stdout: 'bandit 1.9.4\n', signal: null },
+    create: ['src/a.py'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: banditDoc([
+        { test_id: 'B101', issue_severity: 'LOW', issue_text: 'assert', filename: '__ROOT__/src/a.py', line_number: 1, issue_confidence: 'LOW' },
+        { test_id: 'B110', issue_severity: 'LOW', issue_text: 'except pass', filename: '__ROOT__/src/a.py', line_number: 2, issue_confidence: 'LOW' },
+        { test_id: 'B105', issue_severity: 'HIGH', issue_text: 'pwd', filename: '__ROOT__/src/a.py', line_number: 3, issue_confidence: 'HIGH' },
+      ]),
+    }],
+  });
+  assert.equal(result.findings?.length, 1, 'ignore-set observations never reach findings');
+  assert.equal(result.status, undefined, 'policy exclusions are not failures');
+  assert.ok((result.limitations ?? []).some((l) => /2 result entrie\(s\) excluded by ignore policy/.test(l)));
+});
+
+test('B1 bandit MT54 (R06): an unsupported severity NEVER acquires teardown authority through fallback', async () => {
+  const { result } = await runBandit({
+    languages: ['python'],
+    probe: { status: 0, stdout: 'bandit 1.9.4\n', signal: null },
+    create: ['src/a.py'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: banditDoc([{ test_id: 'B105', issue_severity: 'CRITICAL', issue_text: 'pwd', filename: '__ROOT__/src/a.py', line_number: 1, issue_confidence: 'HIGH' }]),
+    }],
+  });
+  assert.equal(result.findings?.[0]?.teardownId, null, 'no teardown authority from permissive severity fallback');
+  assert.equal(result.findings?.[0]?.advisory, true, 'restricted to advisory hygiene');
+  assert.equal(result.findings?.[0]?.severity, 'low');
+  assert.ok((result.limitations ?? []).some((l) => /unsupported severity/.test(l)));
+});
+
+test('B1 bandit (R06): message-bound disclosure corresponds to ACTUAL truncation', async () => {
+  const { result } = await runBandit({
+    languages: ['python'],
+    probe: { status: 0, stdout: 'bandit 1.9.4\n', signal: null },
+    create: ['src/a.py'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: banditDoc([{ test_id: 'B999', issue_severity: 'LOW', issue_text: 'x', filename: '__ROOT__/src/a.py', line_number: 1, issue_confidence: 'z'.repeat(2000) }]),
+    }],
+  });
+  assert.equal(result.findings?.[0]?.message?.length, 1000, 'advisory message actually bounded');
+  assert.ok((result.limitations ?? []).some((l) => /message\(s\) bounded to 1000/.test(l)));
 });
 
 test('B1 bandit MT43: structurally invalid results are malformed — valid siblings survive', async () => {
@@ -303,7 +422,7 @@ test('B1 gosec: multi-line version probe output establishes the declared version
   assert.equal(result.effectiveIdentity?.version, '2.30.0');
 });
 
-test('B1 gosec MT44: Golang type errors are an actual tooling failure, independent of findings', async () => {
+test('B1 gosec MT44: Golang type errors are an actual tooling failure — a FAILED analysis when nothing is retained', async () => {
   const { result } = await runGosec({
     languages: ['go'],
     probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
@@ -315,12 +434,12 @@ test('B1 gosec MT44: Golang type errors are an actual tooling failure, independe
       stdout: gosecDoc([], { '__ROOT__/main.go': [{ line: 3, column: 6, error: 'other declaration of main' }] }, { files: 1, lines: 5, nosec: 0, found: 0 }),
     }],
   });
-  assert.equal(result.status, 'partially-completed', 'type errors are a tooling failure, not a normal outcome');
+  assert.equal(result.status, 'failed', 'type errors with NOTHING retained never establish partial completion (B1-R04)');
   assert.ok((result.limitations ?? []).some((l) => /1 Golang type error/.test(l)));
   assert.equal(result.findings?.length, 0);
 });
 
-test('B1 gosec MT45: EMPTY stdout NEVER establishes a successful clean analysis', async () => {
+test('B1 gosec MT45: EMPTY stdout NEVER establishes a successful clean analysis — a FAILED run', async () => {
   const { result } = await runGosec({
     languages: ['go'],
     probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
@@ -328,7 +447,7 @@ test('B1 gosec MT45: EMPTY stdout NEVER establishes a successful clean analysis'
     createContent: { 'go.mod': 'module m\n\ngo 1.18\n' },
     responses: [{ status: 0, signal: null, stdout: '' }],
   });
-  assert.equal(result.status, 'partially-completed', 'empty stdout + zero exit is unusable, never clean (B1-D01)');
+  assert.equal(result.status, 'failed', 'empty stdout + zero exit is unusable, never clean, never partial (B1-D01/B1-R04)');
   assert.ok((result.limitations ?? []).some((l) => /no usable diagnostic payload/.test(l)));
 });
 
@@ -392,6 +511,137 @@ test('B1 gosec MT46: invalid Stats.files is never persisted — counts stay null
   assert.equal(result.counts?.analyzedFiles, null, 'invalid declared counts never persisted (B1-F03)');
 });
 
+test('B1 gosec (R01): an INCOMPATIBLE process outcome admits NO payload — valid issues JSON never survives it', async () => {
+  const { result } = await runGosec({
+    languages: ['go'],
+    probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
+    create: ['go.mod'],
+    createContent: { 'go.mod': 'module m\n\ngo 1.18\n' },
+    responses: [{
+      status: 2,
+      signal: null,
+      stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'x', file: '__ROOT__/main.go', line: 7, column: 9 }]),
+    }],
+  });
+  assert.equal(result.status, 'failed', 'C1 precedence gates evidence admission (B1-R01)');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /invocation outcome/.test(l)));
+});
+
+test('B1 gosec MT55 (R02/B1-F01): nested-module files are outside the root-module package scope — containment never suffices', async () => {
+  const { result } = await runGosec({
+    languages: ['go'],
+    probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
+    create: ['go.mod', 'sub/go.mod'],
+    createContent: { 'go.mod': 'module m\n\ngo 1.18\n', 'sub/go.mod': 'module sub\n\ngo 1.18\n' },
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: gosecDoc([
+        { rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'x', file: '__ROOT__/main.go', line: 7, column: 9 },
+        { rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'y', file: '__ROOT__/sub/x.go', line: 3, column: 5 },
+      ]),
+    }],
+  });
+  assert.equal(result.findings?.length, 1, 'only the root-module issue admitted');
+  assert.equal(result.findings?.[0]?.file, 'main.go');
+  assert.equal(result.status, 'partially-completed');
+  assert.ok((result.limitations ?? []).some((l) => /outside the root-module package scope/.test(l)));
+  assert.ok(!(result.limitations ?? []).some((l) => /do not reconcile/.test(l)), 'populations reconcile (MT57 negative control)');
+});
+
+test('B1 gosec (R02/B1-F01): no root go.mod (go.sum-only prerequisite) → membership explicitly UNESTABLISHED', async () => {
+  const { result } = await runGosec({
+    languages: ['go'],
+    probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
+    create: ['go.sum'],
+    createContent: { 'go.sum': 'placeholder\n' },
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'x', file: '__ROOT__/main.go', line: 7, column: 9 }]),
+    }],
+  });
+  assert.equal(result.findings?.length, 0, 'membership uncertainty is never equated to containment (B1-F01)');
+  assert.equal(result.status, 'partially-completed');
+  assert.ok((result.limitations ?? []).some((l) => /unestablished package-scope membership/.test(l)));
+});
+
+test('B1 gosec MT56 (R03): a non-object Golang errors container is malformed tooling evidence — never a measured zero', async () => {
+  const { result } = await runGosec({
+    languages: ['go'],
+    probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
+    create: ['go.mod'],
+    createContent: { 'go.mod': 'module m\n\ngo 1.18\n' },
+    responses: [{ status: 0, signal: null, stdout: JSON.stringify({ 'Golang errors': 'oops', Issues: [], Stats: { files: 1, lines: 5, nosec: 0, found: 0 }, GosecVersion: '2.30.0' }) }],
+  });
+  assert.equal(result.status, 'partially-completed');
+  assert.ok((result.limitations ?? []).some((l) => /Golang errors population is not a JSON object/.test(l)));
+});
+
+test('B1 gosec MT56b (R03): non-array members of the Golang errors container are malformed tooling evidence', async () => {
+  const { result } = await runGosec({
+    languages: ['go'],
+    probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
+    create: ['go.mod'],
+    createContent: { 'go.mod': 'module m\n\ngo 1.18\n' },
+    responses: [{ status: 0, signal: null, stdout: JSON.stringify({ 'Golang errors': { x: 'not-an-array' }, Issues: [], Stats: { files: 1, lines: 5, nosec: 0, found: 0 }, GosecVersion: '2.30.0' }) }],
+  });
+  assert.equal(result.status, 'partially-completed');
+  assert.ok((result.limitations ?? []).some((l) => /1 malformed Golang error entrie/.test(l)));
+  assert.ok(!(result.limitations ?? []).some((l) => /1 Golang type error/.test(l)), 'malformed members are never measured type errors');
+});
+
+test('B1 gosec (R03): an absent Golang errors container preserves uncertainty — findings retained, no invented error', async () => {
+  const { result } = await runGosec({
+    languages: ['go'],
+    probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
+    create: ['go.mod'],
+    createContent: { 'go.mod': 'module m\n\ngo 1.18\n' },
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: JSON.stringify({ Issues: [{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'x', file: '__ROOT__/main.go', line: '7', column: '9' }], Stats: { files: 1, lines: 5, nosec: 0, found: 1 }, GosecVersion: '2.30.0' }),
+    }],
+  });
+  assert.equal(result.findings?.length, 1, 'legitimately retainable evidence preserved');
+  assert.equal(result.status, undefined, 'absent container is uncertainty, not a blocker');
+  assert.ok((result.limitations ?? []).some((l) => /Golang errors population absent/.test(l)));
+});
+
+test('B1 gosec (R06): an unsupported severity NEVER acquires teardown authority through fallback', async () => {
+  const { result } = await runGosec({
+    languages: ['go'],
+    probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
+    create: ['go.mod'],
+    createContent: { 'go.mod': 'module m\n\ngo 1.18\n' },
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: gosecDoc([{ rule_id: 'G201', severity: 'CRITICAL', confidence: 'HIGH', details: 'SQL string built by concatenation', file: '__ROOT__/main.go', line: 7, column: 9 }]),
+    }],
+  });
+  assert.equal(result.findings?.[0]?.teardownId, null, 'no teardown authority from permissive severity fallback (B1-R06)');
+  assert.equal(result.findings?.[0]?.advisory, true);
+  assert.ok((result.limitations ?? []).some((l) => /unsupported severity/.test(l)));
+});
+
+test('B1 gosec (R06): message-bound disclosure corresponds to ACTUAL truncation', async () => {
+  const { result } = await runGosec({
+    languages: ['go'],
+    probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
+    create: ['go.mod'],
+    createContent: { 'go.mod': 'module m\n\ngo 1.18\n' },
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'z'.repeat(2000), details: 'x', file: '__ROOT__/main.go', line: 7, column: 9 }]),
+    }],
+  });
+  assert.equal(result.findings?.[0]?.message?.length, 1000, 'advisory message actually bounded');
+  assert.ok((result.limitations ?? []).some((l) => /message\(s\) bounded to 1000/.test(l)));
+});
+
 // ---------------------------------------------------------------------------
 // Madge
 // ---------------------------------------------------------------------------
@@ -420,26 +670,66 @@ test('B1 madge: clean exit 0 with [] is completed-without-findings', async () =>
   assert.equal(result.findings?.length, 0);
 });
 
-test('B1 madge MT48: non-JSON stdout is a DECLARED target failure — never an uncaught parser exception', async () => {
+test('B1 madge MT48: non-JSON stdout is a DECLARED target failure — ALL targets failed = a FAILED run', async () => {
   const { result } = await runMadge({
     languages: ['typescript'],
     probe: { status: 0, stdout: '8.0.0\n', signal: null },
     create: ['src/index.js'],
     responses: [{ status: 1, signal: null, stdout: '✖ Error: ENOENT: no such file or directory' }],
   });
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed', 'wholly unsuccessful invocations never establish partial completion (B1-R04)');
   assert.equal(result.findings?.length, 0);
   assert.ok((result.limitations ?? []).some((l) => /target invocation\(s\) failed/.test(l)));
 });
 
-test('B1 madge MT47: an incompatible process outcome is a declared target failure', async () => {
+test('B1 madge MT47: an incompatible process outcome is a declared target failure — ALL targets failed = a FAILED run', async () => {
   const { result } = await runMadge({
     languages: ['typescript'],
     probe: { status: 0, stdout: '8.0.0\n', signal: null },
     create: ['src/index.js'],
     responses: [{ status: 2, signal: null, stdout: '[]' }],
   });
-  assert.equal(result.status, 'partially-completed', 'outcome outside the captured contract is a failure');
+  assert.equal(result.status, 'failed', 'outcome outside the captured contract is a failure (B1-R04)');
+  assert.ok((result.limitations ?? []).some((l) => /target invocation\(s\) failed/.test(l)));
+});
+
+test('B1 madge (R01): an incompatible target outcome admits NO cycles — a valid cycles payload never survives it', async () => {
+  const { result } = await runMadge({
+    languages: ['typescript'],
+    probe: { status: 0, stdout: '8.0.0\n', signal: null },
+    targets: ['app', 'web'],
+    create: ['app/index.js', 'web/index.js'],
+    responses: [
+      // Valid cycles payload accompanying an INCOMPATIBLE outcome.
+      { status: 2, signal: null, stdout: JSON.stringify([['x.js', 'y.js']]) },
+      { status: 1, signal: null, stdout: JSON.stringify([['a.js', 'b.js']]) },
+    ],
+  });
+  assert.equal(result.findings?.length, 1, 'only the successful target\'s cycle admitted');
+  assert.equal(result.status, 'partially-completed', 'mixed outcome declared');
+  assert.ok((result.limitations ?? []).some((l) => /1 target invocation\(s\) failed/.test(l)));
+});
+
+test('B1 madge MT58 (R02/B1-F01): absolute cycle entries violate the target-relative invocation boundary', async () => {
+  const { result } = await runMadge({
+    languages: ['typescript'],
+    probe: { status: 0, stdout: '8.0.0\n', signal: null },
+    create: ['src/index.js'],
+    responses: [{ status: 1, signal: null, stdout: JSON.stringify([['__ROOT__/src/a.js', '__ROOT__/src/b.js']]) }],
+  });
+  assert.equal(result.findings?.length, 0, 'containment alone never admits absolute entries');
+  assert.equal(result.status, 'partially-completed');
+  assert.ok((result.limitations ?? []).some((l) => /absolute entries outside the target-relative/.test(l)));
+});
+
+test('B1 madge (R04): empty stdout from the only target is a declared failure — a FAILED run', async () => {
+  const { result } = await runMadge({
+    languages: ['typescript'],
+    probe: { status: 0, stdout: '8.0.0\n', signal: null },
+    create: ['src/index.js'],
+    responses: [{ status: 0, signal: null, stdout: '' }],
+  });
+  assert.equal(result.status, 'failed');
   assert.ok((result.limitations ?? []).some((l) => /target invocation\(s\) failed/.test(l)));
 });
 
@@ -508,12 +798,12 @@ test('B1 madge: out-of-repository re-anchored paths are unattributable', async (
   assert.equal(result.status, 'partially-completed');
 });
 
-test('B1 madge: all configured targets missing → typed non-execution', async () => {
+test('B1 madge: all configured targets missing → typed non-execution — a FAILED run', async () => {
   const { result } = await runMadge({
     languages: ['typescript'],
     responses: [],
     targets: ['does-not-exist-dir'],
   });
-  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.status, 'failed', 'NO execution never establishes partial completion (B1-R04)');
   assert.equal(result.findings?.length, 0);
 });

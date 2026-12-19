@@ -8,9 +8,9 @@
  * Madge builds the module dependency graph and reports import cycles. A cycle
  * is an architectural flaw: two or more modules that depend on each other
  * cannot be reasoned about or tested in isolation — the classic "pattern
- * fragmentation" smell (TD-021). Offline and deterministic (pure static graph;
- * no package loading or dependency resolution is performed by the invocation
- * mode below).
+ * fragmentation" smell (TD-021). The invocation below passes no
+ * network-contact flags; beyond the captured evidence no offline guarantee
+ * is claimed (B1-F04: no execution-trust expansion).
  *
  * WP1-C5-B1 execution-integrity adoption (empirical contract, madge 8.0.0):
  * - Invocation per EXISTING target: `madge --circular --json --no-spinner
@@ -26,15 +26,28 @@
  *   retained observation; no node/edge populations are manufactured.
  *   Cross-target deduplication is downstream normalization; per-target C1
  *   equations apply pre-deduplication (excluded = ignored/vendored cycles).
- * - C1 process-outcome classification per target invocation; per-target
- *   single-stream reconciliation via `reconcilePopulations` (RC-2); RC-5
- *   bounds apply to engine-built cycle titles/messages (disclosed).
+ * - C1 process-outcome classification applies to every target invocation and
+ *   GATES EVIDENCE ADMISSION (B1-R01): an incompatible process outcome — or a
+ *   non-JSON payload — admits NO cycles from that target, whatever the
+ *   payload contains. A failed target is never concealed by a successful one.
+ * - Attribution boundary (B1-F01): cycle entries must be TARGET-RELATIVE
+ *   paths per the captured contract; ABSOLUTE entries violate the invocation
+ *   boundary and are excluded as out-of-scope. Re-anchored paths require
+ *   repository containment; legitimate parent-relative dependency traversal
+ *   within the repository is admitted.
+ * - B1-R04: ALL targets failed = a failed run (never partial completion); a
+ *   mixed outcome is partially-completed with the successful targets'
+ *   evidence retained.
+ *
+ * - Per-target single-stream reconciliation via `reconcilePopulations`
+ *   (RC-2); a failed reconciliation is a blocker (never silent, B1-R05);
+ *   RC-5 bounds apply to engine-built cycle titles/messages (disclosed).
  *
  * Legacy exports `parseMadgeJson` / `isIgnoredCycle` preserve the historical
  * parse contract (provider fixtures).
  */
 import { existsSync } from 'node:fs';
-import { relative, resolve } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { commandAvailable, resolveBinary, runCommandCapture } from '../proc.mjs';
 import { isIgnoredDir, isVendoredPath } from '../ignore.mjs';
 import { lookupTeardown } from '../catalog.mjs';
@@ -84,6 +97,7 @@ const MADGE_EXTENSIONS = 'js,mjs,cjs,jsx,ts,tsx';
  * @property {number} entries — raw cycle arrays.
  * @property {number} malformed — structurally invalid cycle arrays.
  * @property {number} unattributable — valid cycles with non-anchorable paths.
+ * @property {number} outOfScope — cycles with absolute entries (violate the target-relative contract).
  * @property {number} excluded — ignored/vendored cycles (deliberate policy).
  * @property {MadgeAdmittedCycle[]} retained
  * @property {boolean} partitionReconciled
@@ -108,6 +122,7 @@ export function analyzeMadgeTargetOutput(stdout, repoRoot, target) {
     entries: 0,
     malformed: 0,
     unattributable: 0,
+    outOfScope: 0,
     excluded: 0,
     retained: [],
     partitionReconciled: false,
@@ -142,14 +157,23 @@ export function analyzeMadgeTargetOutput(stdout, repoRoot, target) {
       continue;
     }
     let typeValid = true;
+    // B1-F01: absolute entries violate the target-relative coordinate
+    // contract of the accepted invocation boundary — out-of-scope, never
+    // admitted through containment alone.
+    let hasAbsoluteEntry = false;
     for (const file of entry) {
       if (typeof file !== 'string' || file.length === 0) {
         typeValid = false;
         break;
       }
+      if (isAbsolute(file)) hasAbsoluteEntry = true;
     }
     if (!typeValid) {
       analysis.malformed += 1;
+      continue;
+    }
+    if (hasAbsoluteEntry) {
+      analysis.outOfScope += 1;
       continue;
     }
     /** @type {string[]} */
@@ -178,14 +202,15 @@ export function analyzeMadgeTargetOutput(stdout, repoRoot, target) {
 
   // Per-target C1 equations (pre cross-target deduplication): raw =
   // validApplication + malformed; retention partitions validApplication into
-  // retained + excluded (ignored/vendored only).
-  const validApplication = analysis.retained.length + analysis.excluded + analysis.unattributable;
+  // retained + excluded (ignored/vendored policy, attribution failures and
+  // invocation-boundary violations). A failed reconciliation is never silent.
+  const validApplication = analysis.retained.length + analysis.excluded + analysis.unattributable + analysis.outOfScope;
   const stream = {
     admission: { raw: analysis.entries, validApplication, tooling: 0, malformed: analysis.malformed },
     retention: {
       validApplication,
       retained: analysis.retained.length,
-      excluded: analysis.excluded + analysis.unattributable,
+      excluded: analysis.excluded + analysis.unattributable + analysis.outOfScope,
     },
   };
   const reconciliation = reconcilePopulations([stream]);
@@ -240,9 +265,10 @@ export function createMadgeProvider(deps = {}) {
 
       if (existing.length === 0) {
         ctx.log('  no existing targets — the analyzer did not execute');
+        // B1-R04: NO execution never establishes partial completion.
         return {
           findings: [],
-          status: missing > 0 ? 'partially-completed' : 'excluded-by-scope',
+          status: missing > 0 ? 'failed' : 'excluded-by-scope',
           reason:
             missing > 0
               ? 'madge configured targets do not exist — the analyzer did not execute'
@@ -260,6 +286,7 @@ export function createMadgeProvider(deps = {}) {
       const targetFailures = [];
       let malformedTotal = 0;
       let unattributableTotal = 0;
+      let outOfScopeTotal = 0;
       let partitionsReconciled = true;
 
       // B1-D03: per-target invocation strategy preserved; a failed target
@@ -274,18 +301,23 @@ export function createMadgeProvider(deps = {}) {
         const compatible =
           outcome.conclusion === 'zero-exit' ||
           (outcome.conclusion === 'non-zero-exit' && outcome.status === 1);
-        const analysis = analyzeMadgeTargetOutput(capture.stdout ?? '', ctx.repoRoot, target);
 
+        // B1-R01: C1 precedence gates EVIDENCE ADMISSION for this target.
         if (!compatible) {
           targetFailures.push(`${target} — ${outcome.reason}`);
-        } else if (analysis.output !== 'valid-array') {
+          continue;
+        }
+        const analysis = analyzeMadgeTargetOutput(capture.stdout ?? '', ctx.repoRoot, target);
+        if (analysis.output !== 'valid-array') {
           // Non-JSON stdout is a DECLARED failure of this target — never an
-          // uncaught parser exception (B1-D03).
+          // uncaught parser exception (B1-D03). NO cycles are admitted.
           targetFailures.push(`${target} — ${analysis.reason}`);
+          continue;
         }
         if (!analysis.partitionReconciled) partitionsReconciled = false;
         malformedTotal += analysis.malformed;
         unattributableTotal += analysis.unattributable;
+        outOfScopeTotal += analysis.outOfScope;
         for (const cycle of analysis.retained) {
           cycles.add(cycle.files.slice().sort().join(' → '));
         }
@@ -305,24 +337,15 @@ export function createMadgeProvider(deps = {}) {
       if (unattributableTotal > 0) {
         blockers.push(`madge ${unattributableTotal} cycle entrie(s) could not be attributed to the repository — excluded`);
       }
+      if (outOfScopeTotal > 0) {
+        blockers.push(`madge ${outOfScopeTotal} cycle entrie(s) with absolute entries outside the target-relative invocation boundary — excluded (B1-F01)`);
+      }
       if (!partitionsReconciled) {
         blockers.push('madge cycle populations do not reconcile — accounting unestablished');
       }
 
       /** @type {string[]} */
-      const limitations = [];
-      if (targetFailures.length > 0) {
-        limitations.push(blockers[0] ?? 'madge target invocation failure(s) recorded');
-      }
-      if (malformedTotal > 0) {
-        limitations.push(`madge ${malformedTotal} malformed cycle entrie(s) — excluded, never findings`);
-      }
-      if (unattributableTotal > 0) {
-        limitations.push(`madge ${unattributableTotal} cycle entrie(s) could not be attributed to the repository — excluded`);
-      }
-      if (!partitionsReconciled) {
-        limitations.push('madge cycle populations do not reconcile — accounting unestablished');
-      }
+      const limitations = [...blockers];
       if (missing > 0) {
         limitations.push(`madge ${missing} configured target(s) do not exist — not submitted`);
       }
@@ -336,10 +359,14 @@ export function createMadgeProvider(deps = {}) {
       const fact = await lookupTeardown(TEARDOWN_ID);
       const findings = [...cycles].sort().map((signature) => toFinding(signature, fact));
 
+      // B1-R04: ALL target invocations unsuccessful = a failed run — never
+      // partial completion. Mixed outcomes keep the successful targets'
+      // evidence and declare partial completion.
+      const allFailed = targetFailures.length === existing.length;
       return {
         findings,
-        status: blockers.length > 0 ? 'partially-completed' : undefined,
-        limitations: [...new Set([...blockers, ...limitations])],
+        status: allFailed ? 'failed' : blockers.length > 0 ? 'partially-completed' : undefined,
+        limitations: [...new Set(limitations)],
         completeness: 'unknown',
         semanticContext: 'unknown',
         counts: { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null },

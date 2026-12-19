@@ -27,9 +27,23 @@
  *   NEVER an unqualified clean outcome.
  * - `metrics` is not consumed: analyzer-declared aggregates are never
  *   reconciled against result counts as success evidence (B1-F03).
- * - C1 process-outcome classification applies to every invocation; the
- *   results and errors populations are reconciled with the shared C1
- *   predicates via `reconcilePopulations` (RC-2, two independent streams).
+ * - C1 process-outcome classification applies to every invocation and GATES
+ *   EVIDENCE ADMISSION (B1-R01): an incompatible process outcome admits NO
+ *   payload — findings are never constructed from retained entries when the
+ *   process outcome is outside the accepted contract.
+ * - Attribution (B1-F01): repository containment is only the first gate;
+ *   SUBMISSION MEMBERSHIP is required for admission. A repo-contained path
+ *   outside every submitted target is out-of-scope and excluded.
+ * - The `errors[]` container state is preserved exactly (B1-R03): absent =
+ *   uncertainty (never a measured zero, never an invented error),
+ *   non-array = malformed tooling evidence (blocker), array = enumerated.
+ * - Ignore-policy exclusions (B101/B110) happen at ADMISSION, before
+ *   population reconciliation (B1-R05); unsupported severities are restricted
+ *   to advisory hygiene (never teardown authority through permissive
+ *   fallback, B1-R06).
+ * - The results and errors populations are reconciled with the shared C1
+ *   predicates via `reconcilePopulations` (RC-2, two independent streams);
+ *   a failed reconciliation is a blocker (never silent).
  * - Titles/messages derived from analyzer text are bounded to
  *   `REPRESENTATION_BOUNDS` (RC-5), disclosed, never silent.
  *
@@ -98,27 +112,29 @@ const VERSION_RE = /^bandit (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/;
  * @property {string | null} reason
  * @property {number} entries — raw `results[]` entries.
  * @property {number} malformed — structurally invalid results.
+ * @property {'absent' | 'malformed-container' | 'enumerated'} errorsState — the `errors[]` container state (B1-R03).
  * @property {number} errorsEntries — raw `errors[]` entries (in-band tooling).
  * @property {number} errorsValid — typed in-band target errors.
  * @property {number} errorsMalformed — structurally invalid errors entries.
- * @property {number} unattributable — valid results excluded from retention.
+ * @property {number} unattributable — valid results outside the repository.
+ * @property {number} outOfScope — repo-contained results outside the submitted targets (B1-F01 membership).
+ * @property {number} excludedByPolicy — results excluded by the ignore set at admission (B1-R05).
+ * @property {number} severityUnsupported — retained results whose severity is outside the accepted map (authority-restricted).
  * @property {number} truncated — titles bounded (RC-5).
- * @property {number} messagesBounded — advisory messages bounded (RC-5).
+ * @property {number} messagesBounded — advisory messages actually truncated (RC-5).
  * @property {BanditAdmittedItem[]} retained
  * @property {boolean} partitionReconciled
  */
 
 /**
  * Analyze one bandit `-f json` output population. Deterministic and
- * order-independent; structural admission on the original shape. Attribution
- * uses repository containment of the reported absolute path (bandit reports
- * absolute paths for absolute `-r` targets).
+ * order-independent; structural admission on the original shape.
  * @param {string} stdout
  * @param {string} repoRoot — normalized absolute repository root.
- * @param {string[]} _submitted — absolute submitted targets (membership context; attribution uses repository containment under the accepted scope contract).
+ * @param {string[]} submitted — absolute submitted targets (membership context).
  * @returns {BanditAnalysis}
  */
-export function analyzeBanditOutput(stdout, repoRoot, _submitted) {
+export function analyzeBanditOutput(stdout, repoRoot, submitted = []) {
   const text = String(stdout ?? '').trim();
   /** @type {BanditAnalysis} */
   const analysis = {
@@ -126,10 +142,14 @@ export function analyzeBanditOutput(stdout, repoRoot, _submitted) {
     reason: null,
     entries: 0,
     malformed: 0,
+    errorsState: 'absent',
     errorsEntries: 0,
     errorsValid: 0,
     errorsMalformed: 0,
     unattributable: 0,
+    outOfScope: 0,
+    excludedByPolicy: 0,
+    severityUnsupported: 0,
     truncated: 0,
     messagesBounded: 0,
     retained: [],
@@ -164,7 +184,15 @@ export function analyzeBanditOutput(stdout, repoRoot, _submitted) {
   analysis.output = 'valid-object';
 
   // In-band errors population (B1-D02): recognized independently of findings.
-  if (Array.isArray(doc.errors)) {
+  // B1-R03: the container state is preserved exactly — absent = uncertainty,
+  // non-array = malformed tooling evidence, array = enumerated. An absent or
+  // malformed container NEVER becomes a measured zero.
+  if (doc.errors === undefined) {
+    analysis.errorsState = 'absent';
+  } else if (!Array.isArray(doc.errors)) {
+    analysis.errorsState = 'malformed-container';
+  } else {
+    analysis.errorsState = 'enumerated';
     for (const entry of doc.errors) {
       analysis.errorsEntries += 1;
       if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
@@ -217,19 +245,54 @@ export function analyzeBanditOutput(stdout, repoRoot, _submitted) {
     }
 
     // Attribution: repository containment of the reported absolute path.
+    const normalized = isAbsolute(r.filename) ? normalize(r.filename) : null;
     let attributedFile = null;
-    if (isAbsolute(r.filename)) {
-      const normalized = normalize(r.filename);
-      if (normalized === root || normalized.startsWith(rootBoundary)) {
-        attributedFile = relative(root, normalized).replace(/^[/\\]+/, '');
-      }
+    if (normalized !== null && (normalized === root || normalized.startsWith(rootBoundary))) {
+      attributedFile = relative(root, normalized).replace(/^[/\\]+/, '');
     }
     if (attributedFile === null) {
       analysis.unattributable += 1;
       continue;
     }
 
-    if (r.issue_text.length > REPRESENTATION_BOUNDS.title) analysis.truncated += 1;
+    // B1-F01: submission membership is required on top of containment. The
+    // file must lie under at least one ACTUAL submitted target boundary.
+    const anchoredPath = /** @type {string} */ (normalized); // non-null: containment established above.
+    let withinSubmission = false;
+    for (const target of submitted) {
+      const boundary = normalize(String(target));
+      const prefix = boundary.endsWith(sep) ? boundary : boundary + sep;
+      if (anchoredPath === boundary || anchoredPath.startsWith(prefix)) {
+        withinSubmission = true;
+        break;
+      }
+    }
+    if (!withinSubmission) {
+      analysis.outOfScope += 1;
+      continue;
+    }
+
+    // B1-R05: ignore-policy exclusions participate in the admitted/excluded
+    // partition BEFORE population reconciliation (never after retention).
+    if (BANDIT_IGNORE_IDS.has(r.test_id)) {
+      analysis.excludedByPolicy += 1;
+      continue;
+    }
+
+    // B1-R06: an unsupported severity keeps the observation but NEVER acquires
+    // teardown authority through permissive fallback (toFinding mirrors this).
+    if (BANDIT_SEVERITY[r.issue_severity.toUpperCase()] === undefined) {
+      analysis.severityUnsupported += 1;
+    }
+
+    // RC-5 disclosure corresponds to ACTUAL truncation: the title bound and
+    // the message bound are computed from the same inputs as toFinding.
+    const titleBounded = r.issue_text.length > REPRESENTATION_BOUNDS.title;
+    if (titleBounded) analysis.truncated += 1;
+    const effectiveTitleLength = Math.min(r.issue_text.length, REPRESENTATION_BOUNDS.title);
+    const messageLength = effectiveTitleLength + 14 + confidenceText.length;
+    if (messageLength > REPRESENTATION_BOUNDS.message) analysis.messagesBounded += 1;
+
     analysis.retained.push({
       testId: r.test_id,
       severityText: r.issue_severity,
@@ -241,11 +304,17 @@ export function analyzeBanditOutput(stdout, repoRoot, _submitted) {
   }
 
   // C1 population equations over the two independent streams (RC-2): results
-  // and in-band errors are separate, measurable populations.
-  const validApplication = analysis.retained.length + analysis.unattributable;
+  // and in-band errors are separate, measurable populations. Exclusions
+  // (attribution, membership, ignore policy) are part of the retained/excluded
+  // partition — a failed reconciliation is never silent (B1-R05).
+  const validApplication = analysis.retained.length + analysis.unattributable + analysis.outOfScope + analysis.excludedByPolicy;
   const resultsStream = {
     admission: { raw: analysis.entries, validApplication, tooling: 0, malformed: analysis.malformed },
-    retention: { validApplication, retained: analysis.retained.length, excluded: analysis.unattributable },
+    retention: {
+      validApplication,
+      retained: analysis.retained.length,
+      excluded: analysis.unattributable + analysis.outOfScope + analysis.excludedByPolicy,
+    },
   };
   const errorsStream = {
     admission: { raw: analysis.errorsEntries, validApplication: 0, tooling: analysis.errorsValid, malformed: analysis.errorsMalformed },
@@ -304,9 +373,12 @@ export function createBanditProvider(deps = {}) {
 
       if (existing.length === 0) {
         ctx.log('  no existing targets — the analyzer did not execute');
+        // B1-R04: NO execution never establishes partial completion — a
+        // configured-but-missing scope is a failed run, an established empty
+        // scope is excluded-by-scope.
         return {
           findings: [],
-          status: missing > 0 ? 'partially-completed' : 'excluded-by-scope',
+          status: missing > 0 ? 'failed' : 'excluded-by-scope',
           reason:
             missing > 0
               ? 'bandit configured targets do not exist — the analyzer did not execute'
@@ -323,16 +395,62 @@ export function createBanditProvider(deps = {}) {
       const compatible =
         outcome.conclusion === 'zero-exit' ||
         (outcome.conclusion === 'non-zero-exit' && outcome.status === 1);
-      const analysis = analyzeBanditOutput(capture.stdout ?? '', ctx.repoRoot, existing);
-      const version = await probeBanditVersion(probeRunner, ctx.repoRoot);
       const launcher = resolveBinary('bandit');
+      const version = await probeBanditVersion(probeRunner, ctx.repoRoot);
+
+      const identity = () => ({
+        binary: launcher.path,
+        version,
+        provenance: /** @type {'path' | 'project-local' | 'declared' | 'unknown'} */ (launcher.path ? 'path' : 'unknown'),
+      });
+      const identityLimitations = () => {
+        const notes = [];
+        if (launcher.path === null) notes.push('bandit identity: launcher not resolved');
+        if (version === null) notes.push('bandit identity: version declaration unavailable');
+        return notes;
+      };
+      const nullCounts = { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null };
+
+      // B1-R01: C1 precedence gates EVIDENCE ADMISSION — an incompatible
+      // process outcome admits NO payload, whatever it contains.
+      if (!compatible) {
+        return {
+          findings: [],
+          status: 'failed',
+          reason: `bandit invocation outcome: ${outcome.reason}`,
+          limitations: [`bandit invocation outcome: ${outcome.reason}`, ...identityLimitations()],
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: nullCounts,
+          effectiveIdentity: identity(),
+        };
+      }
+
+      const analysis = analyzeBanditOutput(capture.stdout ?? '', ctx.repoRoot, existing);
+
+      // B1-R04: a wholly unusable payload never establishes partial completion.
+      if (analysis.output !== 'valid-object') {
+        return {
+          findings: [],
+          status: 'failed',
+          reason: `bandit produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`,
+          limitations: [
+            `bandit produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`,
+            ...identityLimitations(),
+          ],
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: nullCounts,
+          effectiveIdentity: identity(),
+        };
+      }
 
       /** @type {string[]} */
       const blockers = [];
-      if (!compatible) {
-        blockers.push(`bandit invocation outcome: ${outcome.reason}`);
-      } else if (analysis.output !== 'valid-object') {
-        blockers.push(`bandit produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`);
+      // B1-R03: a malformed errors container is tooling evidence failure —
+      // never a measured zero.
+      if (analysis.errorsState === 'malformed-container') {
+        blockers.push('bandit errors population is not a JSON array — tooling evidence malformed, excluded');
       }
       // B1-D02: in-band target errors are recognized independently — an
       // exit-0 run with in-band errors is NEVER an unqualified clean outcome.
@@ -346,17 +464,25 @@ export function createBanditProvider(deps = {}) {
       if (analysis.unattributable > 0) {
         blockers.push(`bandit ${analysis.unattributable} result entrie(s) could not be attributed to the repository — excluded`);
       }
+      if (analysis.outOfScope > 0) {
+        blockers.push(`bandit ${analysis.outOfScope} result entrie(s) outside the submitted targets — excluded (B1-F01 membership)`);
+      }
+      // B1-R05: a failed population reconciliation participates in the
+      // declared integrity outcome.
+      if (!analysis.partitionReconciled) {
+        blockers.push('bandit populations do not reconcile — accounting unestablished');
+      }
 
       /** @type {string[]} */
-      const limitations = [];
-      if (inBandErrors > 0) {
-        limitations.push(`bandit reported ${inBandErrors} in-band target error(s) — excluded, never findings`);
+      const limitations = [...blockers];
+      if (analysis.errorsState === 'absent') {
+        limitations.push('bandit errors population absent — in-band target errors not measurable (uncertainty preserved)');
       }
-      if (analysis.malformed > 0) {
-        limitations.push(`bandit ${analysis.malformed} malformed result entrie(s) — excluded, never findings`);
+      if (analysis.excludedByPolicy > 0) {
+        limitations.push(`bandit ${analysis.excludedByPolicy} result entrie(s) excluded by ignore policy (B101/B110)`);
       }
-      if (analysis.unattributable > 0) {
-        limitations.push(`bandit ${analysis.unattributable} result entrie(s) could not be attributed to the repository — excluded`);
+      if (analysis.severityUnsupported > 0) {
+        limitations.push(`bandit ${analysis.severityUnsupported} result entrie(s) with unsupported severity — restricted to advisory hygiene, no teardown authority (B1-R06)`);
       }
       if (analysis.truncated > 0) {
         limitations.push(`bandit ${analysis.truncated} finding title(s) bounded to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
@@ -367,12 +493,7 @@ export function createBanditProvider(deps = {}) {
       if (missing > 0) {
         limitations.push(`bandit ${missing} configured target(s) do not exist — not submitted`);
       }
-      if (launcher.path === null) {
-        limitations.push('bandit identity: launcher not resolved');
-      }
-      if (version === null) {
-        limitations.push('bandit identity: version declaration unavailable');
-      }
+      limitations.push(...identityLimitations());
 
       const findings = analysis.retained
         .map((item) => toFinding(item))
@@ -380,15 +501,11 @@ export function createBanditProvider(deps = {}) {
       return {
         findings: await enrichTeardowns(findings),
         status: blockers.length > 0 ? 'partially-completed' : undefined,
-        limitations: [...new Set([...blockers, ...limitations])],
+        limitations: [...new Set(limitations)],
         completeness: 'unknown',
         semanticContext: 'unknown',
-        counts: { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null },
-        effectiveIdentity: {
-          binary: launcher.path,
-          version,
-          provenance: /** @type {'path' | 'project-local' | 'declared' | 'unknown'} */ (launcher.path ? 'path' : 'unknown'),
-        },
+        counts: nullCounts,
+        effectiveIdentity: identity(),
       };
     },
   };
@@ -401,20 +518,22 @@ export const banditProvider = createBanditProvider();
 /**
  * Build a finding from one admitted result. Classification happened on the
  * ORIGINAL text; presentation bounds (RC-5) apply here, disclosed.
+ * B1-R06: an unsupported severity restricts the finding to advisory hygiene —
+ * teardown authority NEVER arises from permissive severity fallback.
  * @param {BanditAdmittedItem} item
  * @returns {Finding | null}
  */
 function toFinding(item) {
   const testId = item.testId;
   if (BANDIT_IGNORE_IDS.has(testId)) return null;
-  const severity = /** @type {Severity} */ (
-    BANDIT_SEVERITY[item.severityText.toUpperCase()] ?? 'low'
-  );
+  const upper = item.severityText.toUpperCase();
+  const mappedSeverity = /** @type {Severity | undefined} */ (BANDIT_SEVERITY[upper]);
+  const severity = mappedSeverity ?? 'low';
   const title =
     item.issueText.length > REPRESENTATION_BOUNDS.title
       ? item.issueText.slice(0, REPRESENTATION_BOUNDS.title)
       : item.issueText;
-  const teardownId = BANDIT_TD_MAP[testId] ?? null;
+  const teardownId = mappedSeverity === undefined ? null : (BANDIT_TD_MAP[testId] ?? null);
   const kind = teardownId ? 'teardown' : 'hygiene';
   const rawMessage = `${title} (confidence: ${item.confidenceText})`;
   const message = teardownId
