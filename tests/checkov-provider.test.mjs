@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkovProvider, findIaCFiles, isIaCFile, parseCheckovJson, buildScanArgs } from '../src/providers/checkov.mjs';
+import { checkovProvider, findIaCFiles, isIaCFile, parseCheckovJson, buildScanGroups } from '../src/providers/checkov.mjs';
 
 test('isIaCFile recognizes IaC by name', () => {
   assert.equal(isIaCFile('infra/main.tf'), true);
@@ -102,14 +102,12 @@ test('parseCheckovJson maps severities, pillars, and advisory flag', () => {
   assert.equal(docker.advisory, true); // medium → advisory
 });
 
-test('buildScanArgs targets IaC files (--file) and Terraform dirs (--directory)', () => {
-  const args = buildScanArgs('/repo', ['docker-compose.yml', 'docker/fpm/Dockerfile', 'infra/main.tf', 'infra/modules/x.tf']);
-  // Files → --file (absolute); .tf → their parent directory (deduped).
-  assert.ok(args.includes('--file'));
-  assert.ok(args.includes('--skip-framework') && args.includes('secrets'), 'secrets framework is skipped');
-  const fileArgs = args.filter((a) => a.startsWith('/repo/'));
-  assert.deepEqual(fileArgs, ['/repo/docker-compose.yml', '/repo/docker/fpm/Dockerfile', '/repo/infra']);
-  assert.ok(!args.some((a) => a.includes('modules')), 'only parent dirs are passed, not each tf file');
+test('buildScanGroups splits --file targets and topmost --directory Terraform roots into separate invocations (capture ck-09)', () => {
+  const groups = buildScanGroups('/repo', ['docker-compose.yml', 'docker/fpm/Dockerfile', 'infra/main.tf', 'infra/modules/x.tf']);
+  // Non-tf files → --file invocations (absolute); .tf → topmost parent dirs (deduped).
+  assert.deepEqual(groups.fileArgs, ['/repo/docker-compose.yml', '/repo/docker/fpm/Dockerfile']);
+  assert.deepEqual(groups.directoryArgs, ['/repo/infra']);
+  assert.ok(!groups.directoryArgs.some((a) => a.includes('modules')), 'only parent dirs are passed, not each tf file');
 });
 
 test('parseCheckovJson handles the array shape + null severity (checkov 3.x)', () => {
