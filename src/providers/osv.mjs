@@ -14,11 +14,36 @@
  * captured regardless of exit status. Severity is derived from the scanner's
  * `groups[].max_severity` CVSS score (v2), with a fallback to the
  * `database_specific.severity` word on the detailed vulnerability entries.
+ *
+ * WP1-C5-B3 execution-integrity adoption (empirical contract, osv-scanner
+ * 2.7.1, captures osv-01..05):
+ * - Invocation: `osv-scanner scan source --format json --allow-no-lockfiles -r
+ *   <existing targets ∪ collected lockfiles>` (cwd repoRoot).
+ * - Exit 1 = vulnerabilities found (NORMAL findings-bearing); exit 0 = clean;
+ *   exit 127 (resolve failure) / 128 (no sources) = declared failures with
+ *   EMPTY stdout — never a JSON.parse throw, never findings.
+ * - B3-F01: captured `groups[].max_severity` values are JSON STRINGS — strict
+ *   numeric-string conversion + finite [0,10] validation; existing numeric
+ *   representations are preserved through the same validation.
+ * - B3-F03: a recognized empty result with no package sources is disclosed as
+ *   executed-without-applicable-inputs, never manufactured into coverage or
+ *   clean evidence without submitted dependency inputs.
+ * - B3-F05: outer-container validity never conceals malformed nested package /
+ *   advisory / vulnerability populations — disclosed sub-population counters.
+ * - C1 process-outcome classification gates evidence admission; per-scan
+ *   single-stream reconciliation (RC-2); attribution = repository containment
+ *   + membership in the submitted scan set (targets ∪ collected lockfiles) —
+ *   never a fabricated `'lockfile'` path, never a fabricated `'unknown'`
+ *   package identity.
+ * - Network: the engine's sole documented network provider — permitted,
+ *   disclosed per-run (B1-F04 wording); no offline guarantee claimed, no
+ *   network-policy change.
  */
 import { existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { commandAvailable, runCommandCapture } from '../proc.mjs';
+import { isAbsolute, join, normalize, relative, sep } from 'node:path';
+import { commandAvailable, resolveBinary, runCommandCapture } from '../proc.mjs';
 import { IGNORED_DIRS } from '../ignore.mjs';
+import { classifyProcessOutcome, reconcilePopulations } from './execution-outcome.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').ScanConfig} ScanConfig */
@@ -89,33 +114,493 @@ export function collectRepoLockfiles(repoRoot) {
   return found.sort();
 }
 
-/** @type {Provider} */
-export const osvProvider = {
-  id: 'osv',
-  name: 'OSV-Scanner',
-  available: () => commandAvailable('osv-scanner'),
-  applicable: () => true,
-  async run(_config, ctx) {
-    const targets = ctx.targets.filter((target) => existsSync(target));
-    if (targets.length === 0) {
-      ctx.log('  no existing targets — nothing to scan');
-      return [];
+/**
+ * One admitted osv-scanner package (already attributed; the canonical
+ * dependency identity is preserved).
+ * @typedef {Object} OsvAdmittedPackage
+ * @property {string} name — validated non-empty package name (never 'unknown').
+ * @property {string | null} version
+ * @property {string | null} ecosystem
+ * @property {string} file — repo-relative lockfile path.
+ * @property {string[]} cveIds
+ * @property {string[]} primaryIds
+ * @property {Array<{ primary: string; identifiers: string[] }>} groups
+ * @property {Severity} severity
+ * @property {string | null} title
+ */
+
+/**
+ * One `osv-scanner scan source --format json` population analysis.
+ * @typedef {Object} OsvAnalysis
+ * @property {'absent' | 'not-json' | 'invalid' | 'valid'} output
+ * @property {string | null} reason
+ * @property {number} entries — raw result entries (one per scanned source).
+ * @property {number} malformed — structurally invalid result entries.
+ * @property {number} unattributable — valid results outside the repository.
+ * @property {number} outOfScope — repo-contained results outside the submitted scan set.
+ * @property {number} retainedResults — results yielding at least one admitted package finding.
+ * @property {number} excludedResults — valid results yielding zero admitted package findings.
+ * @property {number} excludedPackages — valid packages without advisory evidence (disclosed, never findings).
+ * @property {number} malformedPackages — nested packages without a valid non-empty name (B3-F05).
+ * @property {number} malformedAdvisories — nested groups entries without string ids.
+ * @property {number} malformedVulnerabilities — nested vulnerability entries without a string id.
+ * @property {number} invalidSeverities — max_severity values failing strict conversion/[0,10] (B3-F01).
+ * @property {OsvAdmittedPackage[]} retained
+ * @property {boolean} partitionReconciled
+ */
+
+/**
+ * Analyze one `osv-scanner scan source --format json` population. Admission
+ * unit = `results[]` entry (one per scanned source); the retained finding unit
+ * is the package (preserved per-package model). Nested malformed populations
+ * are disclosed, never concealed by outer validity (B3-F05).
+ * @param {string} stdout
+ * @param {string} repoRoot — normalized absolute repository root.
+ * @param {string[]} scanSet — the ACTUAL submitted scan targets + lockfiles (absolute).
+ * @returns {OsvAnalysis}
+ */
+export function analyzeOsvOutput(stdout, repoRoot, scanSet) {
+  const text = String(stdout ?? '').trim();
+  /** @type {OsvAnalysis} */
+  const analysis = {
+    output: 'absent',
+    reason: null,
+    entries: 0,
+    malformed: 0,
+    unattributable: 0,
+    outOfScope: 0,
+    retainedResults: 0,
+    excludedResults: 0,
+    excludedPackages: 0,
+    malformedPackages: 0,
+    malformedAdvisories: 0,
+    malformedVulnerabilities: 0,
+    invalidSeverities: 0,
+    retained: [],
+    partitionReconciled: false,
+  };
+  if (!text) {
+    analysis.output = 'absent';
+    analysis.reason = 'osv-scanner produced no output';
+    return analysis;
+  }
+  /** @type {unknown} */
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    analysis.output = 'not-json';
+    analysis.reason = 'osv-scanner output is not JSON';
+    return analysis;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    analysis.output = 'invalid';
+    analysis.reason = 'osv-scanner output is not a JSON object';
+    return analysis;
+  }
+  const doc = /** @type {Record<string, unknown>} */ (parsed);
+  if (!Array.isArray(doc.results)) {
+    analysis.output = 'invalid';
+    analysis.reason = 'osv-scanner output carries no results array';
+    return analysis;
+  }
+  analysis.output = 'valid';
+
+  const root = normalize(repoRoot);
+  const rootBoundary = root.endsWith(sep) ? root : root + sep;
+  const submitted = new Set(scanSet.map((p) => normalize(p)));
+
+  for (const entry of doc.results) {
+    analysis.entries += 1;
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      analysis.malformed += 1;
+      continue;
     }
-    // Lockfiles almost always live at the repo root, which the config
-    // `targets` (source-scan hints) may exclude — scan them explicitly so a
-    // monorepo- or folder-derived target list can't silently skip CVEs.
-    const scanTargets = [...targets, ...collectRepoLockfiles(ctx.repoRoot)];
-    // `--allow-no-lockfiles` keeps a lockfile-less repo a 0-finding result
-    // (not an error). osv-scanner exits non-zero when it FINDS vulns, so
-    // capture stdout regardless of exit status.
-    const { stdout } = await runCommandCapture(
-      'osv-scanner',
-      ['scan', 'source', '--format', 'json', '--allow-no-lockfiles', '-r', ...scanTargets],
-      { cwd: ctx.repoRoot },
-    );
-    return parseOsvJson(stdout, ctx.repoRoot);
-  },
-};
+    const result = /** @type {Record<string, unknown>} */ (entry);
+    const rawSource = result.source;
+    const sourcePath =
+      rawSource !== null && typeof rawSource === 'object' && !Array.isArray(rawSource)
+        ? /** @type {Record<string, unknown>} */ (rawSource).path
+        : null;
+    if (typeof sourcePath !== 'string' || sourcePath.length === 0 || !isAbsolute(sourcePath)) {
+      analysis.malformed += 1;
+      continue;
+    }
+    const normalized = normalize(sourcePath);
+    // B1-F01 attribution: containment, then submission membership.
+    if (!(normalized === root || normalized.startsWith(rootBoundary))) {
+      analysis.unattributable += 1;
+      continue;
+    }
+    if (!submitted.has(normalized)) {
+      analysis.outOfScope += 1;
+      continue;
+    }
+    const repoFile = relative(root, normalized).replace(/^[/\\]+/, '');
+
+    const packages = result.packages;
+    if (!Array.isArray(packages)) {
+      analysis.malformed += 1;
+      continue;
+    }
+    let resultFindings = 0;
+    for (const pkgEntry of packages) {
+      if (pkgEntry === null || typeof pkgEntry !== 'object' || Array.isArray(pkgEntry)) {
+        analysis.malformedPackages += 1;
+        continue;
+      }
+      const pkg = /** @type {Record<string, unknown>} */ (pkgEntry);
+      const pkgInfo = pkg.package;
+      const name =
+        pkgInfo !== null && typeof pkgInfo === 'object' && !Array.isArray(pkgInfo)
+          ? /** @type {Record<string, unknown>} */ (pkgInfo).name
+          : null;
+      if (typeof name !== 'string' || name.length === 0) {
+        // B3-F05/B3-F06: a package without a validated identity is disclosed,
+        // never fabricated into an 'unknown' finding.
+        analysis.malformedPackages += 1;
+        continue;
+      }
+      const pkgRecord = /** @type {Record<string, unknown>} */ (pkgInfo);
+      const version = pkgRecord.version != null ? String(pkgRecord.version) : null;
+      const ecosystem = pkgRecord.ecosystem != null ? String(pkgRecord.ecosystem) : null;
+
+      const groupsList = pkg.groups;
+      const vulnsList = pkg.vulnerabilities;
+      const groups = Array.isArray(groupsList) ? /** @type {unknown[]} */ (groupsList) : [];
+      const vulns = Array.isArray(vulnsList) ? /** @type {unknown[]} */ (vulnsList) : [];
+      if (groups.length === 0 && vulns.length === 0) {
+        // A valid package with no advisory populations yields no finding —
+        // disclosed as an excluded package (never manufactured coverage).
+        analysis.excludedPackages += 1;
+        continue;
+      }
+
+      /** @type {string[]} */
+      const cveIds = [];
+      /** @type {string[]} */
+      const primaryIds = [];
+      /** @type {Array<{ primary: string; identifiers: string[] }>} */
+      const advisoryGroups = [];
+      let severity = /** @type {Severity} */ ('medium');
+
+      for (const groupEntry of groups) {
+        if (groupEntry === null || typeof groupEntry !== 'object' || Array.isArray(groupEntry)) {
+          analysis.malformedAdvisories += 1;
+          continue;
+        }
+        const group = /** @type {Record<string, unknown>} */ (groupEntry);
+        const ids = Array.isArray(group.ids)
+          ? group.ids.filter((id) => typeof id === 'string')
+          : [];
+        if (ids.length === 0) {
+          analysis.malformedAdvisories += 1;
+          continue;
+        }
+        const groupIdentifiers = [...ids];
+        for (const alias of Array.isArray(group.aliases) ? group.aliases : []) {
+          if (typeof alias === 'string') {
+            cveIds.push(alias);
+            groupIdentifiers.push(alias);
+          }
+        }
+        primaryIds.push(ids[0]);
+        advisoryGroups.push({ primary: ids[0], identifiers: [...new Set(groupIdentifiers)] });
+        for (const id of ids) cveIds.push(id);
+        // B3-F01: captured max_severity values are JSON STRINGS — strict
+        // numeric-string conversion + finite [0,10] validation; numeric
+        // representations preserved through the same validation.
+        const ms = group.max_severity;
+        if (ms !== undefined && ms !== null) {
+          const score = typeof ms === 'number' ? ms : typeof ms === 'string' ? Number.parseFloat(ms) : Number.NaN;
+          if (typeof ms === 'string' && !/^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(ms.trim())) {
+            analysis.invalidSeverities += 1;
+          } else if (!Number.isFinite(score) || score < 0 || score > 10) {
+            analysis.invalidSeverities += 1;
+          } else {
+            severity = maxSeverity(severity, cvssToSeverity(score));
+          }
+        }
+      }
+
+      for (const vulnEntry of vulns) {
+        if (vulnEntry === null || typeof vulnEntry !== 'object' || Array.isArray(vulnEntry)) {
+          analysis.malformedVulnerabilities += 1;
+          continue;
+        }
+        const vuln = /** @type {Record<string, unknown>} */ (vulnEntry);
+        const id = typeof vuln.id === 'string' && vuln.id.length > 0 ? vuln.id : null;
+        if (id === null) {
+          analysis.malformedVulnerabilities += 1;
+          continue;
+        }
+        cveIds.push(id);
+        primaryIds.push(id);
+        const vulnIdentifiers = [id];
+        for (const alias of Array.isArray(vuln.aliases) ? vuln.aliases : []) {
+          if (typeof alias === 'string') {
+            cveIds.push(alias);
+            vulnIdentifiers.push(alias);
+          }
+        }
+        advisoryGroups.push({ primary: id, identifiers: [...new Set(vulnIdentifiers)] });
+        const dbSpecific = vuln.database_specific;
+        const dbSeverity =
+          dbSpecific !== null && typeof dbSpecific === 'object' && !Array.isArray(dbSpecific)
+            ? /** @type {Record<string, unknown>} */ (dbSpecific).severity
+            : null;
+        if (typeof dbSeverity === 'string') {
+          const mapped = OSV_SEVERITY[dbSeverity.toUpperCase()];
+          if (mapped) severity = maxSeverity(severity, mapped);
+        }
+      }
+
+      if (advisoryGroups.length === 0) {
+        analysis.excludedPackages += 1;
+        continue;
+      }
+      const uniqueCves = [...new Set(cveIds)].sort();
+      const uniquePrimaries = [...new Set(primaryIds)].sort();
+      analysis.retained.push({
+        name,
+        version,
+        ecosystem,
+        file: repoFile,
+        cveIds: uniqueCves,
+        primaryIds: uniquePrimaries,
+        groups: advisoryGroups,
+        severity,
+        title: uniqueCves[0] ?? null,
+      });
+      resultFindings += 1;
+    }
+    // Result-level partition: one stream unit per scanned source.
+    if (resultFindings > 0) analysis.retainedResults += 1;
+    else analysis.excludedResults += 1;
+  }
+
+  // C1 population equations (single enumerable stream over results entries).
+  const validApplication = analysis.retainedResults + analysis.excludedResults + analysis.unattributable + analysis.outOfScope;
+  const stream = {
+    admission: { raw: analysis.entries, validApplication, tooling: 0, malformed: analysis.malformed },
+    retention: {
+      validApplication,
+      retained: analysis.retainedResults,
+      excluded: analysis.excludedResults + analysis.unattributable + analysis.outOfScope,
+    },
+  };
+  const reconciliation = reconcilePopulations([stream]);
+  analysis.partitionReconciled = reconciliation.reconciled !== false;
+  return analysis;
+}
+
+/** Bounded declared-version token from `osv-scanner --version` (first line). */
+const VERSION_OUTPUT_MAX = 120;
+const VERSION_RE = /^osv-scanner version: (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/;
+
+/**
+ * Probe the analyzer's own declared version (first line of the 4-line banner).
+ * @param {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }>} probeRunner
+ * @param {string} cwd
+ * @returns {Promise<string | null>}
+ */
+async function probeOsvVersion(probeRunner, cwd) {
+  try {
+    const capture = await probeRunner('osv-scanner', ['--version'], { cwd });
+    const outcome = classifyProcessOutcome(capture.status, capture.signal);
+    if (outcome.conclusion !== 'zero-exit') return null;
+    const firstLine = String(capture.stdout ?? '').split(/\r?\n/, 1)[0].trim();
+    if (firstLine.length > VERSION_OUTPUT_MAX) return null;
+    const match = VERSION_RE.exec(firstLine);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Create the osv provider over injectable runner seams.
+ * @param {{ attemptRunner?: (command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; stderr?: string; signal?: string | null }>; probeRunner?: (command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }> }} [deps]
+ * @returns {Provider}
+ */
+export function createOsvProvider(deps = {}) {
+  const attemptRunner =
+    deps.attemptRunner ??
+    /** @type {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; stderr?: string; signal?: string | null }>} */ (runCommandCapture);
+  const probeRunner = deps.probeRunner ?? attemptRunner;
+
+  /** @type {Provider} */
+  const provider = {
+    id: 'osv',
+    name: 'OSV-Scanner',
+    available: () => commandAvailable('osv-scanner'),
+    applicable: () => true,
+    async run(_config, ctx) {
+      const existing = ctx.targets.filter((target) => existsSync(target));
+      // Lockfiles almost always live at the repo root, which the config
+      // `targets` (source-scan hints) may exclude — scan them explicitly so a
+      // monorepo- or folder-derived target list can't silently skip CVEs.
+      const lockfiles = collectRepoLockfiles(ctx.repoRoot);
+      const scanSet = [...new Set([...existing, ...lockfiles])];
+      const nullCounts = { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null };
+      if (scanSet.length === 0) {
+        ctx.log('  no existing targets and no lockfiles — nothing to scan');
+        // B3-F03: absent applicable inputs is a TYPED non-execution, never
+        // manufactured coverage.
+        return {
+          findings: [],
+          status: 'excluded-by-scope',
+          reason: 'no osv-scanner inputs — no existing targets and no dependency lockfiles',
+          limitations: undefined,
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: nullCounts,
+        };
+      }
+
+      const capture = await attemptRunner(
+        'osv-scanner',
+        ['scan', 'source', '--format', 'json', '--allow-no-lockfiles', '-r', ...scanSet],
+        { cwd: ctx.repoRoot },
+      );
+      const outcome = classifyProcessOutcome(capture.status, capture.signal);
+      // Empirical: exit 1 = vulnerabilities found (NORMAL findings-bearing);
+      // exit 0 = clean; 127/128/other = declared failures (empty stdout).
+      const compatible =
+        outcome.conclusion === 'zero-exit' ||
+        (outcome.conclusion === 'non-zero-exit' && outcome.status === 1);
+      if (!compatible) {
+        return {
+          findings: [],
+          status: 'failed',
+          reason: `osv-scanner invocation failed: ${outcome.reason}`,
+          limitations: [`osv-scanner invocation failed: ${outcome.reason}`],
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: nullCounts,
+        };
+      }
+      const analysis = analyzeOsvOutput(capture.stdout ?? '', ctx.repoRoot, scanSet);
+      if (analysis.output !== 'valid') {
+        return {
+          findings: [],
+          status: 'failed',
+          reason: `osv-scanner produced no usable analysis evidence: ${analysis.reason ?? 'unusable payload'}`,
+          limitations: [analysis.reason ?? 'unusable payload'],
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: nullCounts,
+        };
+      }
+
+      const version = await probeOsvVersion(probeRunner, ctx.repoRoot);
+      const launcher = resolveBinary('osv-scanner');
+
+      /** @type {string[]} */
+      const blockers = [];
+      if (analysis.malformed > 0) {
+        blockers.push(`osv ${analysis.malformed} malformed result entrie(s) — excluded, never findings`);
+      }
+      if (analysis.malformedPackages > 0) {
+        blockers.push(`osv ${analysis.malformedPackages} package entrie(s) without a validated identity — excluded, never findings (B3-F06)`);
+      }
+      if (analysis.malformedAdvisories > 0 || analysis.malformedVulnerabilities > 0) {
+        blockers.push(`osv ${analysis.malformedAdvisories + analysis.malformedVulnerabilities} malformed advisory/vulnerability entrie(s) — excluded, disclosed (B3-F05)`);
+      }
+      if (analysis.unattributable > 0) {
+        blockers.push(`osv ${analysis.unattributable} result entrie(s) could not be attributed to the repository — excluded`);
+      }
+      if (analysis.outOfScope > 0) {
+        blockers.push(`osv ${analysis.outOfScope} result entrie(s) outside the submitted scan set — excluded`);
+      }
+      if (!analysis.partitionReconciled) {
+        blockers.push('osv result populations do not reconcile — accounting unestablished');
+      }
+
+      /** @type {string[]} */
+      const limitations = [...blockers];
+      if (analysis.invalidSeverities > 0) {
+        limitations.push(`osv ${analysis.invalidSeverities} max_severity observation(s) failed strict numeric-string/[0,10] validation — ignored, severity evidence preserved elsewhere (B3-F01)`);
+      }
+      if (analysis.excludedPackages > 0) {
+        limitations.push(`osv ${analysis.excludedPackages} package population(s) without advisory evidence — excluded, never findings`);
+      }
+      if (lockfiles.length === 0) {
+        limitations.push('osv-scanner executed on target(s) without dependency lockfiles — no package sources found (executed, no applicable dependency inputs — B3-F03)');
+      }
+      limitations.push('osv-scanner performs its documented advisory-API queries — the engine\'s sole documented network provider; no network flags are passed; absence of observed network output does not establish absence of network activity (B1-F04)');
+      if (launcher.path === null) limitations.push('osv identity: launcher not resolved');
+      if (version === null) limitations.push('osv identity: version declaration unavailable');
+
+      // MC01/B3: partial completion requires usable analysis evidence —
+      // retained findings OR a genuinely clean recognized run WITH submitted
+      // dependency inputs (a no-lockfile execution never manufactures
+      // coverage — B3-F03).
+      const cleanRun =
+        outcome.conclusion === 'zero-exit' &&
+        analysis.output === 'valid' &&
+        analysis.entries === 0 &&
+        analysis.malformed === 0 &&
+        analysis.unattributable === 0 &&
+        analysis.outOfScope === 0;
+      const usableEvidence = analysis.retained.length > 0 || (cleanRun && lockfiles.length > 0);
+      const findings = analysis.retained.map((item) => toFinding(item));
+
+      return {
+        findings,
+        status: blockers.length > 0 ? (usableEvidence ? 'partially-completed' : 'failed') : undefined,
+        reason: blockers.length > 0 && !usableEvidence ? `osv-scanner produced no usable analysis evidence: ${blockers[0]}` : undefined,
+        limitations: [...new Set(limitations)],
+        completeness: 'unknown',
+        semanticContext: 'unknown',
+        counts: nullCounts,
+        effectiveIdentity: {
+          binary: launcher.path,
+          version,
+          provenance: /** @type {'path' | 'project-local' | 'declared' | 'unknown'} */ (launcher.path ? 'path' : 'unknown'),
+        },
+      };
+    },
+  };
+  return provider;
+}
+
+/** The registry instance (production runners). */
+export const osvProvider = createOsvProvider();
+
+/**
+ * Build a dependency finding from one admitted package (already attributed).
+ * Canonical dependency identity preserved verbatim (id, dependency object,
+ * severity bucketing, remediation contract).
+ * @param {OsvAdmittedPackage} item
+ * @returns {Finding}
+ */
+function toFinding(item) {
+  const uniqueCves = item.cveIds;
+  const uniquePrimaries = item.primaryIds;
+  return {
+    id: `osv:${item.name}:${item.ecosystem ?? ''}`,
+    kind: 'dependency',
+    file: item.file,
+    line: null,
+    column: null,
+    severity: item.severity,
+    pillar: 'security',
+    teardownId: null,
+    title: item.title ?? `Vulnerable dependency ${item.name}`,
+    message: uniqueCves.length > 0 ? `${uniquePrimaries.length} advisory group(s), ${uniqueCves.length} identifier(s)` : null,
+    fixSummary: item.version ? `Upgrade ${item.name} beyond ${item.version}` : `Upgrade ${item.name}`,
+    source: { provider: 'osv', ruleId: uniqueCves[0] ?? null },
+    dependency: {
+      package: item.name,
+      version: item.version,
+      ecosystem: item.ecosystem,
+      cveIds: uniqueCves,
+      primaryIds: uniquePrimaries,
+      groups: item.groups,
+    },
+  };
+}
 
 /**
  * Parse `osv-scanner --format json` output into dependency findings.

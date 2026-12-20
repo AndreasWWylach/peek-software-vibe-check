@@ -110,16 +110,21 @@ test('parseTrivyJson words config/env-file secrets as a committed-config advisor
   assert.equal(codeSecret.fixSummary, 'Remove the hardcoded secret; move it to a secrets manager and rotate it.');
 });
 
-test('trivy provider skips gracefully when the repo has no manifests', async () => {
+test('trivy provider skips with a TYPED non-execution record when the repo has no manifests', async () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-trivy-'));
   try {
     mkdirSync(join(root, 'src'), { recursive: true });
     writeFileSync(join(root, 'src', 'app.js'), 'export const x = 1;\n');
-    const findings = await trivyProvider.run(
+    const result = await trivyProvider.run(
       /** @type {any} */ ({}),
       /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src')], log: () => {} }),
     );
-    assert.deepEqual(findings, []);
+    assert.equal(Array.isArray(result), false, 'typed non-execution record (B3)');
+    /** @type {any} */
+    const record = result;
+    assert.equal(record.status, 'excluded-by-scope');
+    assert.equal(record.findings.length, 0);
+    assert.match(record.reason ?? '', /no dependency manifests/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
