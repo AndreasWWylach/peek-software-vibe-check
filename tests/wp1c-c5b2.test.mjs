@@ -609,3 +609,210 @@ test('B2 checkov: non-JSON stdout is a DECLARED failure — never a silent empty
   assert.equal(result.status, 'failed');
   assert.ok((result.limitations ?? []).some((l) => /invocation\(s\) failed/.test(l)));
 });
+
+// ---------------------------------------------------------------------------
+// WP1-C5-B2 correctness closure — B2-R01..R05 + SCC/Gitleaks consistency
+// ---------------------------------------------------------------------------
+
+test('B2-R01 checkov: an arbitrary empty object never establishes clean analysis (exit 0 alone never suffices)', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{ status: 0, signal: null, stdout: '{}' }],
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /no recognized report container/.test(l)));
+});
+
+test('B2-R01 checkov: exit 1 alone never establishes usable evidence', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{ status: 1, signal: null, stdout: '{}' }],
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.findings?.length, 0);
+});
+
+test('MT89 (B2-R01): an empty top-level array is an unusable payload', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{ status: 0, signal: null, stdout: '[]' }],
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /no recognized report container/.test(l)));
+});
+
+test('MT86 (B2-R01): a declared failed population without enumeration never becomes clean', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{
+      status: 0,
+      signal: null,
+      stdout: JSON.stringify({ check_type: 'dockerfile', summary: { passed: 0, failed: 3, skipped: 0, parsing_errors: 0, resource_count: 3, checkov_version: '3.4.15' } }),
+    }],
+  });
+  assert.equal(result.status, 'failed', 'declared failed checks without enumeration are never a clean outcome');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /declared failed check\(s\) without an enumerated population/.test(l)));
+});
+
+test('MT87 (B2-R01): unrecognized report containers are disclosed and never clean evidence', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: JSON.stringify([
+        { check_type: 'dockerfile', results: { failed_checks: [ckFail()], passed_checks: [], skipped_checks: [], parsing_errors: [] }, summary: { passed: 0, failed: 1, skipped: 0, parsing_errors: 0, resource_count: 1, checkov_version: '3.4.15' } },
+        { foo: 1 },
+      ]),
+    }],
+  });
+  assert.equal(result.status, 'partially-completed', 'legitimately admitted findings preserved');
+  assert.equal(result.findings?.length, 1);
+  assert.ok((result.limitations ?? []).some((l) => /1 unrecognized report container/.test(l)));
+});
+
+test('MT80 (B2-R01): a clean invocation requires an established parsing declaration', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    targets: ['infra'],
+    create: ['Dockerfile', 'infra/main.tf'],
+    responses: [
+      { status: 2, signal: null, stdout: '' }, // file invocation: incompatible
+      { status: 0, signal: null, stdout: JSON.stringify({ check_type: 'terraform', results: { failed_checks: [], passed_checks: [], skipped_checks: [], parsing_errors: [] }, summary: { passed: 0, failed: 0, skipped: 0, parsing_errors: 'oops', resource_count: 0, checkov_version: '3.4.15' } }) },
+    ],
+  });
+  assert.equal(result.status, 'failed', 'a malformed parsing-error observation is never established-zero clean evidence');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /parsing-error count malformed/.test(l)));
+});
+
+test('MT88 (B2-R02): unobserved parsing-error observations stay disclosed when another invocation declares', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    targets: ['infra'],
+    create: ['Dockerfile', 'infra/main.tf'],
+    responses: [
+      { status: 0, signal: null, stdout: ckDoc([{ check_type: 'dockerfile', failed: [], parsingErrors: 2 }]) },
+      { status: 1, signal: null, stdout: JSON.stringify([{ check_type: 'terraform', results: { failed_checks: [ckFail({ check_id: 'CKV_AWS_111', bc_check_id: 'BC_AWS_111', check_name: 'Ensure IAM policies does not allow full Resource wildcard', file_abs_path: '__ROOT__/infra/main.tf', file_path: '/infra/main.tf', resource: 'aws_iam_policy.wild' })] } }]) },
+    ],
+  });
+  assert.equal(result.status, 'partially-completed');
+  assert.equal(result.findings?.length, 1);
+  assert.ok((result.limitations ?? []).some((l) => /declared 2 parsing error/.test(l)), 'known positive parsing errors stay visible');
+  assert.ok((result.limitations ?? []).some((l) => /subtotal/.test(l)), 'the reported count is described as a subtotal');
+  assert.ok((result.limitations ?? []).some((l) => /parsing-error count absent for 1 report container/.test(l)), 'uncertainty in the other invocation is not erased');
+});
+
+test('MT81 (B2-R03): explicit analyzer severity takes precedence over the heuristic', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: ckDoc([{
+        check_type: 'dockerfile',
+        failed: [
+          ckFail({ check_id: 'CKV_DOCKER_2', severity: 'HIGH' }),
+          ckFail({ check_id: 'CKV_DOCKER_3', severity: 'WEIRD' }),
+          ckFail({ check_id: 'CKV_AWS_111', bc_check_id: 'BC_AWS_111', check_name: 'Ensure IAM policies does not allow full Resource wildcard', severity: 'LOW' }),
+        ],
+      }]),
+    }],
+  });
+  assert.equal(result.status, undefined, 'normal findings outcome');
+  const dockerHigh = result.findings?.find((f) => f.source.ruleId === 'CKV_DOCKER_2');
+  assert.equal(dockerHigh?.severity, 'high', 'explicit HIGH overrides the medium heuristic');
+  assert.equal(dockerHigh?.advisory, false);
+  const dockerUnsupported = result.findings?.find((f) => f.source.ruleId === 'CKV_DOCKER_3');
+  assert.equal(dockerUnsupported?.severity, 'medium', 'unsupported explicit severity follows the heuristic');
+  assert.equal(dockerUnsupported?.advisory, true);
+  const iamLow = result.findings?.find((f) => f.source.ruleId === 'CKV_AWS_111');
+  assert.equal(iamLow?.severity, 'low', 'explicit LOW overrides the IAM high heuristic');
+  assert.equal(iamLow?.advisory, true);
+  assert.equal(iamLow?.pillar, 'security');
+});
+
+test('MT83 (B2-R04): message-bound disclosure corresponds to ACTUAL truncation', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: ckDoc([{ check_type: 'dockerfile', failed: [ckFail({ check_name: 'N'.repeat(400), resource: 'r'.repeat(600) })] }]),
+    }],
+  });
+  assert.equal(result.findings?.[0]?.message?.length, 1000, 'the persisted message is actually bounded');
+  assert.ok((result.limitations ?? []).some((l) => /message\(s\) bounded to 1000/.test(l)), 'actual truncation disclosed (original title + suffix length)');
+});
+
+test('B2-R05 checkov: absent file_abs_path falls back to the CONFIRMED rooted-relative file_path', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: ckDoc([{ check_type: 'dockerfile', failed: [ckFail({ check_id: 'CKV_DOCKER_2', file_abs_path: null, file_path: '/Dockerfile' })] }]),
+    }],
+  });
+  assert.equal(result.findings?.length, 1, 'rooted-relative file_path resolves against the scan root');
+  assert.equal(result.findings?.[0]?.file, 'Dockerfile');
+});
+
+test('MT82 (B2-R05): a malformed authoritative path is never repaired through the secondary field', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: ckDoc([{ check_type: 'dockerfile', failed: [ckFail({ check_id: 'CKV_DOCKER_2', file_abs_path: 'Dockerfile', file_path: '/Dockerfile' })] }]),
+    }],
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.findings?.length, 0, 'a present-but-non-absolute authoritative path is excluded without repair');
+  assert.ok((result.limitations ?? []).some((l) => /malformed authoritative path/.test(l)));
+  assert.ok((result.limitations ?? []).some((l) => /could not be attributed/.test(l)));
+});
+
+test('MT84: a genuinely clean scc measurement response is usable evidence (partial with a failed sibling)', async () => {
+  const { result } = await runScc({
+    ruleParams: { maxFileLines: 100 },
+    probe: { status: 0, stdout: 'scc version 3.5.0\n', signal: null },
+    targets: ['src', 'other'],
+    create: ['src/a.js', 'other/b.js'],
+    responses: [
+      { status: 0, signal: null, stdout: '[]' },
+      { status: 1, signal: null, stdout: 'file or directory could not be read: __ROOT__/other' },
+    ],
+  });
+  assert.equal(result.status, 'partially-completed', 'a clean recognized measurement response is usable evidence');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /measured with zero code files/.test(l)));
+});
+
+test('MT85: gitleaks synthetic titles never over-disclose truncation (actual persisted representation)', async () => {
+  const { result } = await runGitleaks({
+    probe: { status: 0, stdout: '8.30.1\n', signal: null },
+    create: ['src/keys.js'],
+    createContent: { 'src/keys.js': 'apiKey = "test-secret"\n' },
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: glDoc([{ RuleID: 'x'.repeat(300), StartLine: 1, File: '__ROOT__/src/keys.js' }]),
+    }],
+  });
+  assert.equal(result.findings?.length, 1, 'synthetic observation retained');
+  assert.equal(result.findings?.[0]?.title, 'Synthetic / placeholder secret shape');
+  assert.ok(!(result.limitations ?? []).some((l) => /title\(s\) bounded/.test(l)), 'the fixed synthetic title is never over-disclosed as truncated');
+});

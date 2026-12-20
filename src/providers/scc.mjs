@@ -35,6 +35,13 @@
  * - C1 process-outcome classification gates evidence admission; per-target
  *   single-stream reconciliation (RC-2); reconciliation failure participates
  *   in the integrity outcome.
+ *
+ * WP1-C5-B2 correctness closure (§3): a genuinely CLEAN, recognized
+ * measurement response (zero-exit, valid JSON array, ZERO file entries) is
+ * usable analysis evidence — a clean target combined with a failed target
+ * establishes partial completion (MC01). Policy-excluded-only responses
+ * remain disclosed measurements that do NOT independently establish partial
+ * completion (consistent with the accepted contract).
  */
 import { existsSync } from 'node:fs';
 import { isAbsolute, normalize, relative, sep } from 'node:path';
@@ -318,6 +325,7 @@ export function createSccProvider(deps = {}) {
       let unattributableTotal = 0;
       let outOfScopeTotal = 0;
       let belowThresholdTotal = 0;
+      let cleanTargets = 0;
       let partitionsReconciled = true;
 
       const args = [
@@ -347,6 +355,11 @@ export function createSccProvider(deps = {}) {
         unattributableTotal += analysis.unattributable;
         outOfScopeTotal += analysis.outOfScope;
         belowThresholdTotal += analysis.belowThreshold;
+        // Closure §3: a genuinely clean recognized measurement response (valid
+        // array, zero file entries) is usable measurement evidence.
+        if (analysis.entries === 0 && analysis.malformed === 0 && analysis.unattributable === 0 && analysis.outOfScope === 0) {
+          cleanTargets += 1;
+        }
         for (const file of analysis.retained) {
           findings.push(toFinding(file, ctx.repoRoot, threshold, fact));
         }
@@ -378,6 +391,9 @@ export function createSccProvider(deps = {}) {
       if (belowThresholdTotal > 0) {
         limitations.push(`scc ${belowThresholdTotal} measurement(s) below the ${threshold}-code-line threshold — usable analysis evidence, never findings`);
       }
+      if (cleanTargets > 0) {
+        limitations.push(`scc ${cleanTargets} target(s) measured with zero code files — recognized clean measurement evidence`);
+      }
       if (missing > 0) {
         limitations.push(`scc ${missing} configured target(s) do not exist — not submitted`);
       }
@@ -389,10 +405,10 @@ export function createSccProvider(deps = {}) {
       }
 
       // MC01/B2: partial completion requires usable provider-specific
-      // evidence — retained findings OR valid admitted below-threshold
-      // measurements (a successful measurement target is usable evidence
-      // even with zero threshold breaches).
-      const usableEvidence = findings.length > 0 || belowThresholdTotal > 0;
+      // evidence — retained findings, valid admitted below-threshold
+      // measurements, OR a genuinely clean recognized measurement response
+      // (closure §3) — all successful measurement outcomes are usable.
+      const usableEvidence = findings.length > 0 || belowThresholdTotal > 0 || cleanTargets > 0;
       return {
         findings,
         status: blockers.length > 0 ? (usableEvidence ? 'partially-completed' : 'failed') : undefined,

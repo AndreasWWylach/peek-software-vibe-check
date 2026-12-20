@@ -40,6 +40,40 @@
  *   no offline guarantee is claimed.
  * - Existing discovery, IAM severity heuristic, Dockerfile pillar selection,
  *   advisory semantics and secrets-framework exclusion are preserved.
+ *
+ * WP1-C5-B2 correctness closure (principal B2-R01..R05):
+ * - B2-R01 recognition: a report establishes analysis ONLY through a
+ *   RECOGNIZED container (a results container and/or a summary source).
+ *   Arbitrary empty objects, empty top-level arrays and unrecognized
+ *   framework responses never establish clean analysis; exit 0 alone never
+ *   does; exit 1 stays findings-compatible but never independently
+ *   establishes usable evidence. The clean predicate requires an
+ *   ESTABLISHED zero parsing-error declaration and fully accounted
+ *   populations. The passing-run shape (capture ck-06-pass: summary counters
+ *   directly on the report object) remains a recognized summary-only
+ *   container (MT79). A summary declaring failed>0 WITHOUT an enumerated
+ *   population can never become clean (disclosed, never fabricated).
+ * - B2-R02 parsing-error accounting: known declared counts stay
+ *   distinguishable from missing/malformed observations (declared vs
+ *   unobserved vs absent per container); a valid count from one framework or
+ *   invocation never erases uncertainty in another; known positives stay
+ *   visible; reported subtotals are described as subtotals when the complete
+ *   total is unestablished; summary counts are never converted into
+ *   enumerated diagnostics.
+ * - B2-R03 severity precedence: recognized explicit analyzer severity first,
+ *   then the curated IAM map + name heuristic (null / unsupported severity
+ *   falls back). Scoring/advisory distinction follows the resulting
+ *   severity.
+ * - B2-R04 RC-5 accounting: title and message bounds are evaluated against
+ *   their ORIGINAL constructed representations (message = original title +
+ *   resource suffix), so truncation disclosure corresponds to actual
+ *   truncation.
+ * - B2-R05 attribution: `file_abs_path` PRESENT but not absolute is a
+ *   malformed authoritative observation — excluded without secondary-field
+ *   repair (file_path is never consulted for it). When `file_abs_path` is
+ *   ABSENT, the rooted-relative `file_path` fallback applies — CONFIRMED by
+ *   captures ck-02/ck-05 ("/main.tf" is rooted at the scan root = repoRoot,
+ *   for both the separated --file and --directory invocations of ck-09).
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
@@ -112,6 +146,7 @@ const VERSION_RE = /^(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/;
  * @property {number | null} line
  * @property {string} rawResource
  * @property {string} guideline — analyzer text (RC-5 fixSummary bound applies).
+ * @property {string | null} severityRaw — explicit analyzer severity when present (B2-R03).
  */
 
 /**
@@ -121,11 +156,17 @@ const VERSION_RE = /^(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/;
  * @property {string | null} reason
  * @property {number} entries — raw failed-check entries (enumerated only).
  * @property {number} malformed — structurally invalid failed checks.
- * @property {number} malformedContainers — reports/frameworks whose results shape is invalid.
- * @property {number} unattributable — valid checks outside the repository.
+ * @property {number} malformedContainers — containers whose results shape is invalid.
+ * @property {number} recognized — report objects with a results container and/or a summary source.
+ * @property {number} unrecognized — report objects with NEITHER a results container NOR a summary source (B2-R01).
+ * @property {number} unattributable — valid checks outside the repository (incl. malformed authoritative paths).
+ * @property {number} authorityMalformed — entries whose `file_abs_path` is present but not a valid absolute path (B2-R05).
  * @property {number} outOfScope — repo-contained checks outside the submitted boundaries.
- * @property {'absent' | 'malformed' | 'declared'} parsingState — `summary.parsing_errors` container state (B2-F01).
- * @property {number} parsingErrors — declared tooling errors (only when declared).
+ * @property {number} parsingDeclared — SUM of declared parsing-error counts (B2-R02; known observations).
+ * @property {number} parsingDeclaredReports — summary sources with a valid declared count.
+ * @property {number} parsingUnobservedReports — summary sources whose count is missing or malformed (B2-R02 uncertainty).
+ * @property {number} reportsWithoutSummary — recognized containers with no summary source at all.
+ * @property {number} declaredFailedUnenumerated — summary sources declaring failed>0 with no enumerated population (B2-R01).
  * @property {number} truncatedTitles — titles bounded (RC-5).
  * @property {number} messagesBounded — messages bounded (RC-5).
  * @property {number} fixSummariesBounded — fix summaries bounded (RC-5).
@@ -152,10 +193,16 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
     entries: 0,
     malformed: 0,
     malformedContainers: 0,
+    recognized: 0,
+    unrecognized: 0,
     unattributable: 0,
+    authorityMalformed: 0,
     outOfScope: 0,
-    parsingState: 'absent',
-    parsingErrors: 0,
+    parsingDeclared: 0,
+    parsingDeclaredReports: 0,
+    parsingUnobservedReports: 0,
+    reportsWithoutSummary: 0,
+    declaredFailedUnenumerated: 0,
     truncatedTitles: 0,
     messagesBounded: 0,
     fixSummariesBounded: 0,
@@ -191,8 +238,6 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
   const root = normalize(repoRoot);
   const rootBoundary = root.endsWith(sep) ? root : root + sep;
   let anyFailedPopulation = false;
-  let summarySeen = false;
-  let summaryMalformed = false;
 
   for (const report of reports) {
     if (report === null || typeof report !== 'object' || Array.isArray(report)) {
@@ -200,40 +245,100 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
       continue;
     }
     const doc = /** @type {Record<string, unknown>} */ (report);
+    const hasOwn = (/** @type {string} */ key) => Object.prototype.hasOwnProperty.call(doc, key);
 
-    // B2-F01: declared summary counters (parsing_errors) are an independent
-    // tooling population — never admission entries.
-    if (doc.summary !== null && typeof doc.summary === 'object' && !Array.isArray(doc.summary)) {
-      summarySeen = true;
-      const pe = /** @type {Record<string, unknown>} */ (doc.summary).parsing_errors;
-      if (typeof pe === 'number' && Number.isSafeInteger(pe) && pe >= 0) {
-        analysis.parsingErrors += pe;
+    // --- container recognition (B2-R01): a report establishes analysis only
+    // through a RECOGNIZED container — a results container and/or a summary
+    // source. Arbitrary empty objects and unrecognized framework responses
+    // establish nothing (never clean, never findings).
+    const hasResultsKey = hasOwn('results');
+    const hasSummaryKey = hasOwn('summary');
+    let containerRecognized = false;
+    let summaryBroken = false;
+    let summarySource = /** @type {Record<string, unknown> | null} */ (null);
+    let enumeratedPopulation = false;
+    let failedEntries = /** @type {unknown[] | null} */ (null);
+
+    if (hasSummaryKey) {
+      const s = doc.summary;
+      if (s !== null && typeof s === 'object' && !Array.isArray(s)) {
+        summarySource = /** @type {Record<string, unknown>} */ (s);
+        containerRecognized = true;
       } else {
-        summaryMalformed = true;
+        // A summary observation that is present but unusable is uncertainty
+        // (B2-R02) — it can never be interpreted as zero parsing errors.
+        summaryBroken = true;
+        analysis.parsingUnobservedReports += 1;
       }
     }
 
-    const results = doc.results;
-    if (results === undefined || results === null) {
-      // B2-F01: a recognized summary-only shape (no results key) — zero
-      // enumerated failed checks; NOT inherently malformed.
-      continue;
+    if (hasResultsKey) {
+      const results = doc.results;
+      if (results !== undefined && results !== null) {
+        if (typeof results !== 'object' || Array.isArray(results)) {
+          analysis.malformedContainers += 1;
+        } else {
+          containerRecognized = true;
+          enumeratedPopulation = true;
+          const failed = /** @type {Record<string, unknown>} */ (results).failed_checks;
+          if (failed !== undefined && failed !== null) {
+            if (!Array.isArray(failed)) {
+              analysis.malformedContainers += 1;
+            } else {
+              anyFailedPopulation = true;
+              failedEntries = failed;
+            }
+          }
+        }
+      }
+      // `results: null` — no enumerated population; recognition then depends
+      // on a summary source (an object with only `results: null` is
+      // unrecognized).
     }
-    if (typeof results !== 'object' || Array.isArray(results)) {
-      analysis.malformedContainers += 1;
-      continue;
-    }
-    const failed = /** @type {Record<string, unknown>} */ (results).failed_checks;
-    if (failed === undefined || failed === null) {
-      continue; // results present without failed_checks — zero enumerated population
-    }
-    if (!Array.isArray(failed)) {
-      analysis.malformedContainers += 1;
-      continue;
-    }
-    anyFailedPopulation = true;
 
-    for (const entry of failed) {
+    // B2-F01/MT79: the passing-run shape (capture ck-06-pass) carries the
+    // summary counters DIRECTLY on the report object (no `results`, no
+    // `summary` key) — a recognized summary-only container when the
+    // `parsing_errors` counter is present at the top level.
+    if (!hasResultsKey && !hasSummaryKey && hasOwn('parsing_errors')) {
+      summarySource = doc;
+      containerRecognized = true;
+    }
+
+    if (!containerRecognized) {
+      analysis.unrecognized += 1;
+      continue;
+    }
+    analysis.recognized += 1;
+
+    // --- summary-source accounting (B2-R02): known declared counts stay
+    // distinguishable from missing/malformed observations; declared summary
+    // counts are NEVER converted into fabricated enumerated diagnostics.
+    let declaredFailed = /** @type {number | null} */ (null);
+    if (summarySource !== null) {
+      const pe = summarySource.parsing_errors;
+      if (typeof pe === 'number' && Number.isSafeInteger(pe) && pe >= 0) {
+        analysis.parsingDeclared += pe;
+        analysis.parsingDeclaredReports += 1;
+      } else {
+        analysis.parsingUnobservedReports += 1;
+      }
+      const fc = summarySource.failed;
+      if (typeof fc === 'number' && Number.isSafeInteger(fc) && fc >= 0) {
+        declaredFailed = fc;
+      }
+    } else if (!summaryBroken) {
+      analysis.reportsWithoutSummary += 1;
+    }
+    // B2-R01: a declared nonzero failed-check population without a usable
+    // enumerated population can never silently become a clean outcome.
+    if (declaredFailed !== null && declaredFailed > 0 && !enumeratedPopulation) {
+      analysis.declaredFailedUnenumerated += 1;
+    }
+
+    if (failedEntries === null) continue;
+
+    for (const entry of failedEntries) {
       analysis.entries += 1;
       if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
         analysis.malformed += 1;
@@ -257,19 +362,32 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
         typeof check.check_name === 'string' && check.check_name.length > 0 ? check.check_name : ruleId;
       const guideline = typeof check.guideline === 'string' ? check.guideline : '';
       const rawResource = typeof check.resource === 'string' ? check.resource : '';
+      const severityRaw = typeof check.severity === 'string' && check.severity.length > 0 ? check.severity : null;
 
-      // B2-F03: attribution requires containment AND submission-boundary
-      // membership. file_abs_path (absolute) and file_path (scan-root-
-      // relative) keep their distinct semantics; failed attribution is never
-      // repaired by stripping leading slashes.
+      // B2-R05: `file_abs_path` PRESENT but not a valid absolute path is a
+      // malformed AUTHORITATIVE observation — never silently repaired through
+      // the secondary `file_path` field. When `file_abs_path` is ABSENT, the
+      // rooted-relative `file_path` fallback applies — CONFIRMED by captures
+      // ck-02/ck-05: "/main.tf" is rooted at the scan root (cwd = repoRoot)
+      // for both the --file and the --directory invocations (ck-09).
       let absolutePath = null;
-      if (typeof check.file_abs_path === 'string' && check.file_abs_path.length > 0 && isAbsolute(check.file_abs_path)) {
-        absolutePath = normalize(check.file_abs_path);
+      let authorityMalformed = false;
+      if (typeof check.file_abs_path === 'string' && check.file_abs_path.length > 0) {
+        if (isAbsolute(check.file_abs_path)) {
+          absolutePath = normalize(check.file_abs_path);
+        } else {
+          authorityMalformed = true;
+        }
       } else if (typeof check.file_path === 'string' && check.file_path.length > 0) {
-        // scan-root-relative semantics: resolve against the scan root
-        // (repoRoot) — documented resolution, not repair.
         absolutePath = normalize(join(root, check.file_path.replace(/^[/\\]+/, '')));
       }
+      if (authorityMalformed) {
+        analysis.unattributable += 1;
+        analysis.authorityMalformed += 1;
+        continue;
+      }
+      // B2-F03: attribution requires containment AND submission-boundary
+      // membership.
       if (absolutePath === null || !(absolutePath === root || absolutePath.startsWith(rootBoundary))) {
         analysis.unattributable += 1;
         continue;
@@ -292,12 +410,13 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
       const range = Array.isArray(check.file_line_range) ? check.file_line_range : [];
       const line = typeof range[0] === 'number' && Number.isSafeInteger(range[0]) && range[0] > 0 ? /** @type {number} */ (range[0]) : null;
 
-      // RC-5 disclosure corresponds to ACTUAL truncation (same inputs as
-      // toFinding).
+      // B2-R04: RC-5 disclosure corresponds to ACTUAL truncation — title and
+      // message bounds are evaluated against their ORIGINAL constructed
+      // representations (the message is built from the ORIGINAL title +
+      // resource suffix in toFinding, never the already-bounded title).
       if (checkName.length > REPRESENTATION_BOUNDS.title) analysis.truncatedTitles += 1;
       const suffix = resourceSuffix(rawResource);
-      const effectiveTitleLength = Math.min(checkName.length, REPRESENTATION_BOUNDS.title);
-      if (effectiveTitleLength + suffix.length > REPRESENTATION_BOUNDS.message) analysis.messagesBounded += 1;
+      if (checkName.length + suffix.length > REPRESENTATION_BOUNDS.message) analysis.messagesBounded += 1;
       if (guideline.length > REPRESENTATION_BOUNDS.fixSummary) analysis.fixSummariesBounded += 1;
 
       analysis.retained.push({
@@ -307,20 +426,16 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
         line,
         rawResource,
         guideline,
+        severityRaw,
       });
     }
   }
 
-  analysis.parsingState = summaryMalformed
-    ? 'malformed'
-    : summarySeen || analysis.parsingErrors > 0
-      ? 'declared'
-      : 'absent';
-
   // C1 population equations: only the ENUMERATED failed-check population is
-  // reconciled; the declared parsing-error count is a tooling disclosure,
-  // never admission entries (B2-F01). A not-applicable population (summary-
-  // only recognized shape) reconciles — only a genuine FAILURE is a blocker.
+  // reconciled; declared summary counters (parsing errors, failed counts) are
+  // independent tooling disclosures, never admission entries (B2-F01/R02).
+  // A not-applicable population (summary-only recognized shape) reconciles —
+  // only a genuine FAILURE is a blocker.
   const validApplication = analysis.retained.length + analysis.unattributable + analysis.outOfScope;
   const stream = anyFailedPopulation
     ? {
@@ -430,16 +545,21 @@ export function createCheckovProvider(deps = {}) {
       const findings = [];
       /** @type {string[]} */
       const invocationFailures = [];
-      let parsingErrorsTotal = 0;
+      let parsingDeclaredTotal = 0;
+      let parsingDeclaredReportsTotal = 0;
+      let parsingUnobservedTotal = 0;
+      let parsingAbsentTotal = 0;
       let malformedContainersTotal = 0;
       let malformedTotal = 0;
       let unattributableTotal = 0;
+      let authorityMalformedTotal = 0;
       let outOfScopeTotal = 0;
+      let unrecognizedTotal = 0;
+      let declaredFailedUnenumeratedTotal = 0;
       let truncatedTotal = 0;
       let messagesBoundedTotal = 0;
       let fixSummariesBoundedTotal = 0;
       let cleanInvocations = 0;
-      let parsingStateOverall = /** @type {'absent' | 'malformed' | 'declared'} */ ('absent');
       let partitionsReconciled = true;
 
       for (const invocation of invocations) {
@@ -459,20 +579,49 @@ export function createCheckovProvider(deps = {}) {
           invocationFailures.push(analysis.reason ?? 'unusable payload');
           continue;
         }
+        // B2-R01: a payload with ZERO recognized report containers (empty
+        // top-level array, only-unrecognized objects) is an unusable payload
+        // — exit 0 alone never establishes successful clean analysis.
+        if (analysis.recognized === 0) {
+          invocationFailures.push('checkov produced no recognized report container(s) — unusable payload');
+          continue;
+        }
         if (!analysis.partitionReconciled) partitionsReconciled = false;
-        parsingErrorsTotal += analysis.parsingErrors;
+        parsingDeclaredTotal += analysis.parsingDeclared;
+        parsingDeclaredReportsTotal += analysis.parsingDeclaredReports;
+        parsingUnobservedTotal += analysis.parsingUnobservedReports;
+        parsingAbsentTotal += analysis.reportsWithoutSummary;
         malformedContainersTotal += analysis.malformedContainers;
         malformedTotal += analysis.malformed;
         unattributableTotal += analysis.unattributable;
+        authorityMalformedTotal += analysis.authorityMalformed;
         outOfScopeTotal += analysis.outOfScope;
+        unrecognizedTotal += analysis.unrecognized;
+        declaredFailedUnenumeratedTotal += analysis.declaredFailedUnenumerated;
         truncatedTotal += analysis.truncatedTitles;
         messagesBoundedTotal += analysis.messagesBounded;
         fixSummariesBoundedTotal += analysis.fixSummariesBounded;
-        if (analysis.parsingState === 'malformed') parsingStateOverall = 'malformed';
-        else if (analysis.parsingState === 'declared' && parsingStateOverall !== 'malformed') parsingStateOverall = 'declared';
-        if (analysis.entries === 0 && analysis.malformed === 0 && analysis.unattributable === 0 && analysis.outOfScope === 0 && analysis.parsingErrors === 0) {
-          cleanInvocations += 1;
-        }
+        // B2-R01 clean predicate: a genuinely clean invocation requires a
+        // RECOGNIZED container, fully accounted populations and an
+        // ESTABLISHED zero parsing-error declaration. Exit 0 alone never
+        // suffices; missing/malformed parsing observations, malformed or
+        // unrecognized containers, and declared-but-unenumerated failed
+        // populations can never establish clean. (Zero unobserved + zero
+        // summary-less containers across a recognized population implies at
+        // least one declared count — no separate positivity check needed.)
+        const cleanInvocation =
+          analysis.recognized > 0 &&
+          analysis.unrecognized === 0 &&
+          analysis.malformedContainers === 0 &&
+          analysis.malformed === 0 &&
+          analysis.unattributable === 0 &&
+          analysis.outOfScope === 0 &&
+          analysis.entries === 0 &&
+          analysis.declaredFailedUnenumerated === 0 &&
+          analysis.parsingUnobservedReports === 0 &&
+          analysis.reportsWithoutSummary === 0 &&
+          analysis.parsingDeclared === 0;
+        if (cleanInvocation) cleanInvocations += 1;
         findings.push(...analysis.retained.map((item) => toFinding(item)));
       }
 
@@ -481,8 +630,22 @@ export function createCheckovProvider(deps = {}) {
       if (invocationFailures.length > 0) {
         blockers.push(`checkov ${invocationFailures.length} invocation(s) failed: ${invocationFailures.slice(0, 3).join('; ')}${invocationFailures.length > 3 ? `; +${invocationFailures.length - 3} more` : ''}`);
       }
-      if (parsingErrorsTotal > 0) {
-        blockers.push(`checkov declared ${parsingErrorsTotal} parsing error(s) — affected files were not analyzed, findings incomplete`);
+      // B2-R02: known declared parsing-error counts stay visible; when the
+      // complete total is unestablished the reported count is described as a
+      // SUBTOTAL — a valid count from one framework or invocation never
+      // erases uncertainty in another.
+      if (parsingDeclaredTotal > 0) {
+        const unestablished = parsingUnobservedTotal + parsingAbsentTotal + invocationFailures.length > 0;
+        blockers.push(
+          `checkov declared ${parsingDeclaredTotal} parsing error(s) across ${parsingDeclaredReportsTotal} observed report count(s) — affected files were not analyzed, findings incomplete` +
+            (unestablished ? ' (subtotal — additional report container(s) without an established parsing-error count)' : ''),
+        );
+      }
+      if (declaredFailedUnenumeratedTotal > 0) {
+        blockers.push(`checkov ${declaredFailedUnenumeratedTotal} report container(s) declared failed check(s) without an enumerated population — findings may be missing, never clean (B2-R01)`);
+      }
+      if (unrecognizedTotal > 0) {
+        blockers.push(`checkov ${unrecognizedTotal} unrecognized report container(s) — excluded, never clean evidence (B2-R01)`);
       }
       if (malformedContainersTotal > 0) {
         blockers.push(`checkov ${malformedContainersTotal} malformed report container(s) — excluded, never findings`);
@@ -502,11 +665,14 @@ export function createCheckovProvider(deps = {}) {
 
       /** @type {string[]} */
       const limitations = [...blockers];
-      if (parsingStateOverall === 'absent') {
-        limitations.push('checkov parsing-error count absent — parse errors not measurable (uncertainty preserved)');
+      if (parsingAbsentTotal > 0) {
+        limitations.push(`checkov parsing-error count absent for ${parsingAbsentTotal} report container(s) — uncertainty preserved, never measured zero`);
       }
-      if (parsingStateOverall === 'malformed') {
-        limitations.push('checkov parsing-error count malformed — parse errors not measurable (uncertainty preserved, never measured zero)');
+      if (parsingUnobservedTotal > 0) {
+        limitations.push(`checkov parsing-error count malformed for ${parsingUnobservedTotal} report container(s) — uncertainty preserved, never measured zero`);
+      }
+      if (authorityMalformedTotal > 0) {
+        limitations.push(`checkov ${authorityMalformedTotal} failed-check entrie(s) with a malformed authoritative path (file_abs_path) — excluded without secondary-field repair (B2-R05)`);
       }
       if (truncatedTotal > 0) {
         limitations.push(`checkov ${truncatedTotal} finding title(s) bounded to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
@@ -551,9 +717,14 @@ export function createCheckovProvider(deps = {}) {
 function toFinding(item) {
   const checkId = item.ruleId;
   const checkName = item.checkName;
-  const rawSeverity = ''; // production items carry no severity field — the curated heuristic applies (checkov 3.x leaves severity null)
+  // B2-R03 severity precedence: (1) a RECOGNIZED explicit analyzer severity
+  // when present; (2) the curated IAM-privilege map + name heuristic when
+  // explicit severity is null or unsupported (checkov 3.x normally emits
+  // null). The scoring/advisory distinction follows the resulting severity.
   const isIamPrivilege = IAM_PRIVILEGE_CHECK_IDS.has(checkId) || IAM_PRIVILEGE_NAME_RE.test(checkName);
-  const severity = /** @type {Severity} */ (isIamPrivilege ? 'high' : 'medium');
+  const explicitSeverity =
+    item.severityRaw !== null ? CHECKOV_SEVERITY[item.severityRaw.toUpperCase()] : undefined;
+  const severity = /** @type {Severity} */ (explicitSeverity ?? (isIamPrivilege ? 'high' : 'medium'));
   const line = item.line;
 
   const title = checkName;

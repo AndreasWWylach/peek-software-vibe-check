@@ -32,6 +32,12 @@
  * - C1 process-outcome classification gates evidence admission; per-target
  *   single-stream reconciliation (RC-2); RC-5 bounds apply to analyzer text
  *   admitted into titles/messages (disclosed, actual truncation).
+ *
+ * WP1-C5-B2 correctness closure (§3): RC-5 disclosure is computed per
+ * ACTUAL persisted representation — scored branch `Hardcoded secret (<id>)`,
+ * config-file branch `Committed secret in config (<id>)`, synthetic branch
+ * the fixed advisory title (whose analyzer Description is never persisted,
+ * so no message bound applies to it).
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative, sep } from 'node:path';
@@ -250,12 +256,17 @@ export function analyzeGitleaksOutput(stdout, repoRoot, target) {
     }
     const classification = secretClass === 'synthetic' ? 'synthetic' : 'scored';
 
-    // RC-5 disclosure corresponds to ACTUAL truncation (same inputs as
-    // toFinding): the title is `Hardcoded secret (<id>)` and the message is
-    // the analyzer Description.
-    const titleLength = leak.RuleID.length + 19; // `Hardcoded secret (<id>)`
+    // RC-5 disclosure corresponds to the ACTUAL persisted representation
+    // (closure §3): the scored branch persists `Hardcoded secret (<id>)`,
+    // the config-file branch persists `Committed secret in config (<id>)`,
+    // and the synthetic branch persists the FIXED advisory title (its
+    // analyzer Description is never persisted — no message bound applies).
+    const titleLength =
+      classification === 'synthetic'
+        ? 'Synthetic / placeholder secret shape'.length
+        : (isSecretConfigFile(repoFile) ? 'Committed secret in config ()'.length : 'Hardcoded secret ()'.length) + leak.RuleID.length;
     if (titleLength > REPRESENTATION_BOUNDS.title) analysis.truncated += 1;
-    if (description.length > REPRESENTATION_BOUNDS.message) analysis.messagesBounded += 1;
+    if (classification !== 'synthetic' && description.length > REPRESENTATION_BOUNDS.message) analysis.messagesBounded += 1;
 
     analysis.retained.push({
       ruleId: leak.RuleID,
