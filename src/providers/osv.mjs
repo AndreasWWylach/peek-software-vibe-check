@@ -145,6 +145,7 @@ export function collectRepoLockfiles(repoRoot) {
  * @property {number} malformedAdvisories — nested groups entries without string ids.
  * @property {number} malformedVulnerabilities — nested vulnerability entries without a string id.
  * @property {number} invalidSeverities — max_severity values failing strict conversion/[0,10] (B3-F01).
+ * @property {number} invalidIdentities — package/version/ecosystem values that are present but not strings (B3-R03).
  * @property {OsvAdmittedPackage[]} retained
  * @property {boolean} partitionReconciled
  */
@@ -176,6 +177,7 @@ export function analyzeOsvOutput(stdout, repoRoot, scanSet) {
     malformedAdvisories: 0,
     malformedVulnerabilities: 0,
     invalidSeverities: 0,
+    invalidIdentities: 0,
     retained: [],
     partitionReconciled: false,
   };
@@ -262,13 +264,27 @@ export function analyzeOsvOutput(stdout, repoRoot, scanSet) {
         continue;
       }
       const pkgRecord = /** @type {Record<string, unknown>} */ (pkgInfo);
-      const version = pkgRecord.version != null ? String(pkgRecord.version) : null;
-      const ecosystem = pkgRecord.ecosystem != null ? String(pkgRecord.ecosystem) : null;
+      // B3-R03: dependency identity components are admitted ONLY as strings;
+      // present-but-structured values remain explicitly unresolved (null),
+      // never String()-coerced.
+      const rawVersion = pkgRecord.version;
+      const rawEcosystem = pkgRecord.ecosystem;
+      if (rawVersion !== undefined && rawVersion !== null && typeof rawVersion !== 'string') analysis.invalidIdentities += 1;
+      if (rawEcosystem !== undefined && rawEcosystem !== null && typeof rawEcosystem !== 'string') analysis.invalidIdentities += 1;
+      const version = typeof rawVersion === 'string' ? rawVersion : null;
+      const ecosystem = typeof rawEcosystem === 'string' ? rawEcosystem : null;
 
+      // B3-R01: legitimate ABSENCE of nested populations is distinguishable
+      // from malformed PRESENCE — non-array containers are disclosed and
+      // never silently converted into zero observations.
       const groupsList = pkg.groups;
       const vulnsList = pkg.vulnerabilities;
-      const groups = Array.isArray(groupsList) ? /** @type {unknown[]} */ (groupsList) : [];
-      const vulns = Array.isArray(vulnsList) ? /** @type {unknown[]} */ (vulnsList) : [];
+      const groupsPresent = groupsList !== undefined && groupsList !== null;
+      const vulnsPresent = vulnsList !== undefined && vulnsList !== null;
+      if (groupsPresent && !Array.isArray(groupsList)) analysis.malformedAdvisories += 1;
+      if (vulnsPresent && !Array.isArray(vulnsList)) analysis.malformedVulnerabilities += 1;
+      const groups = Array.isArray(groupsList) ? groupsList : [];
+      const vulns = Array.isArray(vulnsList) ? vulnsList : [];
       if (groups.length === 0 && vulns.length === 0) {
         // A valid package with no advisory populations yields no finding —
         // disclosed as an excluded package (never manufactured coverage).
@@ -298,7 +314,9 @@ export function analyzeOsvOutput(stdout, repoRoot, scanSet) {
           continue;
         }
         const groupIdentifiers = [...ids];
-        for (const alias of Array.isArray(group.aliases) ? group.aliases : []) {
+        const aliasList = group.aliases;
+        if (aliasList !== undefined && aliasList !== null && !Array.isArray(aliasList)) analysis.malformedAdvisories += 1;
+        for (const alias of Array.isArray(aliasList) ? aliasList : []) {
           if (typeof alias === 'string') {
             cveIds.push(alias);
             groupIdentifiers.push(alias);
@@ -337,7 +355,9 @@ export function analyzeOsvOutput(stdout, repoRoot, scanSet) {
         cveIds.push(id);
         primaryIds.push(id);
         const vulnIdentifiers = [id];
-        for (const alias of Array.isArray(vuln.aliases) ? vuln.aliases : []) {
+        const aliasList = vuln.aliases;
+        if (aliasList !== undefined && aliasList !== null && !Array.isArray(aliasList)) analysis.malformedVulnerabilities += 1;
+        for (const alias of Array.isArray(aliasList) ? aliasList : []) {
           if (typeof alias === 'string') {
             cveIds.push(alias);
             vulnIdentifiers.push(alias);
@@ -516,11 +536,19 @@ export function createOsvProvider(deps = {}) {
       if (!analysis.partitionReconciled) {
         blockers.push('osv result populations do not reconcile — accounting unestablished');
       }
+      // B3-R04: an exit-1 findings-bearing contract never independently
+      // establishes clean evidence without admitted findings.
+      if (outcome.conclusion === 'non-zero-exit' && outcome.status === 1 && analysis.retained.length === 0) {
+        blockers.push('osv exited 1 (vulnerabilities declared) with no admitted findings — accounting unestablished, never clean');
+      }
 
       /** @type {string[]} */
       const limitations = [...blockers];
       if (analysis.invalidSeverities > 0) {
         limitations.push(`osv ${analysis.invalidSeverities} max_severity observation(s) failed strict numeric-string/[0,10] validation — ignored, severity evidence preserved elsewhere (B3-F01)`);
+      }
+      if (analysis.invalidIdentities > 0) {
+        limitations.push(`osv ${analysis.invalidIdentities} dependency identity component(s) present but not strings — left unresolved, never coerced (B3-R03)`);
       }
       if (analysis.excludedPackages > 0) {
         limitations.push(`osv ${analysis.excludedPackages} package population(s) without advisory evidence — excluded, never findings`);
@@ -532,10 +560,11 @@ export function createOsvProvider(deps = {}) {
       if (launcher.path === null) limitations.push('osv identity: launcher not resolved');
       if (version === null) limitations.push('osv identity: version declaration unavailable');
 
+      // B3-R04: an execution without established applicable dependency inputs
+      // can never silently become an ordinary analyzed-clean completion.
       // MC01/B3: partial completion requires usable analysis evidence —
       // retained findings OR a genuinely clean recognized run WITH submitted
-      // dependency inputs (a no-lockfile execution never manufactures
-      // coverage — B3-F03).
+      // dependency inputs.
       const cleanRun =
         outcome.conclusion === 'zero-exit' &&
         analysis.output === 'valid' &&
@@ -544,12 +573,22 @@ export function createOsvProvider(deps = {}) {
         analysis.unattributable === 0 &&
         analysis.outOfScope === 0;
       const usableEvidence = analysis.retained.length > 0 || (cleanRun && lockfiles.length > 0);
+      const status = analysis.retained.length > 0
+        ? (blockers.length > 0 ? 'partially-completed' : undefined)
+        : blockers.length > 0
+          ? 'failed'
+          : lockfiles.length === 0
+            ? 'not-applicable'
+            : undefined;
+      const reason = analysis.retained.length === 0 && blockers.length === 0 && lockfiles.length === 0
+        ? 'osv executed without established applicable dependency inputs — no lockfiles found (B3-R04)'
+        : undefined;
       const findings = analysis.retained.map((item) => toFinding(item));
 
       return {
         findings,
-        status: blockers.length > 0 ? (usableEvidence ? 'partially-completed' : 'failed') : undefined,
-        reason: blockers.length > 0 && !usableEvidence ? `osv-scanner produced no usable analysis evidence: ${blockers[0]}` : undefined,
+        status,
+        reason,
         limitations: [...new Set(limitations)],
         completeness: 'unknown',
         semanticContext: 'unknown',
@@ -588,7 +627,7 @@ function toFinding(item) {
     pillar: 'security',
     teardownId: null,
     title: item.title ?? `Vulnerable dependency ${item.name}`,
-    message: uniqueCves.length > 0 ? `${uniquePrimaries.length} advisory group(s), ${uniqueCves.length} identifier(s)` : null,
+    message: uniqueCves.length > 0 ? `${uniquePrimaries.length} primary identifier(s), ${uniqueCves.length} identifier(s)` : null,
     fixSummary: item.version ? `Upgrade ${item.name} beyond ${item.version}` : `Upgrade ${item.name}`,
     source: { provider: 'osv', ruleId: uniqueCves[0] ?? null },
     dependency: {

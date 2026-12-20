@@ -202,14 +202,27 @@ test('B3-F03 osv: no targets and no lockfiles is a TYPED non-execution — never
   assert.ok((result.reason ?? '').includes('no dependency lockfiles'));
 });
 
-test('B3-F03 osv: a clean run WITHOUT lockfiles is disclosed as executed-without-applicable-inputs', async () => {
+test('MT107 (B3-R04): osv execution WITHOUT established applicable inputs is never an ordinary clean completion', async () => {
   const { result } = await runOsv({
     probe: { status: 0, stdout: 'osv-scanner version: 2.7.1\n', signal: null },
     create: ['src/a.js'],
     responses: [{ status: 0, signal: null, stdout: osvDoc([]) }],
   });
-  assert.equal(result.status, undefined);
-  assert.ok((result.limitations ?? []).some((l) => /no package sources found/.test(l)), 'no-applicable-inputs disclosed, never claimed clean');
+  assert.equal(result.status, 'not-applicable', 'no-applicable-inputs is a typed non-ordinary status, never silently clean');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /no package sources found/.test(l)));
+  assert.ok((result.reason ?? '').includes('no lockfiles found'));
+});
+
+test('B3-R04 osv: exit 1 with no admitted findings never establishes clean evidence', async () => {
+  const { result } = await runOsv({
+    probe: { status: 0, stdout: 'osv-scanner version: 2.7.1\n', signal: null },
+    create: ['src/a.js', 'requirements.txt'],
+    createContent: { 'requirements.txt': 'django==3.0.0\n' },
+    responses: [{ status: 1, signal: null, stdout: osvDoc([]) }],
+  });
+  assert.equal(result.status, 'failed');
+  assert.ok((result.limitations ?? []).some((l) => /exited 1 .* no admitted findings/.test(l)));
 });
 
 test('MT95 (B3): osv packages never fabricate an unknown identity', async () => {
@@ -280,6 +293,52 @@ test('B3-F05 osv: nested malformed advisory populations are disclosed, never con
   assert.ok((result.limitations ?? []).some((l) => /malformed advisory\/vulnerability entrie/.test(l)));
 });
 
+test('MT104 (B3-R01): osv non-array nested populations are malformed presence, never silent absence', async () => {
+  const { result } = await runOsv({
+    probe: { status: 0, stdout: 'osv-scanner version: 2.7.1\n', signal: null },
+    create: ['src/a.js', 'requirements.txt'],
+    createContent: { 'requirements.txt': 'django==3.0.0\n' },
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: osvDoc([{ path: '__ROOT__/requirements.txt', packages: [osvPkg({ groups: 42, vulnerabilities: [{ id: 'PYSEC-X', aliases: ['CVE-X'] }] })] }]),
+    }],
+  });
+  assert.equal(result.findings?.length, 1, 'the valid vulnerability population still admitted');
+  assert.equal(result.status, 'partially-completed');
+  assert.ok((result.limitations ?? []).some((l) => /malformed advisory\/vulnerability entrie/.test(l)));
+});
+
+test('MT108 (B3-R03): osv structured identity components are never String()-coerced', async () => {
+  const { result } = await runOsv({
+    probe: { status: 0, stdout: 'osv-scanner version: 2.7.1\n', signal: null },
+    create: ['src/a.js', 'requirements.txt'],
+    createContent: { 'requirements.txt': 'django==3.0.0\n' },
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: osvDoc([{ path: '__ROOT__/requirements.txt', packages: [osvPkg({ package: { name: 'django', version: { nested: true }, ecosystem: 'PyPI' } })] }]),
+    }],
+  });
+  assert.equal(result.findings?.[0]?.dependency?.version, null, 'structured version stays unresolved, never coerced');
+  assert.ok((result.limitations ?? []).some((l) => /dependency identity component/.test(l)));
+});
+
+test('MT110 (B3-R05): a primary-identifier count is never presented as an advisory-group count', async () => {
+  const { result } = await runOsv({
+    probe: { status: 0, stdout: 'osv-scanner version: 2.7.1\n', signal: null },
+    create: ['src/a.js', 'requirements.txt'],
+    createContent: { 'requirements.txt': 'django==3.0.0\n' },
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: osvDoc([{ path: '__ROOT__/requirements.txt', packages: [osvPkg()] }]),
+    }],
+  });
+  assert.match(result.findings?.[0]?.message ?? '', /primary identifier\(s\)/);
+  assert.ok(!/advisory group/.test(result.findings?.[0]?.message ?? ''), 'misleading advisory-group wording closed');
+});
+
 // ---------------------------------------------------------------------------
 // Trivy
 // ---------------------------------------------------------------------------
@@ -339,16 +398,46 @@ test('B3-F04 trivy: a clean report WITHOUT Results is recognized via report meta
   assert.equal(result.findings?.length, 0);
 });
 
-test('MT99 (B3-F04): trivy report metadata must identify the submitted scan root', async () => {
+test('MT99 (B3-F04): trivy ArtifactName must be the ACTUAL submitted scan root — a descendant never establishes recognition', async () => {
   const { result } = await runTrivy({
     probe: { status: 0, stdout: 'Version: 0.76.2\n', signal: null },
     create: ['src/requirements.txt'],
     createContent: { 'src/requirements.txt': 'django==3.0.0\n' },
-    responses: [{ status: 0, signal: null, stdout: trivyDoc({ artifactName: '/elsewhere/repo', results: null }) }],
+    responses: [{ status: 0, signal: null, stdout: trivyDoc({ artifactName: '__ROOT__/src', results: null }) }],
   });
   assert.equal(result.status, 'failed', 'mismatched metadata never establishes clean evidence');
   assert.equal(result.findings?.length, 0);
   assert.ok((result.limitations ?? []).some((l) => /mismatched payload/.test(l)));
+});
+
+test('MT106 (B3-R02): trivy SchemaVersion representation is validated — presence alone never suffices', async () => {
+  const { result } = await runTrivy({
+    probe: { status: 0, stdout: 'Version: 0.76.2\n', signal: null },
+    create: ['src/requirements.txt'],
+    createContent: { 'src/requirements.txt': 'django==3.0.0\n' },
+    responses: [{
+      status: 0,
+      signal: null,
+      stdout: JSON.stringify({ SchemaVersion: '2', Trivy: { Version: '0.76.2' }, ReportID: 'r', CreatedAt: '', ArtifactName: '__ROOT__', ArtifactType: 'filesystem' }),
+    }],
+  });
+  assert.equal(result.status, 'failed', 'a non-numeric SchemaVersion never establishes recognition');
+  assert.equal(result.findings?.length, 0);
+});
+
+test('B3-R02 trivy: an explicit null Results container is NOT a supported clean representation', async () => {
+  const { result } = await runTrivy({
+    probe: { status: 0, stdout: 'Version: 0.76.2\n', signal: null },
+    create: ['src/requirements.txt'],
+    createContent: { 'src/requirements.txt': 'django==3.0.0\n' },
+    responses: [{
+      status: 0,
+      signal: null,
+      stdout: JSON.stringify({ SchemaVersion: 2, Trivy: { Version: '0.76.2' }, ReportID: 'r', CreatedAt: '', ArtifactName: '__ROOT__', ArtifactType: 'filesystem', Results: null }),
+    }],
+  });
+  assert.equal(result.status, 'failed', 'null Results is a malformed container — only omission is the clean contract');
+  assert.equal(result.findings?.length, 0);
 });
 
 test('MT100 (B3): trivy absolute Targets require containment', async () => {
@@ -430,6 +519,80 @@ test('MT103 (B3-F05): trivy nested malformed populations are never concealed', a
   assert.equal(result.status, 'failed', 'wholly unusable execution is never reported as clean');
   assert.equal(result.findings?.length, 0);
   assert.ok((result.limitations ?? []).some((l) => /malformed vulnerability\/secret entrie/.test(l)));
+});
+
+test('MT105 (B3-R01): trivy non-array nested containers are malformed presence, never silent absence', async () => {
+  const { result } = await runTrivy({
+    probe: { status: 0, stdout: 'Version: 0.76.2\n', signal: null },
+    create: ['src/requirements.txt'],
+    createContent: { 'src/requirements.txt': 'django==3.0.0\n' },
+    responses: [{
+      status: 0,
+      signal: null,
+      stdout: trivyDoc({ results: [{ Target: 'src/requirements.txt', Vulnerabilities: 42 }] }),
+    }],
+  });
+  assert.equal(result.status, 'failed', 'a non-array Vulnerabilities container is disclosed, never measured zero');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /malformed vulnerability\/secret entrie/.test(l)));
+});
+
+test('MT109 (B3-R03): trivy structured identity components are never String()-coerced', async () => {
+  const { result } = await runTrivy({
+    probe: { status: 0, stdout: 'Version: 0.76.2\n', signal: null },
+    create: ['src/requirements.txt'],
+    createContent: { 'src/requirements.txt': 'django==3.0.0\n' },
+    responses: [{
+      status: 0,
+      signal: null,
+      stdout: trivyDoc({ results: [{ Target: 'src/requirements.txt', Vulnerabilities: [trivyVuln({ InstalledVersion: { nested: true }, FixedVersion: '3.0.1' })] }] }),
+    }],
+  });
+  assert.equal(result.findings?.[0]?.dependency?.version, null, 'structured InstalledVersion stays unresolved, never coerced');
+  assert.ok((result.limitations ?? []).some((l) => /dependency identity component/.test(l)));
+});
+
+test('B3-F06 authority: unknown-severity evidence stays visible and merged authority comes from recognized sources', async () => {
+  // 1. Mixed recognized/unknown in one trivy result: both stay visible.
+  const { result } = await runTrivy({
+    probe: { status: 0, stdout: 'Version: 0.76.2\n', signal: null },
+    create: ['src/requirements.txt'],
+    createContent: { 'src/requirements.txt': 'django==3.0.0\n' },
+    responses: [{
+      status: 0,
+      signal: null,
+      stdout: trivyDoc({ results: [{ Target: 'src/requirements.txt', Vulnerabilities: [trivyVuln(), trivyVuln({ VulnerabilityID: 'CVE-2099-1', Severity: 'WEIRD' })] }] }),
+    }],
+  });
+  assert.equal(result.findings?.length, 2);
+  const known = result.findings?.find((f) => f.severity === 'critical');
+  const unknown = result.findings?.find((f) => f.advisory === true);
+  assert.equal(known?.advisory, false);
+  assert.equal(unknown?.severity, 'low');
+  assert.equal(unknown?.dependency?.package, 'django', 'evidence preserved with canonical identity');
+
+  // 2. Cross-provider merge: unknown-severity trivy + recognized-severity osv
+  // for the same package+ecosystem — the merged record keeps the recognized
+  // severity (authority from real evidence, never fabricated).
+  const { dedupeFindings } = await import('../src/findings.mjs');
+  /** @type {import('../src/types.mjs').Finding} */
+  const trivyFinding = {
+    id: 'trivy:CVE-2099-1:django', kind: 'dependency', file: 'requirements.txt', line: null, column: null,
+    severity: 'low', pillar: 'security', teardownId: null, advisory: true,
+    title: 'django: CVE-2099-1', message: null, fixSummary: null,
+    source: { provider: 'trivy', ruleId: 'CVE-2099-1' }, dependency: { package: 'django', version: '3.0.0', ecosystem: 'PyPI', cveIds: ['CVE-2099-1'] },
+  };
+  /** @type {import('../src/types.mjs').Finding} */
+  const osvFinding = {
+    id: 'osv:django:PyPI', kind: 'dependency', file: 'requirements.txt', line: null, column: null,
+    severity: 'critical', pillar: 'security', teardownId: null,
+    title: 'django: CVE-2019-19844', message: '1 primary identifier(s), 2 identifier(s)', fixSummary: 'Upgrade django beyond 3.0.0',
+    source: { provider: 'osv', ruleId: 'CVE-2019-19844' }, dependency: { package: 'django', version: '3.0.0', ecosystem: 'PyPI', cveIds: ['CVE-2019-19844', 'CVE-2099-1'], primaryIds: ['CVE-2019-19844'], groups: [{ primary: 'CVE-2019-19844', identifiers: ['CVE-2019-19844'] }] },
+  };
+  const merged = dedupeFindings([trivyFinding, osvFinding]);
+  assert.equal(merged.length, 1, 'same package+ecosystem merges');
+  assert.equal(merged[0]?.severity, 'critical', 'merged severity comes from the recognized source');
+  assert.deepEqual(merged[0]?.dependency?.cveIds, ['CVE-2019-19844', 'CVE-2099-1'], 'advisory evidence unioned, never dropped');
 });
 
 test('B3 trivy: non-JSON stdout is a DECLARED failure — never a silent empty result', async () => {

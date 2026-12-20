@@ -100,6 +100,7 @@ const TRIVY_ECOSYSTEM = /** @type {Record<string, string>} */ ({
  * @property {number} malformedVulns — nested vulnerability entries failing structural admission (B3-F05).
  * @property {number} malformedSecrets — nested secret entries failing structural admission.
  * @property {number} unknownSeverities — vulnerability/secret entries with unrecognized severity words (B3-F06).
+ * @property {number} invalidIdentities — installed/fixed version values present but not strings (B3-R03).
  * @property {number} truncatedTitles — titles bounded (RC-5).
  * @property {number} messagesBounded — messages bounded (RC-5).
  * @property {Finding[]} retained
@@ -131,6 +132,7 @@ export function analyzeTrivyOutput(stdout, repoRoot) {
     malformedVulns: 0,
     malformedSecrets: 0,
     unknownSeverities: 0,
+    invalidIdentities: 0,
     truncatedTitles: 0,
     messagesBounded: 0,
     retained: [],
@@ -158,7 +160,9 @@ export function analyzeTrivyOutput(stdout, repoRoot) {
   const doc = /** @type {Record<string, unknown>} */ (parsed);
   // B3-F04: report metadata must identify the submitted scan root.
   const artifactName = typeof doc.ArtifactName === 'string' && doc.ArtifactName.length > 0 ? doc.ArtifactName : null;
-  if (doc.SchemaVersion === undefined || doc.SchemaVersion === null || artifactName === null || !isAbsolute(artifactName)) {
+  // B3-R02: SchemaVersion representation is validated (a non-negative safe
+  // integer — captured as 2); presence alone never establishes recognition.
+  if (typeof doc.SchemaVersion !== 'number' || !Number.isSafeInteger(doc.SchemaVersion) || doc.SchemaVersion < 0 || artifactName === null || !isAbsolute(artifactName)) {
     analysis.output = 'invalid';
     analysis.reason = 'trivy report metadata does not identify the submitted scan root — mismatched payload';
     return analysis;
@@ -166,21 +170,25 @@ export function analyzeTrivyOutput(stdout, repoRoot) {
   const root = normalize(repoRoot);
   const rootBoundary = root.endsWith(sep) ? root : root + sep;
   const normalizedArtifact = normalize(artifactName);
-  if (!(normalizedArtifact === root || normalizedArtifact.startsWith(rootBoundary))) {
+  // B3-R02: ArtifactName must be the ACTUAL submitted scan root — an
+  // arbitrary descendant never establishes recognition.
+  if (normalizedArtifact !== root) {
     analysis.output = 'invalid';
-    analysis.reason = 'trivy report ArtifactName lies outside the submitted scan root — mismatched payload';
+    analysis.reason = 'trivy report ArtifactName does not identify the submitted scan root — mismatched payload';
     return analysis;
   }
   const results = doc.Results;
-  if (results === undefined || results === null) {
+  if (results === undefined) {
     // Legitimately clean report (capture trivy-03/trivy-06) — recognized.
     analysis.output = 'valid';
     analysis.partitionReconciled = true;
     return analysis;
   }
-  if (!Array.isArray(results)) {
+  // B3-R02: null is not supported by the established contract (captures show
+  // ABSENT Results on clean runs) — explicit null is a malformed container.
+  if (results === null || !Array.isArray(results)) {
     analysis.output = 'invalid';
-    analysis.reason = 'trivy report Results is not an array';
+    analysis.reason = 'trivy report Results is neither an array nor omitted';
     return analysis;
   }
   analysis.output = 'valid';
@@ -212,8 +220,17 @@ export function analyzeTrivyOutput(stdout, repoRoot) {
 
     const type = typeof result.Type === 'string' ? result.Type : '';
     const ecosystem = TRIVY_ECOSYSTEM[type] ?? null;
-    const vulnsList = Array.isArray(result.Vulnerabilities) ? result.Vulnerabilities : [];
-    const secretsList = Array.isArray(result.Secrets) ? result.Secrets : [];
+    // B3-R01: legitimate ABSENCE of nested populations is distinguishable
+    // from malformed PRESENCE — non-array containers are disclosed and never
+    // silently converted into zero observations.
+    const vulnsRaw = result.Vulnerabilities;
+    const secretsRaw = result.Secrets;
+    const vulnsPresent = vulnsRaw !== undefined && vulnsRaw !== null;
+    const secretsPresent = secretsRaw !== undefined && secretsRaw !== null;
+    if (vulnsPresent && !Array.isArray(vulnsRaw)) analysis.malformedVulns += 1;
+    if (secretsPresent && !Array.isArray(secretsRaw)) analysis.malformedSecrets += 1;
+    const vulnsList = Array.isArray(vulnsRaw) ? vulnsRaw : [];
+    const secretsList = Array.isArray(secretsRaw) ? secretsRaw : [];
     let resultFindings = 0;
 
     for (const vulnEntry of vulnsList) {
@@ -234,6 +251,14 @@ export function analyzeTrivyOutput(stdout, repoRoot) {
         analysis.unknownSeverities += 1;
       }
       const severity = /** @type {Severity} */ (recognized ?? 'low');
+      // B3-R03: dependency identity components are admitted ONLY as strings;
+      // present-but-structured values remain explicitly unresolved (null).
+      const rawInstalled = vuln.InstalledVersion;
+      const rawFixed = vuln.FixedVersion;
+      if (rawInstalled !== undefined && rawInstalled !== null && typeof rawInstalled !== 'string') analysis.invalidIdentities += 1;
+      if (rawFixed !== undefined && rawFixed !== null && typeof rawFixed !== 'string') analysis.invalidIdentities += 1;
+      const installed = typeof rawInstalled === 'string' ? rawInstalled : null;
+      const fixed = typeof rawFixed === 'string' ? rawFixed : null;
       const title =
         typeof vuln.Title === 'string' && vuln.Title.length > 0
           ? vuln.Title
@@ -245,8 +270,8 @@ export function analyzeTrivyOutput(stdout, repoRoot) {
       analysis.retained.push(toVulnFinding({
         cveId,
         pkgName,
-        installed: vuln.InstalledVersion != null ? String(vuln.InstalledVersion) : null,
-        fixed: vuln.FixedVersion != null ? String(vuln.FixedVersion) : null,
+        installed,
+        fixed,
         title,
         description,
         severity,
@@ -441,6 +466,9 @@ export function createTrivyProvider(deps = {}) {
       }
       if (analysis.unknownSeverities > 0) {
         limitations.push(`trivy ${analysis.unknownSeverities} entrie(s) with unrecognized severity — reported as low advisories, never fabricated authority (B3-F06)`);
+      }
+      if (analysis.invalidIdentities > 0) {
+        limitations.push(`trivy ${analysis.invalidIdentities} dependency identity component(s) present but not strings — left unresolved, never coerced (B3-R03)`);
       }
       if (analysis.truncatedTitles > 0) {
         limitations.push(`trivy ${analysis.truncatedTitles} finding title(s) bounded to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
