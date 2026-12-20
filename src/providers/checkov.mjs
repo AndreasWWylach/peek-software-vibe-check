@@ -167,6 +167,7 @@ const VERSION_RE = /^(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/;
  * @property {number} parsingUnobservedReports — summary sources whose count is missing or malformed (B2-R02 uncertainty).
  * @property {number} reportsWithoutSummary — recognized containers with no summary source at all.
  * @property {number} declaredFailedUnenumerated — summary sources declaring failed>0 with no enumerated population (B2-R01).
+ * @property {number} declaredFailedUnmatched — summary sources declaring failed>0 while the enumerated array is present but EMPTY (B2-MC01).
  * @property {number} truncatedTitles — titles bounded (RC-5).
  * @property {number} messagesBounded — messages bounded (RC-5).
  * @property {number} fixSummariesBounded — fix summaries bounded (RC-5).
@@ -203,6 +204,7 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
     parsingUnobservedReports: 0,
     reportsWithoutSummary: 0,
     declaredFailedUnenumerated: 0,
+    declaredFailedUnmatched: 0,
     truncatedTitles: 0,
     messagesBounded: 0,
     fixSummariesBounded: 0,
@@ -256,7 +258,6 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
     let containerRecognized = false;
     let summaryBroken = false;
     let summarySource = /** @type {Record<string, unknown> | null} */ (null);
-    let enumeratedPopulation = false;
     let failedEntries = /** @type {unknown[] | null} */ (null);
 
     if (hasSummaryKey) {
@@ -278,8 +279,9 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
         if (typeof results !== 'object' || Array.isArray(results)) {
           analysis.malformedContainers += 1;
         } else {
+          // B2-MC01: recognition of a results container does NOT establish an
+          // enumerated population — only a valid failed_checks ARRAY does.
           containerRecognized = true;
-          enumeratedPopulation = true;
           const failed = /** @type {Record<string, unknown>} */ (results).failed_checks;
           if (failed !== undefined && failed !== null) {
             if (!Array.isArray(failed)) {
@@ -330,10 +332,16 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
     } else if (!summaryBroken) {
       analysis.reportsWithoutSummary += 1;
     }
-    // B2-R01: a declared nonzero failed-check population without a usable
-    // enumerated population can never silently become a clean outcome.
-    if (declaredFailed !== null && declaredFailed > 0 && !enumeratedPopulation) {
-      analysis.declaredFailedUnenumerated += 1;
+    // B2-R01/B2-MC01: a declared nonzero failed-check population without a
+    // corresponding usable enumeration can never silently become a clean
+    // outcome — neither when no failed_checks array exists at all, nor when
+    // an explicitly EMPTY array contradicts the positive declaration.
+    if (declaredFailed !== null && declaredFailed > 0) {
+      if (failedEntries === null) {
+        analysis.declaredFailedUnenumerated += 1;
+      } else if (failedEntries.length === 0) {
+        analysis.declaredFailedUnmatched += 1;
+      }
     }
 
     if (failedEntries === null) continue;
@@ -364,17 +372,21 @@ export function analyzeCheckovOutput(stdout, repoRoot, boundaries = []) {
       const rawResource = typeof check.resource === 'string' ? check.resource : '';
       const severityRaw = typeof check.severity === 'string' && check.severity.length > 0 ? check.severity : null;
 
-      // B2-R05: `file_abs_path` PRESENT but not a valid absolute path is a
-      // malformed AUTHORITATIVE observation — never silently repaired through
-      // the secondary `file_path` field. When `file_abs_path` is ABSENT, the
-      // rooted-relative `file_path` fallback applies — CONFIRMED by captures
-      // ck-02/ck-05: "/main.tf" is rooted at the scan root (cwd = repoRoot)
-      // for both the --file and the --directory invocations (ck-09).
+      // B2-R05/B2-MC02: property PRESENCE governs the authoritative field.
+      // `file_abs_path` PRESENT but not a valid absolute path (empty string,
+      // null, non-string value, non-absolute string) is a malformed
+      // AUTHORITATIVE observation — excluded WITHOUT secondary-field repair.
+      // When the property is genuinely ABSENT, the rooted-relative
+      // `file_path` fallback applies — CONFIRMED by captures ck-02/ck-05:
+      // "/main.tf" is rooted at the scan root (cwd = repoRoot) for both the
+      // --file and the --directory invocations (ck-09).
       let absolutePath = null;
       let authorityMalformed = false;
-      if (typeof check.file_abs_path === 'string' && check.file_abs_path.length > 0) {
-        if (isAbsolute(check.file_abs_path)) {
-          absolutePath = normalize(check.file_abs_path);
+      const hasAbsPath = Object.prototype.hasOwnProperty.call(check, 'file_abs_path');
+      if (hasAbsPath) {
+        const rawAbs = check.file_abs_path;
+        if (typeof rawAbs === 'string' && rawAbs.length > 0 && isAbsolute(rawAbs)) {
+          absolutePath = normalize(rawAbs);
         } else {
           authorityMalformed = true;
         }
@@ -556,6 +568,7 @@ export function createCheckovProvider(deps = {}) {
       let outOfScopeTotal = 0;
       let unrecognizedTotal = 0;
       let declaredFailedUnenumeratedTotal = 0;
+      let declaredFailedUnmatchedTotal = 0;
       let truncatedTotal = 0;
       let messagesBoundedTotal = 0;
       let fixSummariesBoundedTotal = 0;
@@ -598,6 +611,7 @@ export function createCheckovProvider(deps = {}) {
         outOfScopeTotal += analysis.outOfScope;
         unrecognizedTotal += analysis.unrecognized;
         declaredFailedUnenumeratedTotal += analysis.declaredFailedUnenumerated;
+        declaredFailedUnmatchedTotal += analysis.declaredFailedUnmatched;
         truncatedTotal += analysis.truncatedTitles;
         messagesBoundedTotal += analysis.messagesBounded;
         fixSummariesBoundedTotal += analysis.fixSummariesBounded;
@@ -618,6 +632,7 @@ export function createCheckovProvider(deps = {}) {
           analysis.outOfScope === 0 &&
           analysis.entries === 0 &&
           analysis.declaredFailedUnenumerated === 0 &&
+          analysis.declaredFailedUnmatched === 0 &&
           analysis.parsingUnobservedReports === 0 &&
           analysis.reportsWithoutSummary === 0 &&
           analysis.parsingDeclared === 0;
@@ -643,6 +658,9 @@ export function createCheckovProvider(deps = {}) {
       }
       if (declaredFailedUnenumeratedTotal > 0) {
         blockers.push(`checkov ${declaredFailedUnenumeratedTotal} report container(s) declared failed check(s) without an enumerated population — findings may be missing, never clean (B2-R01)`);
+      }
+      if (declaredFailedUnmatchedTotal > 0) {
+        blockers.push(`checkov ${declaredFailedUnmatchedTotal} report container(s) declared failed check(s) while the enumerated population is empty — discrepancy, never clean (B2-MC01)`);
       }
       if (unrecognizedTotal > 0) {
         blockers.push(`checkov ${unrecognizedTotal} unrecognized report container(s) — excluded, never clean evidence (B2-R01)`);

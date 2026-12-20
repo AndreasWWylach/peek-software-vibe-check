@@ -755,18 +755,70 @@ test('MT83 (B2-R04): message-bound disclosure corresponds to ACTUAL truncation',
   assert.ok((result.limitations ?? []).some((l) => /message\(s\) bounded to 1000/.test(l)), 'actual truncation disclosed (original title + suffix length)');
 });
 
-test('B2-R05 checkov: absent file_abs_path falls back to the CONFIRMED rooted-relative file_path', async () => {
+test('B2-R05 checkov: ABSENT file_abs_path (key not present) falls back to the CONFIRMED rooted-relative file_path', async () => {
+  const { file_abs_path: _droppedAbs, ...absentAbs } = ckFail({ check_id: 'CKV_DOCKER_2' });
+  void _droppedAbs;
   const { result } = await runCheckov({
     probe: { status: 0, stdout: '3.4.15\n', signal: null },
     create: ['Dockerfile'],
     responses: [{
       status: 1,
       signal: null,
-      stdout: ckDoc([{ check_type: 'dockerfile', failed: [ckFail({ check_id: 'CKV_DOCKER_2', file_abs_path: null, file_path: '/Dockerfile' })] }]),
+      stdout: ckDoc([{ check_type: 'dockerfile', failed: [absentAbs] }]),
     }],
   });
   assert.equal(result.findings?.length, 1, 'rooted-relative file_path resolves against the scan root');
   assert.equal(result.findings?.[0]?.file, 'Dockerfile');
+});
+
+test('MT90 (B2-MC02): present-but-malformed authoritative paths (empty/null/non-string/non-absolute) are excluded without repair', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{
+      status: 1,
+      signal: null,
+      stdout: ckDoc([{ check_type: 'dockerfile', failed: [
+        ckFail({ check_id: 'CKV_DOCKER_2', file_abs_path: '', file_path: '/Dockerfile' }),
+        ckFail({ check_id: 'CKV_DOCKER_3', file_abs_path: null, file_path: '/Dockerfile' }),
+        ckFail({ check_id: 'CKV_DOCKER_4', file_abs_path: 42, file_path: '/Dockerfile' }),
+        ckFail({ check_id: 'CKV_DOCKER_5', file_abs_path: 'Dockerfile', file_path: '/Dockerfile' }),
+      ] }]),
+    }],
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.findings?.length, 0, 'present-but-malformed authoritative paths are never repaired through file_path');
+  assert.ok((result.limitations ?? []).some((l) => /4 failed-check entrie\(s\) with a malformed authoritative path/.test(l)));
+});
+
+test('MT92 (B2-MC01): a declared failed population with an EMPTY results object never becomes clean', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{
+      status: 0,
+      signal: null,
+      stdout: JSON.stringify({ results: {}, summary: { passed: 0, failed: 2, skipped: 0, parsing_errors: 0, resource_count: 0, checkov_version: '3.4.15' } }),
+    }],
+  });
+  assert.equal(result.status, 'failed', 'a results container alone never establishes enumeration');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /without an enumerated population/.test(l)));
+});
+
+test('MT91 (B2-MC01): an explicitly empty failed-check array contradicting a positive declared count is a visible discrepancy', async () => {
+  const { result } = await runCheckov({
+    probe: { status: 0, stdout: '3.4.15\n', signal: null },
+    create: ['Dockerfile'],
+    responses: [{
+      status: 0,
+      signal: null,
+      stdout: JSON.stringify({ check_type: 'dockerfile', results: { failed_checks: [], passed_checks: [], skipped_checks: [], parsing_errors: [] }, summary: { passed: 0, failed: 2, skipped: 0, parsing_errors: 0, resource_count: 0, checkov_version: '3.4.15' } }),
+    }],
+  });
+  assert.equal(result.status, 'failed', 'an empty enumeration contradicting a positive declaration never becomes clean');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.limitations ?? []).some((l) => /enumerated population is empty/.test(l)));
 });
 
 test('MT82 (B2-R05): a malformed authoritative path is never repaired through the secondary field', async () => {
