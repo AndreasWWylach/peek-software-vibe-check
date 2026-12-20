@@ -483,6 +483,11 @@ export function createOsvProvider(deps = {}) {
         ['scan', 'source', '--format', 'json', '--allow-no-lockfiles', '-r', ...scanSet],
         { cwd: ctx.repoRoot },
       );
+      // B3-MC02: observed absence of applicable analyzer inputs is established
+      // ONLY by the analyzer's own report (capture osv-02/05: stderr carries
+      // "No package sources found") — an empty locally-discovered lockfile
+      // list alone never establishes analyzer-reported absence.
+      const observedNoSources = /No package sources found/.test(String(capture.stderr ?? ''));
       const outcome = classifyProcessOutcome(capture.status, capture.signal);
       // Empirical: exit 1 = vulnerabilities found (NORMAL findings-bearing);
       // exit 0 = clean; 127/128/other = declared failures (empty stdout).
@@ -554,7 +559,11 @@ export function createOsvProvider(deps = {}) {
         limitations.push(`osv ${analysis.excludedPackages} package population(s) without advisory evidence — excluded, never findings`);
       }
       if (lockfiles.length === 0) {
-        limitations.push('osv-scanner executed on target(s) without dependency lockfiles — no package sources found (executed, no applicable dependency inputs — B3-F03)');
+        limitations.push(
+          observedNoSources
+            ? 'osv-scanner observed no package sources (analyzer-reported) — no applicable dependency inputs (B3-MC02)'
+            : 'osv applicable-input coverage unestablished — no lockfiles discovered locally and no analyzer source observation (B3-MC02)',
+        );
       }
       limitations.push('osv-scanner performs its documented advisory-API queries — the engine\'s sole documented network provider; no network flags are passed; absence of observed network output does not establish absence of network activity (B1-F04)');
       if (launcher.path === null) limitations.push('osv identity: launcher not resolved');
@@ -578,10 +587,12 @@ export function createOsvProvider(deps = {}) {
         : blockers.length > 0
           ? 'failed'
           : lockfiles.length === 0
-            ? 'not-applicable'
+            ? (observedNoSources ? 'not-applicable' : 'partially-completed')
             : undefined;
       const reason = analysis.retained.length === 0 && blockers.length === 0 && lockfiles.length === 0
-        ? 'osv executed without established applicable dependency inputs — no lockfiles found (B3-R04)'
+        ? observedNoSources
+          ? 'osv-scanner reported no package sources — no applicable dependency inputs (B3-MC02)'
+          : 'osv executed with unestablished applicable-input coverage — no lockfiles discovered locally and no analyzer source observation (B3-MC02)'
         : undefined;
       const findings = analysis.retained.map((item) => toFinding(item));
 

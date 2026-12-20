@@ -202,16 +202,28 @@ test('B3-F03 osv: no targets and no lockfiles is a TYPED non-execution — never
   assert.ok((result.reason ?? '').includes('no dependency lockfiles'));
 });
 
-test('MT107 (B3-R04): osv execution WITHOUT established applicable inputs is never an ordinary clean completion', async () => {
+test('MT107 (B3-R04/B3-MC02): unestablished applicable-input coverage is never an ordinary clean completion', async () => {
   const { result } = await runOsv({
     probe: { status: 0, stdout: 'osv-scanner version: 2.7.1\n', signal: null },
     create: ['src/a.js'],
     responses: [{ status: 0, signal: null, stdout: osvDoc([]) }],
   });
-  assert.equal(result.status, 'not-applicable', 'no-applicable-inputs is a typed non-ordinary status, never silently clean');
+  assert.equal(result.status, 'partially-completed', 'unestablished coverage is disclosed, never silently clean and never claimed as analyzer-reported absence');
   assert.equal(result.findings?.length, 0);
-  assert.ok((result.limitations ?? []).some((l) => /no package sources found/.test(l)));
-  assert.ok((result.reason ?? '').includes('no lockfiles found'));
+  assert.ok((result.limitations ?? []).some((l) => /coverage unestablished/.test(l)));
+  assert.ok(!(result.limitations ?? []).some((l) => /no package sources found/.test(l)), 'analyzer observation never fabricated');
+});
+
+test('B3-MC02 osv: OBSERVED absence (analyzer-reported) establishes not-applicable', async () => {
+  const { result } = await runOsv({
+    probe: { status: 0, stdout: 'osv-scanner version: 2.7.1\n', signal: null },
+    create: ['src/a.js'],
+    responses: [{ status: 0, signal: null, stdout: osvDoc([]), stderr: 'Scanning dir …\nNo package sources found' }],
+  });
+  assert.equal(result.status, 'not-applicable');
+  assert.equal(result.findings?.length, 0);
+  assert.ok((result.reason ?? '').includes('reported no package sources'));
+  assert.ok((result.limitations ?? []).some((l) => /observed no package sources/.test(l)));
 });
 
 test('B3-R04 osv: exit 1 with no admitted findings never establishes clean evidence', async () => {
@@ -410,19 +422,18 @@ test('MT99 (B3-F04): trivy ArtifactName must be the ACTUAL submitted scan root �
   assert.ok((result.limitations ?? []).some((l) => /mismatched payload/.test(l)));
 });
 
-test('MT106 (B3-R02): trivy SchemaVersion representation is validated — presence alone never suffices', async () => {
-  const { result } = await runTrivy({
+test('MT106 (B3-R02/B3-MC01): only the supported trivy SchemaVersion establishes recognition', async () => {
+  const base = {
     probe: { status: 0, stdout: 'Version: 0.76.2\n', signal: null },
     create: ['src/requirements.txt'],
     createContent: { 'src/requirements.txt': 'django==3.0.0\n' },
-    responses: [{
-      status: 0,
-      signal: null,
-      stdout: JSON.stringify({ SchemaVersion: '2', Trivy: { Version: '0.76.2' }, ReportID: 'r', CreatedAt: '', ArtifactName: '__ROOT__', ArtifactType: 'filesystem' }),
-    }],
-  });
-  assert.equal(result.status, 'failed', 'a non-numeric SchemaVersion never establishes recognition');
-  assert.equal(result.findings?.length, 0);
+  };
+  const doc = (/** @type {unknown} */ schemaVersion) => JSON.stringify({ SchemaVersion: schemaVersion, Trivy: { Version: '0.76.2' }, ReportID: 'r', CreatedAt: '', ArtifactName: '__ROOT__', ArtifactType: 'filesystem' });
+  const nonNumeric = await runTrivy({ ...base, responses: [{ status: 0, signal: null, stdout: doc('2') }] });
+  assert.equal(nonNumeric.result.status, 'failed', 'a non-numeric SchemaVersion never establishes recognition');
+  const unsupported = await runTrivy({ ...base, responses: [{ status: 0, signal: null, stdout: doc(3) }] });
+  assert.equal(unsupported.result.status, 'failed', 'an unsupported integer version never establishes clean evidence');
+  assert.equal(unsupported.result.findings?.length, 0);
 });
 
 test('B3-R02 trivy: an explicit null Results container is NOT a supported clean representation', async () => {
@@ -593,6 +604,63 @@ test('B3-F06 authority: unknown-severity evidence stays visible and merged autho
   assert.equal(merged.length, 1, 'same package+ecosystem merges');
   assert.equal(merged[0]?.severity, 'critical', 'merged severity comes from the recognized source');
   assert.deepEqual(merged[0]?.dependency?.cveIds, ['CVE-2019-19844', 'CVE-2099-1'], 'advisory evidence unioned, never dropped');
+
+  // 3. COMPLETE downstream authority path (B3-MC03): normalization →
+  // assessment → canonical dependency summary → generated remediation output.
+  const { assignObservationIdentities } = await import('../src/identity.mjs');
+  for (const finding of merged) assignObservationIdentities(finding);
+  const { assessFindings } = await import('../src/assessment.mjs');
+  assessFindings(merged);
+  const { summarizeDependencies } = await import('../src/scoring.mjs');
+  const { groupRemediationFindings, renderFixPrompts } = await import('../src/fix-prompts.mjs');
+
+  // A. Unknown-severity-only observation: visible, never promoted.
+  // (Fresh object — the merged fixture above was mutated in place by the
+  // canonical merge.)
+  /** @type {import('../src/types.mjs').Finding} */
+  const unknownOnlyFinding = {
+    id: 'trivy:CVE-2099-1:django', kind: 'dependency', file: 'requirements.txt', line: null, column: null,
+    severity: 'low', pillar: 'security', teardownId: null, advisory: true,
+    title: 'django: CVE-2099-1', message: null, fixSummary: null,
+    source: { provider: 'trivy', ruleId: 'CVE-2099-1' }, dependency: { package: 'django', version: '3.0.0', ecosystem: 'PyPI', cveIds: ['CVE-2099-1'] },
+  };
+  const unknownOnly = dedupeFindings([unknownOnlyFinding]);
+  assignObservationIdentities(unknownOnly[0]);
+  assessFindings(unknownOnly);
+  const unknownSummary = summarizeDependencies(unknownOnly);
+  assert.equal(unknownSummary.low, 1, 'unknown-severity evidence stays visible as low');
+  assert.equal(unknownOnly[0]?.severity, 'low', 'unsupported severity never promoted');
+  assert.equal(unknownOnly[0]?.advisory, true);
+  const unknownGroup = groupRemediationFindings(unknownOnly).find((g) => g.kind === 'dependency');
+  assert.equal(unknownGroup?.mode, 'fix', 'remediation follows the dependency contract (universal upgrade), never prohibited by unknown severity');
+
+  // B. Merged recognized/unknown evidence: recognized severity authoritative.
+  const mergedSummary = summarizeDependencies(merged);
+  assert.equal(mergedSummary.critical, 1, 'recognized severity remains authoritative');
+  assert.equal(mergedSummary.low, 0);
+  assert.ok(merged[0]?.assessment, 'assessment attached');
+  const mergedGroup = groupRemediationFindings(merged).find((g) => g.kind === 'dependency');
+  assert.equal(mergedGroup?.mode, 'fix');
+  assert.equal(mergedGroup?.packages?.[0]?.cveIds?.length, 2, 'canonical identifiers intact');
+
+  // Generated remediation output renders both observations' evidence.
+  // Generated remediation output renders both observations' evidence.
+  /** @type {import('../src/types.mjs').Report} */
+  const stubReport = {
+    schemaVersion: 1,
+    engine: { name: 'vibe-check', version: '0.0.0', commit: null },
+    generatedAt: new Date().toISOString(),
+    riskScore: { total: 0, max: 100, tier: 'green', riskPercentage: 0 },
+    pillars: [],
+    findings: merged,
+    dependencies: summarizeDependencies(merged),
+    skippedProviders: [],
+    disabledChecks: [],
+    notStaticallyVerifiable: [],
+    calibration: undefined,
+  };
+  const rendered = renderFixPrompts(stubReport);
+  assert.match(rendered.markdown, /django/i, 'remediation output generated for the merged dependency');
 });
 
 test('B3 trivy: non-JSON stdout is a DECLARED failure — never a silent empty result', async () => {

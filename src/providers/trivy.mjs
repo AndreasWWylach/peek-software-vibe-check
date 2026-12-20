@@ -160,9 +160,10 @@ export function analyzeTrivyOutput(stdout, repoRoot) {
   const doc = /** @type {Record<string, unknown>} */ (parsed);
   // B3-F04: report metadata must identify the submitted scan root.
   const artifactName = typeof doc.ArtifactName === 'string' && doc.ArtifactName.length > 0 ? doc.ArtifactName : null;
-  // B3-R02: SchemaVersion representation is validated (a non-negative safe
-  // integer — captured as 2); presence alone never establishes recognition.
-  if (typeof doc.SchemaVersion !== 'number' || !Number.isSafeInteger(doc.SchemaVersion) || doc.SchemaVersion < 0 || artifactName === null || !isAbsolute(artifactName)) {
+  // B3-MC01: the supported SchemaVersion is 2 (the empirically established
+  // contract — capture trivy-01); any other representation or version never
+  // establishes recognition or clean evidence.
+  if (doc.SchemaVersion !== 2 || artifactName === null || !isAbsolute(artifactName)) {
     analysis.output = 'invalid';
     analysis.reason = 'trivy report metadata does not identify the submitted scan root — mismatched payload';
     return analysis;
