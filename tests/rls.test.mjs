@@ -24,7 +24,8 @@ import { analyzeRls, classifySqlDialect, numericOrderIndex, rlsProvider } from '
  * @returns {import('../src/providers/rls.mjs').RlsFile}
  */
 function file(content, name = '001_init.sql', order = 1) {
-  return { name, content, dialect: 'pg', orderIndex: order };
+  const slash = name.lastIndexOf('/');
+  return { name, content, dialect: 'pg', orderIndex: order, scope: slash === -1 ? '.' : name.slice(0, slash) };
 }
 
 test('analyzeRls flags tables without RLS and clears those with ENABLE', () => {
@@ -40,7 +41,8 @@ CREATE TABLE orders (id BIGINT PRIMARY KEY);
   assert.equal(byName.orders.rlsOn, false);
   assert.equal(byName.orders.policies, 0);
   assert.equal(byName.orders.line, 4);
-  assert.equal(analysis.orderingEstablished, true);
+  assert.equal(analysis.unestablishedOrderScopes.size, 0);
+  assert.equal(analysis.ambiguousTables.size, 0);
 });
 
 test('analyzeRls: last state change wins (DISABLE after ENABLE)', () => {
@@ -250,5 +252,27 @@ test('rlsProvider: no SQL marker is a typed non-applicability', async () => {
   const record = /** @type {any} */ (result);
   assert.equal(record.status, 'not-applicable');
   assert.equal(record.findings.length, 0);
+});
+
+test('analyzeRls: component scope is part of the identity — same schema/table in two scopes never merges', () => {
+  const analysis = analyzeRls([
+    file(
+      `CREATE TABLE public.orders (id BIGINT PRIMARY KEY);
+ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;`,
+      'svc-a/001_init.sql',
+      1,
+    ),
+    file('CREATE TABLE public.orders (id BIGINT PRIMARY KEY);', 'svc-b/001_init.sql', 1),
+  ]);
+  assert.equal(analysis.tables.length, 2);
+  const byKey = Object.fromEntries(analysis.tables.map((t) => [t.key, t]));
+  const a = byKey['svc-a\u0000public.orders'];
+  const b = byKey['svc-b\u0000public.orders'];
+  assert.equal(a.rlsOn, true);
+  assert.equal(a.scope, 'svc-a');
+  assert.equal(b.rlsOn, false);
+  assert.equal(b.scope, 'svc-b');
+  assert.equal(a.policies, 0);
+  assert.equal(b.policies, 0);
 });
 

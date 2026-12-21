@@ -20,6 +20,13 @@
  * signals establish PostgreSQL (C6B-R01). A repository-wide PostgreSQL marker
  * never authorizes RLS conclusions for unrelated or dialect-unknown artifacts;
  * ClickHouse/MySQL artifacts are excluded with typed disclosure.
+ *
+ * Component identity (C6B-F01/F02/F03/F04): table identity is scoped to the
+ * migration component (repo-relative directory) — independent components are
+ * never merged; the Supabase client-direct promotion is withheld when the SDK
+ * dependency cannot be attributed to one component; equal numeric prefixes do
+ * not establish execution order; absence assertions are withheld where the
+ * same scope holds unreadable artifacts or ambiguous references.
  */
 import { readFileSync } from 'node:fs';
 import { relative } from 'node:path';
@@ -112,6 +119,7 @@ export function numericOrderIndex(name) {
  * @property {string | null} content — file text, or null when unreadable.
  * @property {SqlDialect} dialect — own-dialect classification.
  * @property {number | null} orderIndex — numeric migration-prefix, or null.
+ * @property {string} scope — migration component scope (repo-relative directory, '.' for root).
  */
 
 /**
@@ -120,6 +128,8 @@ export function numericOrderIndex(name) {
  * @property {string} table — table name (identifier-safe, from the DDL regex).
  * @property {string | null} schema — qualifying schema, or null.
  * @property {string} identity — `${schema}.${table}` when qualified, else `table`.
+ * @property {string} scope — migration component scope (repo-relative directory, '.' for root).
+ * @property {string} key — `${scope}\u0000${identity}` — the merge-prevention identity.
  * @property {string} file — repo-relative path of the migration with its `CREATE TABLE`.
  * @property {number | null} line — 1-based line of that `CREATE TABLE`.
  * @property {boolean} rlsOn — is RLS enabled after the last state change?
@@ -131,40 +141,60 @@ export function numericOrderIndex(name) {
  * Analysis outcome for a set of PostgreSQL-dialect migration files.
  * @typedef {Object} RlsAnalysis
  * @property {RlsTable[]} tables
- * @property {boolean} orderingEstablished — every file carries a numeric prefix (C6B-R03).
  * @property {string[]} filesWithoutOrder — repo-relative files lacking the numeric convention.
+ * @property {string[]} duplicateIndexFiles — repo-relative files whose numeric index duplicates another in the same scope (C6B-F03).
+ * @property {Set<string>} unestablishedOrderScopes — scopes whose migration order cannot be established.
  * @property {number} ambiguousRefs — unqualified references that could not be attributed to exactly one table (C6B-R02).
+ * @property {Set<string>} ambiguousTables — table keys whose state could be affected by an ambiguous reference (C6B-F04).
  */
 
 /**
- * Resolve a table reference (CREATE/ALTER/POLICY) to a table identity, without
- * inventing identity (C6B-R02):
- *  - qualified `schema.table` → the exact qualified identity;
- *  - unqualified `table` → the single table with that bare name, or ambiguity
- *    when several same-named tables exist in different schemas.
- * @param {Map<string, RlsTable>} tables — keyed by identity.
+ * Resolve a table reference (ALTER/POLICY) within one migration component
+ * scope, without inventing identity (C6B-R02/F01):
+ *  - qualified `schema.table` → the exact qualified identity in the same scope;
+ *  - unqualified `table` → the single same-scoped table with that bare name,
+ *    or ambiguity when several candidates exist.
+ * References NEVER cross component scopes — independent migration components
+ * containing the same schema-qualified identity are never merged.
+ * @param {Map<string, RlsTable>} tables — keyed by `${scope}\u0000${identity}`.
+ * @param {string} scope — the referencing file's component scope.
  * @param {string | null} schema
  * @param {string} table
- * @returns {{ table: RlsTable | null; ambiguous: boolean }}
+ * @returns {{ table: RlsTable | null; ambiguous: boolean; candidates: string[] }}
  */
-function resolveReference(tables, schema, table) {
+function resolveReference(tables, scope, schema, table) {
+  const scoped = [...tables.values()].filter((entry) => entry.scope === scope);
   if (schema !== null) {
-    const entry = tables.get(`${unquote(schema)}.${unquote(table)}`);
-    return { table: entry ?? null, ambiguous: false };
+    const qualified = `${unquote(schema)}.${unquote(table)}`;
+    const entry = scoped.find((candidate) => candidate.identity === qualified) ?? null;
+    return { table: entry, ambiguous: false, candidates: entry ? [entry.key] : [] };
   }
   const name = unquote(table);
-  const candidates = [...tables.values()].filter((entry) => entry.table === name);
-  if (candidates.length === 1) return { table: candidates[0], ambiguous: false };
-  return { table: null, ambiguous: candidates.length > 1 };
+  const candidates = scoped.filter((entry) => entry.table === name);
+  if (candidates.length === 1) return { table: candidates[0], ambiguous: false, candidates: [candidates[0].key] };
+  return { table: null, ambiguous: candidates.length > 1, candidates: candidates.map((entry) => entry.key) };
+}
+
+/**
+ * The migration component scope of a repo-relative SQL path: its directory
+ * ('.' for the repo root). Attributed component evidence — files in the same
+ * directory are one migration sequence; independent directories are never
+ * merged (C6B-F01). This is NOT a database-topology claim.
+ * @param {string} repoRelativePath
+ * @returns {string}
+ */
+export function migrationScope(repoRelativePath) {
+  const idx = repoRelativePath.lastIndexOf('/');
+  const dir = idx === -1 ? '.' : repoRelativePath.slice(0, idx);
+  return dir === '' ? '.' : dir;
 }
 
 /**
  * Analyze PostgreSQL-dialect migration files into per-table RLS state.
- * Statement order WITHIN a file is preserved (last statement wins); file order
- * is only treated as migration order when the numeric-prefix convention
- * establishes it (C6B-R03). Callers receive `orderingEstablished` and
- * `filesWithoutOrder` and must not assert definitive cross-file final states
- * when it is false.
+ * Statement order WITHIN a file is preserved (last statement wins); cross-file
+ * order is only authoritative when every file of a scope carries a UNIQUE
+ * numeric prefix (C6B-R03/F03) — duplicates and missing prefixes make the
+ * scope's order unestablished.
  *
  * @param {RlsFile[]} files — PostgreSQL-dialect files only.
  * @returns {RlsAnalysis}
@@ -174,14 +204,35 @@ export function analyzeRls(files) {
   const tables = new Map();
   /** @type {string[]} */
   const filesWithoutOrder = [];
-  let orderingEstablished = true;
+  /** @type {string[]} */
+  const duplicateIndexFiles = [];
+  /** @type {Map<string, Set<number>>} */
+  const scopeIndexes = new Map();
+  /** @type {Set<string>} */
+  const unestablishedOrderScopes = new Set();
   let ambiguousRefs = 0;
+  /** @type {Set<string>} */
+  const ambiguousTables = new Set();
 
   for (const file of files) {
+    const scope = file.scope;
     if (file.orderIndex === null) {
-      orderingEstablished = false;
       filesWithoutOrder.push(file.name);
+      unestablishedOrderScopes.add(scope);
+    } else {
+      let indexes = scopeIndexes.get(scope);
+      if (!indexes) {
+        indexes = new Set();
+        scopeIndexes.set(scope, indexes);
+      }
+      if (indexes.has(file.orderIndex)) {
+        // C6B-F03: equal numeric prefixes do not establish order.
+        duplicateIndexFiles.push(file.name);
+        unestablishedOrderScopes.add(scope);
+      }
+      indexes.add(file.orderIndex);
     }
+
     const sql = stripComments(file.content ?? '');
 
     const createRe = new RegExp(CREATE_TABLE_RE.source, 'gi');
@@ -193,11 +244,17 @@ export function analyzeRls(files) {
       const schema = qualified ? unquote(match[1] ?? '') : null;
       const table = unquote(match[2] ?? match[1]);
       const identity = qualified ? `${schema}.${table}` : table;
-      if (!tables.has(identity)) {
-        tables.set(identity, {
+      // C6B-F01: the component scope is part of the identity — independent
+      // migration components with the same schema-qualified table name never
+      // merge or overwrite one another.
+      const key = `${scope}\u0000${identity}`;
+      if (!tables.has(key)) {
+        tables.set(key, {
           table,
           schema,
           identity,
+          scope,
+          key,
           file: file.name,
           line: lineAt(sql, match.index),
           rlsOn: false,
@@ -212,9 +269,10 @@ export function analyzeRls(files) {
       const qualified = match[2] !== undefined;
       const schema = qualified ? unquote(match[1] ?? '') : null;
       const table = unquote(match[2] ?? match[1]);
-      const resolved = resolveReference(tables, qualified ? schema : null, table);
+      const resolved = resolveReference(tables, scope, qualified ? schema : null, table);
       if (resolved.ambiguous) {
         ambiguousRefs += 1;
+        for (const key of resolved.candidates) ambiguousTables.add(key);
         continue; // never invent an identity
       }
       const entry = resolved.table;
@@ -232,9 +290,10 @@ export function analyzeRls(files) {
       const qualified = match[1] !== undefined;
       const schema = qualified ? unquote(match[1]) : null;
       const table = unquote(match[2]);
-      const resolved = resolveReference(tables, qualified ? schema : null, table);
+      const resolved = resolveReference(tables, scope, qualified ? schema : null, table);
       if (resolved.ambiguous) {
         ambiguousRefs += 1;
+        for (const key of resolved.candidates) ambiguousTables.add(key);
         continue;
       }
       const entry = resolved.table;
@@ -242,7 +301,7 @@ export function analyzeRls(files) {
     }
   }
 
-  return { tables: [...tables.values()], orderingEstablished, filesWithoutOrder, ambiguousRefs };
+  return { tables: [...tables.values()], filesWithoutOrder, duplicateIndexFiles, unestablishedOrderScopes, ambiguousRefs, ambiguousTables };
 }
 
 /** @type {Provider} */
@@ -279,6 +338,7 @@ export const rlsProvider = {
         content,
         dialect: content === null ? 'unknown' : classifySqlDialect(content),
         orderIndex: numericOrderIndex(name.split('/').pop() ?? name),
+        scope: migrationScope(name),
       });
     }
 
@@ -360,10 +420,17 @@ export const rlsProvider = {
       return a.name.localeCompare(b.name);
     });
     const analysis = analyzeRls(ordered);
-    if (!analysis.orderingEstablished) {
-      limitations.push(
-        `migration execution order unestablished for ${analysis.filesWithoutOrder.length} file(s) without numeric naming (${analysis.filesWithoutOrder.join(', ')}) — cross-file RLS state transitions cannot be ordered definitively`,
-      );
+    if (analysis.unestablishedOrderScopes.size > 0) {
+      if (analysis.filesWithoutOrder.length > 0) {
+        limitations.push(
+          `migration execution order unestablished for component scope(s) (${[...analysis.unestablishedOrderScopes].join(', ')}) — ${analysis.filesWithoutOrder.length} file(s) without numeric naming (${analysis.filesWithoutOrder.join(', ')})`,
+        );
+      }
+      if (analysis.duplicateIndexFiles.length > 0) {
+        limitations.push(
+          `migration execution order unestablished — ${analysis.duplicateIndexFiles.length} file(s) with a duplicate numeric prefix within a migration scope (${analysis.duplicateIndexFiles.join(', ')}) — cross-file RLS state transitions cannot be ordered definitively`,
+        );
+      }
     }
     if (analysis.ambiguousRefs > 0) {
       limitations.push(
@@ -374,17 +441,43 @@ export const rlsProvider = {
     // `supabase` marker = the browser SDK is a dependency, so a direct client
     // path to the database exists — an RLS-less table is then fully reachable.
     // Attributable evidence (the SDK dependency itself), kept from the
-    // accepted REG-004 severity ladder.
-    const clientDirect = stack.supabase === true;
+    // accepted REG-004 severity ladder. C6B-F02: the dependency is repo-wide
+    // evidence — attributable in a single-component repo, but NOT attributable
+    // to any specific migration component across several, so severity
+    // promotion is withheld there and disclosed.
+    const pgScopes = new Set(pgFiles.map((file) => file.scope));
+    const clientDirect = stack.supabase === true && pgScopes.size <= 1;
+    if (stack.supabase === true && pgScopes.size > 1) {
+      limitations.push(
+        `Supabase client-direct severity promotion withheld — the SDK dependency cannot be attributed to a specific migration component across ${pgScopes.size} component scope(s); findings keep the bounded hardening authority`,
+      );
+    }
 
+    // C6B-F04: unreadable artifacts leave their own migration scope
+    // unverifiable — assertions for tables in that scope are withheld, but
+    // findings in every OTHER scope are unaffected.
+    const unreadableScopes = new Set(files.filter((file) => file.content === null).map((file) => file.scope));
+
+    /** @type {Set<string>} */
+    const suppressed = new Set();
     /** @type {string[]} */
     const uncertain = [];
     const findings = analysis.tables
       .filter((table) => {
-        // C6B-R03: where ordering is unestablished and a table's state depends
-        // on multiple files, no definitive final-state assertion is made.
-        if (!analysis.orderingEstablished && table.stateFiles.size > 1) {
+        // C6B-R03/F03: where a scope's migration order is unestablished and a
+        // table's state depends on multiple files, no definitive final-state
+        // assertion is made.
+        if (analysis.unestablishedOrderScopes.has(table.scope) && table.stateFiles.size > 1) {
+          suppressed.add(table.key);
           uncertain.push(table.identity);
+          return false;
+        }
+        if (unreadableScopes.has(table.scope)) {
+          suppressed.add(table.key);
+          return false;
+        }
+        if (analysis.ambiguousTables.has(table.key)) {
+          suppressed.add(table.key);
           return false;
         }
         return !table.rlsOn;
@@ -395,11 +488,41 @@ export const rlsProvider = {
         `RLS state for ${uncertain.length} table(s) (${uncertain.join(', ')}) is uncertain — state transitions span multiple files whose execution order could not be established; no definitive assertion made`,
       );
     }
+    const unreadableSuppressed = analysis.tables.filter((table) => unreadableScopes.has(table.scope) && suppressed.has(table.key));
+    if (unreadableSuppressed.length > 0) {
+      const byScope = new Map();
+      for (const table of unreadableSuppressed) {
+        const list = byScope.get(table.scope) ?? [];
+        list.push(table.identity);
+        byScope.set(table.scope, list);
+      }
+      limitations.push(
+        [...byScope]
+          .map(([scope, names]) => `RLS assertions withheld for ${names.length} table(s) in migration scope '${scope}' (${names.join(', ')}) — unreadable SQL artifact(s) in the same scope could contain related state transitions`)
+          .join('; '),
+      );
+    }
+    const ambiguousSuppressed = analysis.tables.filter((table) => analysis.ambiguousTables.has(table.key) && suppressed.has(table.key));
+    if (ambiguousSuppressed.length > 0) {
+      limitations.push(
+        `RLS assertions withheld for ${ambiguousSuppressed.length} table(s) (${ambiguousSuppressed.map((table) => table.identity).join(', ')}) — ambiguous unqualified RLS reference(s) could not be attributed to exactly one table`,
+      );
+    }
 
     if (findings.length > 0) {
       return limitations.length > 0
         ? { findings, status: 'partially-completed', reason: 'RLS findings retained; inspection incomplete or partially disclosed', limitations, counts }
         : { findings, counts };
+    }
+    if (suppressed.size > 0) {
+      // C6B-F03/F04: zero findings only because assertions were withheld.
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'RLS assertions withheld — migration order, unreadable artifacts, or ambiguous references make final states unverifiable',
+        limitations,
+        counts,
+      };
     }
     if (unreadable > 0) {
       return {

@@ -4,9 +4,9 @@
 // @ts-check
 /**
  * @fileoverview WP1-C6-B contract fixtures — bounded RLS correctness and
- * dialect applicability (C6B-R01..R05): artifact-level dialect classification,
- * schema-qualified table identity, numeric migration ordering with uncertainty
- * disclosure, inspection-integrity statuses, and preserved REG-004 semantics.
+ * dialect applicability (C6B-R01..R05) plus the consolidated closure findings
+ * (C6B-F01..F04): component-scoped table identity, Supabase promotion
+ * attribution, duplicate-index ordering, and withheld absence assertions.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -137,10 +137,29 @@ CREATE TABLE b.users (id BIGINT PRIMARY KEY);
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 `,
   });
-  // The unqualified ALTER cannot be attributed — neither table is treated as
-  // enabled, and the ambiguity is disclosed rather than invented away.
-  assert.equal(record.findings.length, 2, 'both tables stay unprotected');
+  // The unqualified ALTER cannot be attributed — C6B-F04: absence assertions
+  // for the ambiguous candidates are withheld, never invented away.
+  assert.equal(record.findings.length, 0, 'no definitive absence assertion under ambiguity');
+  assert.equal(record.status, 'partially-completed');
   assert.ok((record.limitations ?? []).some((l) => /could not be attributed/.test(l)));
+  assert.ok((record.limitations ?? []).some((l) => /assertions withheld for 2 table\(s\) \(a\.users, b\.users\)/.test(l)));
+});
+
+test('R02 identically named tables in independent migration components are never merged (C6B-F01)', async () => {
+  const { record } = await run({
+    'svc-a/001_init.sql': `${PG}
+CREATE TABLE public.orders (id BIGINT PRIMARY KEY);
+ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+`,
+    'svc-b/001_init.sql': `${PG}
+CREATE TABLE public.orders (id BIGINT PRIMARY KEY);
+`,
+  });
+  // Each component's table keeps its own state — svc-a stays protected,
+  // svc-b's unprotected table is the only finding.
+  assert.equal(record.findings.length, 1);
+  assert.equal(record.findings[0].file, 'svc-b/001_init.sql');
+  assert.match(record.findings[0].title, /public\.orders/);
 });
 
 // ---------------------------------------------------------------------------
@@ -178,11 +197,26 @@ ALTER TABLE clients ENABLE ROW LEVEL SECURITY;
   assert.equal(record.findings.length, 0, 'intra-file last-statement-wins remains authoritative');
 });
 
+test('F03 duplicate numeric prefixes within a scope: conflicting cross-file transitions are not asserted', async () => {
+  const { record } = await run({
+    '001_create.sql': `${PG}
+CREATE TABLE clients (id BIGINT PRIMARY KEY);
+`,
+    '001_enable.sql': 'ALTER TABLE clients ENABLE ROW LEVEL SECURITY;\n',
+  });
+  // Equal numeric indexes do not establish execution order → no definitive
+  // final-state assertion, disclosed with the duplicate-prefix reason.
+  assert.equal(record.findings.length, 0);
+  assert.equal(record.status, 'partially-completed');
+  assert.ok((record.limitations ?? []).some((l) => /duplicate numeric prefix/.test(l)));
+  assert.ok((record.limitations ?? []).some((l) => /state for 1 table\(s\) \(clients\) is uncertain/.test(l)));
+});
+
 // ---------------------------------------------------------------------------
 // C6B-R04 — inspection integrity
 // ---------------------------------------------------------------------------
 
-test('R04 unreadable SQL artifact is disclosed — never a clean completion', async (t) => {
+test('R04 unreadable artifact in the SAME scope withholds absence assertions — never a clean completion', async (t) => {
   if (typeof process.getuid === 'function' && process.getuid() === 0) {
     t.skip('root bypasses chmod-based unreadability');
     return;
@@ -198,13 +232,69 @@ test('R04 unreadable SQL artifact is disclosed — never a clean completion', as
     );
     const record = /** @type {ProviderResult & { findings: import('../src/types.mjs').Finding[] }} */ (result);
     assert.equal(record.status, 'partially-completed', 'incomplete usable inspection');
-    assert.equal(record.findings.length, 1, 'readable artifact judged');
+    assert.equal(record.findings.length, 0, 'absence assertion withheld under same-scope unreadable artifact');
     assert.ok((record.limitations ?? []).some((l) => /could not be read/.test(l)));
+    assert.ok((record.limitations ?? []).some((l) => /assertions withheld for 1 table\(s\) in migration scope '\.'/.test(l)));
     assert.deepEqual(record.counts, { eligibleFiles: 2, analyzedFiles: 1, skippedFiles: 1 });
   } finally {
     chmodSync(join(dir, '002_secret.sql'), 0o644);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('R04 unreadable artifact in a DIFFERENT scope never suppresses findings (control)', async (t) => {
+  if (typeof process.getuid === 'function' && process.getuid() === 0) {
+    t.skip('root bypasses chmod-based unreadability');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-c6b-'));
+  try {
+    writeFileSync(join(dir, '001_init.sql'), `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`);
+    mkdirSync(join(dir, 'misc'));
+    writeFileSync(join(dir, 'misc', '002_secret.sql'), `${PG}\nCREATE TABLE secret (id BIGINT PRIMARY KEY);\n`);
+    chmodSync(join(dir, 'misc', '002_secret.sql'), 0o000);
+    const result = await rlsProvider.run(
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({ repoRoot: dir, targets: [dir], stack: { sql: true }, log: () => {} }),
+    );
+    const record = /** @type {ProviderResult & { findings: import('../src/types.mjs').Finding[] }} */ (result);
+    assert.equal(record.findings.length, 1, 'unrelated component does not withhold the legitimate finding');
+    assert.match(record.findings[0].title, /orders/);
+    assert.ok((record.limitations ?? []).some((l) => /could not be read/.test(l)));
+    assert.deepEqual(record.counts, { eligibleFiles: 2, analyzedFiles: 1, skippedFiles: 1 });
+  } finally {
+    chmodSync(join(dir, 'misc', '002_secret.sql'), 0o644);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('F02 mixed-component Supabase repo: client-direct severity promotion is withheld and disclosed', async () => {
+  const { record } = await run(
+    {
+      'svc-a/001_init.sql': `${PG}\nCREATE TABLE accounts (id BIGINT PRIMARY KEY);\nALTER TABLE accounts ENABLE ROW LEVEL SECURITY;\n`,
+      'svc-b/001_init.sql': `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`,
+    },
+    { sql: true, supabase: true },
+  );
+  // The repo-wide SDK dependency cannot be attributed to a specific component
+  // across two migration scopes → severity stays bounded (medium), disclosed.
+  assert.equal(record.findings.length, 1);
+  assert.match(record.findings[0].title, /orders/);
+  assert.equal(record.findings[0].severity, 'medium');
+  assert.ok((record.limitations ?? []).some((l) => /promotion withheld/.test(l)));
+  assert.equal(record.status, 'partially-completed');
+});
+
+test('F02 single-scope Supabase repo keeps the critical promotion (control)', async () => {
+  const { record } = await run(
+    {
+      '001_init.sql': `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`,
+    },
+    { sql: true, supabase: true },
+  );
+  assert.equal(record.findings.length, 1);
+  assert.equal(record.findings[0].severity, 'critical');
+  assert.ok(!(record.limitations ?? []).some((l) => /promotion withheld/.test(l)));
 });
 
 // ---------------------------------------------------------------------------
