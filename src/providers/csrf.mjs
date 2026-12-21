@@ -165,9 +165,12 @@ export const csrfProvider = {
         ? { findings: [], status: 'partially-completed', reason: 'positive CSRF-protection evidence retained; inspection incomplete (disclosed)', limitations: [...positives, ...merged] }
         : { findings: [], limitations: positives };
     }
-    if (evidence.eligible > 0 && evidence.analyzed === 0 && evidence.readFailures > 0) {
-      // C6A-R04: a population consisting entirely of failed source reads is
-      // not usable evidence inspection — never a partial completion.
+    if (evidence.eligible > 0 && evidence.analyzed === 0 && evidence.boundExceeded === 0 && evidence.readFailures > 0) {
+      // C6A-R04 (final): a population consisting entirely of failed source
+      // reads is not usable evidence inspection — never a partial completion.
+      // A successfully inspected BOUNDED file is usable partial evidence and
+      // prevents `failed` even when other files are unreadable (consistent
+      // with cors).
       return {
         findings: [],
         status: 'failed',
@@ -301,7 +304,7 @@ export function detectCookieAuth(repoRoot, files) {
  * is preserved.
  * @param {string} repoRoot
  * @param {string[]} files
- * @returns {{ found: boolean; incomplete: boolean; readFailures: number; eligible: number; analyzed: number; limitations: string[]; counts: { eligibleFiles: number; analyzedFiles: number; skippedFiles: number } }}
+ * @returns {{ found: boolean; incomplete: boolean; readFailures: number; boundExceeded: number; eligible: number; analyzed: number; limitations: string[]; counts: { eligibleFiles: number; analyzedFiles: number; skippedFiles: number } }}
  */
 export function findCsrfEvidence(repoRoot, files) {
   let eligible = 0;
@@ -337,6 +340,7 @@ export function findCsrfEvidence(repoRoot, files) {
         found: true,
         incomplete: false,
         readFailures,
+        boundExceeded,
         eligible,
         analyzed,
         limitations,
@@ -348,6 +352,7 @@ export function findCsrfEvidence(repoRoot, files) {
     found: false,
     incomplete: readFailures > 0 || boundExceeded > 0,
     readFailures,
+    boundExceeded,
     eligible,
     analyzed,
     limitations,

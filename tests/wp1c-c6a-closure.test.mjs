@@ -383,6 +383,36 @@ test('R04 deps: mixed usable and failed inspection stays partial with findings p
   }
 });
 
+test('R04 final csrf: mixed bounded usable inspection + read failure is partial, never failed', async (t) => {
+  if (typeof process.getuid === 'function' && process.getuid() === 0) {
+    t.skip('root bypasses chmod-based unreadability');
+    return;
+  }
+  const { root, cleanup } = repo((r) => {
+    writeFileSync(join(r, 'package.json'), PKG({ 'express-session': '^1' }));
+    mkdirSync(join(r, 'src'), { recursive: true });
+    // Successfully read but beyond the 200,000-UTF-16-code-unit bound — usable
+    // partial evidence that must prevent `failed` when another file is
+    // unreadable (C6A-R04 final, consistent with cors).
+    writeFileSync(join(r, 'src', 'big.ts'), '// filler\n' + 'x'.repeat(210000) + '\n');
+    writeFileSync(join(r, 'src', 'app.ts'), "import session from 'express-session';\n");
+    chmodSync(join(r, 'src', 'app.ts'), 0o000);
+  });
+  try {
+    const out = record(await csrfProvider.run(/** @type {any} */ ({}), ctxFor(root)));
+    assert.equal(out.status, 'partially-completed', 'bounded inspected file is usable partial evidence');
+    assert.equal(out.findings.length, 0, 'absence finding suppressed under incomplete inspection');
+    assert.equal(out.counts?.eligibleFiles, 2);
+    assert.equal(out.counts?.analyzedFiles, 0, 'bounded files do not count as analyzed');
+    assert.equal(out.counts?.skippedFiles, 2, 'one unreadable + one bound-exceeded');
+    assert.ok(out.limitations.some((l) => /could not be read/.test(l)));
+    assert.ok(out.limitations.some((l) => /UTF-16-code-unit/.test(l)));
+  } finally {
+    chmodSync(join(root, 'src', 'app.ts'), 0o644);
+    cleanup();
+  }
+});
+
 test('R04 clean control: applicable complete inspection with zero findings stays completed', async () => {
   const { root, cleanup } = repo((r) => {
     writeFileSync(join(r, 'package.json'), PKG({ express: '^4' }));
