@@ -3,152 +3,170 @@
 
 // @ts-check
 /**
- * @fileoverview Tests for the PostgreSQL/Supabase row-level-security provider.
+ * @fileoverview Tests for the PostgreSQL/Supabase row-level-security provider
+ * (WP1-C6-B contract): artifact-level dialect classification, schema-qualified
+ * table identity, numeric migration ordering, typed execution records.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { analyzeRls, detectPostgresApp, rlsProvider } from '../src/providers/rls.mjs';
+import { analyzeRls, classifySqlDialect, numericOrderIndex, rlsProvider } from '../src/providers/rls.mjs';
 
-/** @param {string} content @param {string} [name] */
-function file(content, name = '001_init.sql') {
-  return { name, content };
+/** @typedef {import('../src/types.mjs').ProviderResult} ProviderResult */
+/** @typedef {import('../src/types.mjs').Finding} Finding */
+
+/**
+ * @param {string} content
+ * @param {string} [name]
+ * @param {number | null} [order]
+ * @returns {import('../src/providers/rls.mjs').RlsFile}
+ */
+function file(content, name = '001_init.sql', order = 1) {
+  return { name, content, dialect: 'pg', orderIndex: order };
 }
 
 test('analyzeRls flags tables without RLS and clears those with ENABLE', () => {
-  const tables = analyzeRls([
+  const analysis = analyzeRls([
     file(`
 CREATE TABLE clients (id BIGINT PRIMARY KEY);
 ALTER TABLE clients ENABLE ROW LEVEL SECURITY;
 CREATE TABLE orders (id BIGINT PRIMARY KEY);
 `),
   ]);
-  const byName = Object.fromEntries(tables.map((t) => [t.table, t]));
+  const byName = Object.fromEntries(analysis.tables.map((t) => [t.identity, t]));
   assert.equal(byName.clients.rlsOn, true);
   assert.equal(byName.orders.rlsOn, false);
   assert.equal(byName.orders.policies, 0);
   assert.equal(byName.orders.line, 4);
+  assert.equal(analysis.orderingEstablished, true);
 });
 
 test('analyzeRls: last state change wins (DISABLE after ENABLE)', () => {
-  const tables = analyzeRls([
+  const analysis = analyzeRls([
     file(`
 CREATE TABLE clients (id BIGINT PRIMARY KEY);
 ALTER TABLE clients ENABLE ROW LEVEL SECURITY;
 ALTER TABLE clients DISABLE ROW LEVEL SECURITY;
 `),
   ]);
-  assert.equal(tables[0].rlsOn, false);
+  assert.equal(analysis.tables[0].rlsOn, false);
 });
 
 test('analyzeRls: FORCE counts as enabled', () => {
-  const tables = analyzeRls([
+  const analysis = analyzeRls([
     file(`
 CREATE TABLE clients (id BIGINT PRIMARY KEY);
 ALTER TABLE clients FORCE ROW LEVEL SECURITY;
 `),
   ]);
-  assert.equal(tables[0].rlsOn, true);
+  assert.equal(analysis.tables[0].rlsOn, true);
 });
 
-test('analyzeRls: schema-qualified CREATE TABLE and ALTER TABLE', () => {
-  const tables = analyzeRls([
+test('analyzeRls: schema-qualified CREATE TABLE and ALTER TABLE keep qualified identity', () => {
+  const analysis = analyzeRls([
     file(`
 CREATE TABLE public.orders (id BIGINT PRIMARY KEY);
 ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
 CREATE TABLE public.audit (id BIGINT PRIMARY KEY);
 `),
   ]);
-  const byName = Object.fromEntries(tables.map((t) => [t.table, t]));
-  assert.equal(byName.orders.rlsOn, true);
-  assert.equal(byName.audit.rlsOn, false);
+  const byName = Object.fromEntries(analysis.tables.map((t) => [t.identity, t]));
+  assert.equal(byName['public.orders'].rlsOn, true);
+  assert.equal(byName['public.audit'].rlsOn, false);
+  assert.equal(byName['public.orders'].schema, 'public');
 });
 
 test('analyzeRls: counts policies and ignores them without ENABLE', () => {
-  const tables = analyzeRls([
+  const analysis = analyzeRls([
     file(`
 CREATE TABLE posts (id BIGINT PRIMARY KEY);
 CREATE POLICY "tenant read access" ON posts USING (tenant_id = 1);
 CREATE POLICY "admin full access" ON posts USING (role = 'admin');
 `),
   ]);
-  assert.equal(tables[0].rlsOn, false);
-  assert.equal(tables[0].policies, 2);
+  assert.equal(analysis.tables[0].rlsOn, false);
+  assert.equal(analysis.tables[0].policies, 2);
 });
 
 test('analyzeRls: commented-out statements are ignored', () => {
-  const tables = analyzeRls([
+  const analysis = analyzeRls([
     file(`
 CREATE TABLE clients (id BIGINT PRIMARY KEY);
 -- ALTER TABLE clients ENABLE ROW LEVEL SECURITY;
 /* CREATE POLICY x ON clients USING (true); */
 `),
   ]);
-  assert.equal(tables[0].rlsOn, false);
-  assert.equal(tables[0].policies, 0);
+  assert.equal(analysis.tables[0].rlsOn, false);
+  assert.equal(analysis.tables[0].policies, 0);
 });
 
-test('detectPostgresApp: stack markers win', () => {
-  assert.equal(detectPostgresApp({ supabase: true }, []), true);
-  assert.equal(detectPostgresApp({ postgres: true }, []), true);
-});
-
-test('detectPostgresApp: Postgres-only DDL in the migrations', () => {
+test('classifySqlDialect: PostgreSQL-only signals', () => {
   for (const ddl of [
     'CREATE EXTENSION IF NOT EXISTS "uuid-ossp";',
     'CREATE POLICY p ON t USING (true);',
     'ALTER TABLE t ENABLE ROW LEVEL SECURITY;',
     "CREATE TYPE status AS ENUM ('new', 'done');",
-    "SELECT data::jsonb FROM t;",
+    'SELECT data::jsonb FROM t;',
   ]) {
-    assert.equal(detectPostgresApp({}, [file(ddl)]), true, `expected Postgres signal: ${ddl}`);
+    assert.equal(classifySqlDialect(ddl), 'pg', `expected Postgres signal: ${ddl}`);
   }
 });
 
-test('detectPostgresApp: MySQL-only DDL is not Postgres', () => {
-  assert.equal(
-    detectPostgresApp({}, [
-      file(`
-CREATE TABLE clients (
-  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-  name VARCHAR(191) NOT NULL
-) ENGINE=InnoDB;
-`),
-    ]),
-    false,
-  );
-  assert.equal(detectPostgresApp({}, []), false);
+test('classifySqlDialect: ClickHouse/MySQL-only signals and unknown', () => {
+  assert.equal(classifySqlDialect('CREATE TABLE t (x UInt64) ENGINE = MergeTree ORDER BY x;'), 'clickhouse');
+  assert.equal(classifySqlDialect('CREATE TABLE t (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB;'), 'mysql');
+  assert.equal(classifySqlDialect('CREATE TABLE t (id BIGINT PRIMARY KEY);'), 'unknown');
+  // Contradictory signals never fabricate certainty.
+  assert.equal(classifySqlDialect('CREATE TABLE t (id BIGSERIAL PRIMARY KEY) ENGINE = MergeTree ORDER BY id;'), 'unknown');
 });
 
-/** Build a temp repo with one migration and run the provider against it.
- * @param {string} ddl
- * @param {Record<string, boolean>} stack
- * @returns {Promise<import('../src/types.mjs').Finding[]>}
+test('numericOrderIndex: leading digits only, 9 sorts before 10 numerically', () => {
+  assert.equal(numericOrderIndex('0009_foo.sql'), 9);
+  assert.equal(numericOrderIndex('10_bar.sql'), 10);
+  assert.equal(numericOrderIndex('migration.sql'), null);
+  const nine = numericOrderIndex('9_x.sql');
+  const ten = numericOrderIndex('10_x.sql');
+  assert.ok(nine !== null && ten !== null && nine < ten);
+});
+
+/** Build a temp repo with migrations and run the provider against it.
+ * @param {Record<string, string>} files — repo-relative path → content.
+ * @param {Record<string, boolean>} [stack]
+ * @returns {Promise<{ findings: Finding[]; result: ProviderResult | Finding[] }>}
  */
-async function runProvider(ddl, stack) {
+async function runProvider(files, stack = { sql: true }) {
   const dir = mkdtempSync(join(tmpdir(), 'vibe-check-rls-'));
-  writeFileSync(join(dir, '001_init.sql'), ddl, 'utf8');
   try {
-    return /** @type {import('../src/types.mjs').Finding[]} */ (
-      await rlsProvider.run(
-        /** @type {any} */ ({}),
-        /** @type {any} */ ({ repoRoot: dir, targets: [dir], stack, log: () => {} }),
-      )
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = join(dir, rel);
+      mkdirSync(join(abs, '..'), { recursive: true });
+      writeFileSync(abs, content, 'utf8');
+    }
+    const result = await rlsProvider.run(
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({ repoRoot: dir, targets: [dir], stack, log: () => {} }),
     );
+    const findings = Array.isArray(result) ? result : (result.findings ?? []);
+    return { findings, result };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
+/** @param {string} ddl */
+const PG_MARKED = (ddl) => `${ddl}\nCREATE EXTENSION IF NOT EXISTS "uuid-ossp";\n`;
+
 test('rlsProvider: unprotected table in a Supabase app is a critical finding', async () => {
-  const findings = await runProvider(
-    `
+  const { findings } = await runProvider(
+    {
+      '001_init.sql': PG_MARKED(`
 CREATE TABLE clients (id BIGINT PRIMARY KEY);
 ALTER TABLE clients ENABLE ROW LEVEL SECURITY;
 CREATE TABLE orders (id BIGINT PRIMARY KEY);
-`,
+`),
+    },
     { sql: true, supabase: true },
   );
   assert.equal(findings.length, 1);
@@ -163,23 +181,24 @@ CREATE TABLE orders (id BIGINT PRIMARY KEY);
 });
 
 test('rlsProvider: policies without ENABLE is critical even without the client SDK', async () => {
-  const findings = await runProvider(
-    `
+  const { findings } = await runProvider({
+    '001_init.sql': PG_MARKED(`
 CREATE TABLE posts (id BIGINT PRIMARY KEY);
 CREATE POLICY "tenant read access" ON posts USING (true);
-`,
-    { sql: true },
-  );
+`),
+  });
   assert.equal(findings.length, 1);
   assert.equal(findings[0].severity, 'critical');
   assert.match(findings[0].message ?? '', /never runs/);
 });
 
 test('REG-004: missing RLS without a demonstrated path is a hardening signal, not high', async () => {
-  const findings = await runProvider(
-    `
+  const { findings } = await runProvider(
+    {
+      '001_init.sql': PG_MARKED(`
 CREATE TABLE logs (id BIGINT PRIMARY KEY);
-`,
+`),
+    },
     { sql: true, postgres: true },
   );
   assert.equal(findings.length, 1);
@@ -200,10 +219,12 @@ CREATE TABLE logs (id BIGINT PRIMARY KEY);
 });
 
 test('REG-001/014: remediation never invents an ownership column', async () => {
-  const findings = await runProvider(
-    `
+  const { findings } = await runProvider(
+    {
+      '001_init.sql': PG_MARKED(`
 CREATE TABLE logs (id BIGINT PRIMARY KEY);
-`,
+`),
+    },
     { sql: true, postgres: true },
   );
   const [finding] = findings;
@@ -214,17 +235,20 @@ CREATE TABLE logs (id BIGINT PRIMARY KEY);
   assert.doesNotMatch(fix, /tenant_id/, 'no invented tenant column');
 });
 
-test('rlsProvider: a MySQL repo yields no findings', async () => {
-  const findings = await runProvider(
-    `
-CREATE TABLE clients (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB;
-`,
-    { sql: true },
-  );
+test('rlsProvider: a MySQL-only repo is a typed non-applicability', async () => {
+  const { findings, result } = await runProvider({
+    '001_init.sql': 'CREATE TABLE clients (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB;\n',
+  });
   assert.deepEqual(findings, []);
+  const record = /** @type {any} */ (result);
+  assert.equal(record.status, 'not-applicable');
+  assert.match(record.reason ?? '', /no RLS concept/);
 });
 
-test('rlsProvider: no SQL marker yields no findings', async () => {
-  const findings = await runProvider('', { supabase: true });
-  assert.deepEqual(findings, []);
+test('rlsProvider: no SQL marker is a typed non-applicability', async () => {
+  const { result } = await runProvider({}, { supabase: true });
+  const record = /** @type {any} */ (result);
+  assert.equal(record.status, 'not-applicable');
+  assert.equal(record.findings.length, 0);
 });
+

@@ -16,10 +16,10 @@
  *      silent killer: the policies read like protection but Postgres ignores
  *      them, so the table is fully open.
  *
- * Precision first: the check only fires when the repo proves it is a
- * Postgres/Supabase app — a `supabase`/`postgres` stack marker (SDK dependency
- * or `supabase/config.toml`) or Postgres-only DDL in the migrations. MySQL has
- * no RLS concept, so a MySQL-only repo can never trip it.
+ * Precision first: the check only fires on SQL artifacts whose OWN dialect
+ * signals establish PostgreSQL (C6B-R01). A repository-wide PostgreSQL marker
+ * never authorizes RLS conclusions for unrelated or dialect-unknown artifacts;
+ * ClickHouse/MySQL artifacts are excluded with typed disclosure.
  */
 import { readFileSync } from 'node:fs';
 import { relative } from 'node:path';
@@ -57,81 +57,192 @@ const PG_ONLY_RE =
   /\bCREATE\s+EXTENSION\b|\bCREATE\s+TYPE\b|\bALTER\s+TYPE\b|\b(?:BIGSERIAL|SMALLSERIAL|TIMESTAMPTZ|TIMETZ)\b|::(?:jsonb|uuid)\b|\b(?:gen_random_uuid|uuid_generate_v4)\s*\(|\bCREATE\s+POLICY\b|\bROW\s+LEVEL\s+SECURITY\b/i;
 
 /**
- * RLS state of one migrated table.
+ * ClickHouse-only signals (C6B-R01): `ENGINE = …` families that are not valid
+ * PostgreSQL. Conservative bounded set.
+ */
+const CLICKHOUSE_RE =
+  /\bENGINE\s*=\s*(MergeTree|ReplacingMergeTree|SummingMergeTree|AggregatingMergeTree|CollapsingMergeTree|VersionedCollapsingMergeTree|Replicated\w+|Distributed|Memory|Log|TinyLog|StripeLog|Kafka|Buffer|Null|View|MaterializedView|Dictionary)\b/i;
+
+/**
+ * MySQL-only signals (C6B-R01): InnoDB/MyISAM engine clauses, AUTO_INCREMENT
+ * and the MySQL boolean shorthand. None of these are valid PostgreSQL DDL.
+ */
+const MYSQL_RE = /\bENGINE\s*=\s*(InnoDB|MyISAM)\b|\bAUTO_INCREMENT\b|\bTINYINT\s*\(\s*1\s*\)/i;
+
+/** Numeric migration-prefix convention (C6B-R03): leading digits of the filename. */
+const NUMERIC_PREFIX_RE = /^(\d+)(?:\D|$)/;
+
+/**
+ * SQL dialect classification (C6B-R01). A file with contradictory signals is
+ * never assigned a dialect — certainty is not fabricated.
+ * @typedef {'pg' | 'clickhouse' | 'mysql' | 'unknown'} SqlDialect
+ */
+
+/**
+ * Classify one SQL artifact by its OWN dialect signals.
+ * @param {string} content
+ * @returns {SqlDialect}
+ */
+export function classifySqlDialect(content) {
+  const sql = stripComments(content);
+  const pg = PG_ONLY_RE.test(sql);
+  const ch = CLICKHOUSE_RE.test(sql);
+  const my = MYSQL_RE.test(sql);
+  if (pg && (ch || my)) return 'unknown'; // contradictory — never fabricate certainty
+  if (pg) return 'pg';
+  if (ch) return 'clickhouse';
+  if (my) return 'mysql';
+  return 'unknown';
+}
+
+/**
+ * Does a filename carry the supported numeric migration-prefix convention?
+ * @param {string} name — basename.
+ * @returns {number | null} the numeric order index, or null when absent.
+ */
+export function numericOrderIndex(name) {
+  const match = NUMERIC_PREFIX_RE.exec(name);
+  return match ? Number.parseInt(match[1], 10) : null;
+}
+
+/**
+ * One collected SQL artifact (C6B-R01/R04).
+ * @typedef {Object} RlsFile
+ * @property {string} name — repo-relative path.
+ * @property {string | null} content — file text, or null when unreadable.
+ * @property {SqlDialect} dialect — own-dialect classification.
+ * @property {number | null} orderIndex — numeric migration-prefix, or null.
+ */
+
+/**
+ * RLS state of one migrated table (C6B-R02: schema-qualified identity).
  * @typedef {Object} RlsTable
  * @property {string} table — table name (identifier-safe, from the DDL regex).
+ * @property {string | null} schema — qualifying schema, or null.
+ * @property {string} identity — `${schema}.${table}` when qualified, else `table`.
  * @property {string} file — repo-relative path of the migration with its `CREATE TABLE`.
  * @property {number | null} line — 1-based line of that `CREATE TABLE`.
  * @property {boolean} rlsOn — is RLS enabled after the last state change?
  * @property {number} policies — `CREATE POLICY` statements referencing the table.
+ * @property {Set<string>} stateFiles — files where this table was created or altered (ordering evidence).
  */
 
 /**
- * Analyze migration files into per-table RLS state. Statement order matters:
- * `DISABLE` after `ENABLE` wins (last statement wins), matching how migrations
- * apply.
+ * Analysis outcome for a set of PostgreSQL-dialect migration files.
+ * @typedef {Object} RlsAnalysis
+ * @property {RlsTable[]} tables
+ * @property {boolean} orderingEstablished — every file carries a numeric prefix (C6B-R03).
+ * @property {string[]} filesWithoutOrder — repo-relative files lacking the numeric convention.
+ * @property {number} ambiguousRefs — unqualified references that could not be attributed to exactly one table (C6B-R02).
+ */
+
+/**
+ * Resolve a table reference (CREATE/ALTER/POLICY) to a table identity, without
+ * inventing identity (C6B-R02):
+ *  - qualified `schema.table` → the exact qualified identity;
+ *  - unqualified `table` → the single table with that bare name, or ambiguity
+ *    when several same-named tables exist in different schemas.
+ * @param {Map<string, RlsTable>} tables — keyed by identity.
+ * @param {string | null} schema
+ * @param {string} table
+ * @returns {{ table: RlsTable | null; ambiguous: boolean }}
+ */
+function resolveReference(tables, schema, table) {
+  if (schema !== null) {
+    const entry = tables.get(`${unquote(schema)}.${unquote(table)}`);
+    return { table: entry ?? null, ambiguous: false };
+  }
+  const name = unquote(table);
+  const candidates = [...tables.values()].filter((entry) => entry.table === name);
+  if (candidates.length === 1) return { table: candidates[0], ambiguous: false };
+  return { table: null, ambiguous: candidates.length > 1 };
+}
+
+/**
+ * Analyze PostgreSQL-dialect migration files into per-table RLS state.
+ * Statement order WITHIN a file is preserved (last statement wins); file order
+ * is only treated as migration order when the numeric-prefix convention
+ * establishes it (C6B-R03). Callers receive `orderingEstablished` and
+ * `filesWithoutOrder` and must not assert definitive cross-file final states
+ * when it is false.
  *
- * @param {Array<{ name?: string, content: string }>} files — migration files
- *   (applied in the order given).
- * @returns {RlsTable[]}
+ * @param {RlsFile[]} files — PostgreSQL-dialect files only.
+ * @returns {RlsAnalysis}
  */
 export function analyzeRls(files) {
   /** @type {Map<string, RlsTable>} */
   const tables = new Map();
+  /** @type {string[]} */
+  const filesWithoutOrder = [];
+  let orderingEstablished = true;
+  let ambiguousRefs = 0;
 
   for (const file of files) {
+    if (file.orderIndex === null) {
+      orderingEstablished = false;
+      filesWithoutOrder.push(file.name);
+    }
     const sql = stripComments(file.content ?? '');
 
     const createRe = new RegExp(CREATE_TABLE_RE.source, 'gi');
     let match;
     while ((match = createRe.exec(sql))) {
+      // C6B-R02: group 1 is the schema when group 2 (the table) is present;
+      // group 1 alone is the unqualified table name.
+      const qualified = match[2] !== undefined;
+      const schema = qualified ? unquote(match[1] ?? '') : null;
       const table = unquote(match[2] ?? match[1]);
-      if (!tables.has(table)) {
-        tables.set(table, {
+      const identity = qualified ? `${schema}.${table}` : table;
+      if (!tables.has(identity)) {
+        tables.set(identity, {
           table,
-          file: file.name ?? '',
+          schema,
+          identity,
+          file: file.name,
           line: lineAt(sql, match.index),
           rlsOn: false,
           policies: 0,
+          stateFiles: new Set([file.name]),
         });
       }
     }
 
     const alterRe = new RegExp(ALTER_RLS_RE.source, 'gi');
     while ((match = alterRe.exec(sql))) {
+      const qualified = match[2] !== undefined;
+      const schema = qualified ? unquote(match[1] ?? '') : null;
       const table = unquote(match[2] ?? match[1]);
-      const entry = tables.get(table);
+      const resolved = resolveReference(tables, qualified ? schema : null, table);
+      if (resolved.ambiguous) {
+        ambiguousRefs += 1;
+        continue; // never invent an identity
+      }
+      const entry = resolved.table;
       if (!entry) continue; // altered here, created outside the collected files
       const action = (match[3] ?? '').toUpperCase().replace(/\s+/g, ' ');
       if (action === 'DISABLE') entry.rlsOn = false;
       else if (action !== 'NO FORCE') entry.rlsOn = true; // ENABLE or FORCE
+      entry.stateFiles.add(file.name);
     }
 
     const policyRe = new RegExp(CREATE_POLICY_RE.source, 'gi');
     while ((match = policyRe.exec(sql))) {
-      const table = unquote(match[2] ?? match[1]);
-      const entry = tables.get(table);
+      // CREATE_POLICY_RE group 1 is the optional schema (with its dot), group 2
+      // is ALWAYS the table — unlike the CREATE/ALTER shapes.
+      const qualified = match[1] !== undefined;
+      const schema = qualified ? unquote(match[1]) : null;
+      const table = unquote(match[2]);
+      const resolved = resolveReference(tables, qualified ? schema : null, table);
+      if (resolved.ambiguous) {
+        ambiguousRefs += 1;
+        continue;
+      }
+      const entry = resolved.table;
       if (entry) entry.policies += 1;
     }
   }
 
-  return [...tables.values()];
-}
-
-/**
- * Is this repo a Postgres/Supabase app? Stack markers win; otherwise the
- * migrations must contain Postgres-only DDL.
- *
- * @param {Record<string, boolean> | undefined} stack
- * @param {Array<{ name?: string, content: string }>} files
- * @returns {boolean}
- */
-export function detectPostgresApp(stack, files) {
-  if (stack?.supabase || stack?.postgres) return true;
-  for (const file of files) {
-    if (PG_ONLY_RE.test(stripComments(file.content ?? ''))) return true;
-  }
-  return false;
+  return { tables: [...tables.values()], orderingEstablished, filesWithoutOrder, ambiguousRefs };
 }
 
 /** @type {Provider} */
@@ -142,34 +253,178 @@ export const rlsProvider = {
   applicable: () => true,
   async run(_config, ctx) {
     const stack = ctx.stack ?? {};
-    if (!stack.sql) return []; // no SQL migrations — nothing to check.
+    if (!stack.sql) {
+      // C6B-R04: positively established absence of eligible inputs.
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no SQL migrations detected — nothing to check',
+        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+      };
+    }
 
-    const files = collectFiles(ctx, (name) => name.toLowerCase().endsWith('.sql')).map(
-      (file) => ({
-        name: relative(ctx.repoRoot, file).replace(/\\/g, '/'),
-        content: readFileSync(file, 'utf8'),
-      }),
-    );
-    if (files.length === 0) return [];
-    if (!detectPostgresApp(stack, files)) return [];
+    /** @type {RlsFile[]} */
+    const files = [];
+    let unreadable = 0;
+    for (const abs of collectFiles(ctx, (name) => name.toLowerCase().endsWith('.sql'))) {
+      let content = null;
+      try {
+        content = readFileSync(abs, 'utf8');
+      } catch {
+        unreadable += 1;
+      }
+      const name = relative(ctx.repoRoot, abs).replace(/\\/g, '/');
+      files.push({
+        name,
+        content,
+        dialect: content === null ? 'unknown' : classifySqlDialect(content),
+        orderIndex: numericOrderIndex(name.split('/').pop() ?? name),
+      });
+    }
+
+    if (files.length === 0) {
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no SQL files found under the scan targets — nothing to check',
+        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+      };
+    }
+
+    const pgFiles = files.filter((file) => file.dialect === 'pg' && file.content !== null);
+    const nonPg = files.filter((file) => file.dialect === 'clickhouse' || file.dialect === 'mysql');
+    const unknown = files.filter((file) => file.dialect === 'unknown');
+    const counts = {
+      // C6B-R04: file-count fields hold FILES. eligible = all collected SQL
+      // artifacts; analyzed = PostgreSQL-dialect artifacts actually judged;
+      // skipped = everything not judged (unreadable, non-PG, dialect-unknown).
+      eligibleFiles: files.length,
+      analyzedFiles: pgFiles.length,
+      skippedFiles: files.length - pgFiles.length,
+    };
+
+    if (unreadable === files.length && pgFiles.length === 0) {
+      // C6B-R04: applicable inspection attempted but entirely unsuccessful.
+      return {
+        findings: [],
+        status: 'failed',
+        reason: `all ${files.length} SQL file(s) could not be read — no usable evidence`,
+        limitations: [`${unreadable} SQL file(s) could not be read`],
+        counts,
+      };
+    }
+
+    if (pgFiles.length === 0) {
+      if (unknown.length === 0 && nonPg.length > 0) {
+        // C6B-R01: positively established non-applicability — every readable
+        // artifact is ClickHouse/MySQL, which have no RLS concept.
+        const labels = nonPg.map((file) => `${file.name} (${file.dialect})`).join(', ');
+        return {
+          findings: [],
+          status: 'not-applicable',
+          reason: 'no PostgreSQL-dialect SQL artifacts established — ClickHouse/MySQL have no RLS concept',
+          limitations: [`non-PostgreSQL SQL artifact(s) excluded: ${labels}`],
+          counts,
+        };
+      }
+      // C6B-R01: dialect applicability unestablished — never a clean
+      // non-applicability while files remain unclassified.
+      const notes = [];
+      if (unknown.length > 0) notes.push(`${unknown.length} SQL file(s) with unestablished dialect excluded from RLS analysis (${unknown.map((f) => f.name).join(', ')})`);
+      if (nonPg.length > 0) notes.push(`${nonPg.length} non-PostgreSQL SQL file(s) excluded (${nonPg.map((f) => f.name).join(', ')})`);
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'dialect applicability unestablished — no PostgreSQL-dialect artifacts identified and not all artifacts were classified',
+        limitations: notes,
+        counts,
+      };
+    }
+
+    /** @type {string[]} */
+    const limitations = [];
+    for (const file of unknown) {
+      limitations.push(`SQL artifact ${file.name} has unestablished dialect (no PostgreSQL/ClickHouse/MySQL signals${file.content === null ? ' and could not be read' : ''}) — excluded from RLS analysis`);
+    }
+    for (const file of nonPg) {
+      limitations.push(`SQL artifact ${file.name} is ${file.dialect} — excluded from PostgreSQL RLS analysis`);
+    }
+    if (unreadable > 0) {
+      limitations.push(`${unreadable} SQL file(s) could not be read — their tables were not inspected`);
+    }
+
+    // C6B-R03: order files only by the supported numeric-prefix convention;
+    // files without a prefix are kept in collection order and flagged.
+    const ordered = [...pgFiles].sort((a, b) => {
+      if (a.orderIndex !== null && b.orderIndex !== null) return a.orderIndex - b.orderIndex;
+      return a.name.localeCompare(b.name);
+    });
+    const analysis = analyzeRls(ordered);
+    if (!analysis.orderingEstablished) {
+      limitations.push(
+        `migration execution order unestablished for ${analysis.filesWithoutOrder.length} file(s) without numeric naming (${analysis.filesWithoutOrder.join(', ')}) — cross-file RLS state transitions cannot be ordered definitively`,
+      );
+    }
+    if (analysis.ambiguousRefs > 0) {
+      limitations.push(
+        `${analysis.ambiguousRefs} unqualified RLS/policy reference(s) could not be attributed to exactly one table — left unresolved, never merged`,
+      );
+    }
 
     // `supabase` marker = the browser SDK is a dependency, so a direct client
     // path to the database exists — an RLS-less table is then fully reachable.
+    // Attributable evidence (the SDK dependency itself), kept from the
+    // accepted REG-004 severity ladder.
     const clientDirect = stack.supabase === true;
-    return analyzeRls(files)
-      .filter((table) => !table.rlsOn)
+
+    /** @type {string[]} */
+    const uncertain = [];
+    const findings = analysis.tables
+      .filter((table) => {
+        // C6B-R03: where ordering is unestablished and a table's state depends
+        // on multiple files, no definitive final-state assertion is made.
+        if (!analysis.orderingEstablished && table.stateFiles.size > 1) {
+          uncertain.push(table.identity);
+          return false;
+        }
+        return !table.rlsOn;
+      })
       .map((table) => unprotectedTableFinding(table, clientDirect));
+    if (uncertain.length > 0) {
+      limitations.push(
+        `RLS state for ${uncertain.length} table(s) (${uncertain.join(', ')}) is uncertain — state transitions span multiple files whose execution order could not be established; no definitive assertion made`,
+      );
+    }
+
+    if (findings.length > 0) {
+      return limitations.length > 0
+        ? { findings, status: 'partially-completed', reason: 'RLS findings retained; inspection incomplete or partially disclosed', limitations, counts }
+        : { findings, counts };
+    }
+    if (unreadable > 0) {
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'clean PostgreSQL RLS inspection over readable artifacts only — unreadable artifacts disclosed',
+        limitations,
+        counts,
+      };
+    }
+    return { findings: [], limitations: limitations.length > 0 ? limitations : undefined, counts };
   },
 };
 
 /**
  * Build the finding for a table whose RLS is off.
+ * C6B-R05: REG-004 severity ladder and the observation-level assessment are
+ * preserved verbatim — no semantic changes.
  * @param {RlsTable} table
  * @param {boolean} clientDirect — the Supabase JS SDK is in use (browser access).
  * @returns {Finding}
  */
 function unprotectedTableFinding(table, clientDirect) {
   const hasPolicies = table.policies > 0;
+  const displayName = table.schema !== null ? `${table.schema}.${table.table}` : table.table;
   // REG-004 severity ladder:
   //  - inert policies or a browser SDK pointed at the table = the exposure is
   //    DEMONSTRATED (critical).
@@ -180,24 +435,24 @@ function unprotectedTableFinding(table, clientDirect) {
   const policyWord = `${table.policies} \`CREATE POLICY\` statement${table.policies === 1 ? '' : 's'}`;
 
   const title = hasPolicies
-    ? `RLS is never enabled on ${table.table} — ${policyWord} ${table.policies === 1 ? 'is' : 'are'} inert`
-    : `No row-level security on ${table.table}`;
+    ? `RLS is never enabled on ${displayName} — ${policyWord} ${table.policies === 1 ? 'is' : 'are'} inert`
+    : `No row-level security on ${displayName}`;
 
   const message = hasPolicies
-    ? `${policyWord} ${table.policies === 1 ? 'references' : 'reference'} \`${table.table}\`, but \`ALTER TABLE ${table.table} ENABLE ROW LEVEL SECURITY\` never runs — Postgres ignores policies on RLS-disabled tables, so every row is readable and writable.`
+    ? `${policyWord} ${table.policies === 1 ? 'references' : 'reference'} \`${displayName}\`, but \`ALTER TABLE ${displayName} ENABLE ROW LEVEL SECURITY\` never runs — Postgres ignores policies on RLS-disabled tables, so every row is readable and writable.`
     : clientDirect
-      ? `The Supabase JS client is a dependency (browser access to the database), but \`${table.table}\` has row-level security disabled — the client SDK can read and write every row in it.`
-      : `\`${table.table}\` never has row-level security enabled. Whether that matters depends on how the application accesses the table — a server-only query path with an ownership filter can be equivalent protection. Treat this as a defense-in-depth gap: verify the access paths, and enable RLS if the table is tenant-scoped.`;
+      ? `The Supabase JS client is a dependency (browser access to the database), but \`${displayName}\` has row-level security disabled — the client SDK can read and write every row in it.`
+      : `\`${displayName}\` never has row-level security enabled. Whether that matters depends on how the application accesses the table — a server-only query path with an ownership filter can be equivalent protection. Treat this as a defense-in-depth gap: verify the access paths, and enable RLS if the table is tenant-scoped.`;
 
   const fixSummary = hasPolicies
-    ? `Add a migration that runs \`ALTER TABLE ${table.table} ENABLE ROW LEVEL SECURITY;\` so the existing policies take effect.`
+    ? `Add a migration that runs \`ALTER TABLE ${displayName} ENABLE ROW LEVEL SECURITY;\` so the existing policies take effect.`
     // REG-001/REG-014: investigation-first — the engine does not know this
     // table's ownership column (or whether it is tenant-scoped at all), so it
     // must never generate a policy with an invented `tenant_id` column.
-    : `Investigate whether \`${table.table}\` is tenant-scoped (or deliberately global / single-tenant), then add a migration that runs \`ALTER TABLE ${table.table} ENABLE ROW LEVEL SECURITY;\` and a policy on the table's ACTUAL ownership column from this schema — never apply a copy-paste policy with an unverified column name.`;
+    : `Investigate whether \`${displayName}\` is tenant-scoped (or deliberately global / single-tenant), then add a migration that runs \`ALTER TABLE ${displayName} ENABLE ROW LEVEL SECURITY;\` and a policy on the table's ACTUAL ownership column from this schema — never apply a copy-paste policy with an unverified column name.`;
 
   return {
-    id: `rls:${table.file}:${table.table}`,
+    id: `rls:${table.file}:${table.identity}`,
     kind: 'teardown',
     file: table.file,
     line: table.line,
