@@ -105,7 +105,16 @@ export const testsProvider = {
     const targets = ctx.targets.filter((target) => existsSync(target));
     if (targets.length === 0) {
       ctx.log('  no existing targets — nothing to scan');
-      return [];
+      // C6-F05: no existing targets is an ABSENCE of eligible inputs — never an
+      // ordinary clean completion that would be indistinguishable from an
+      // inspected target containing no tests. Typed non-applicability with
+      // honest zero counts preserves that distinction.
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no existing scan targets — nothing to inspect (distinct from an inspected target containing no tests)',
+        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+      };
     }
 
     /** @type {string[]} */

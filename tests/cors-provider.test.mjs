@@ -24,12 +24,11 @@ async function run(files) {
       mkdirSync(join(abs, '..'), { recursive: true });
       writeFileSync(abs, content, 'utf8');
     }
-    return /** @type {import('../src/types.mjs').Finding[]} */ (
-      await corsProvider.run(
-        /** @type {any} */ ({}),
-        /** @type {any} */ ({ repoRoot: dir, targets: [join(dir, 'src')], stack: {}, log: () => {} }),
-      )
+    const result = await corsProvider.run(
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({ repoRoot: dir, targets: [join(dir, 'src')], stack: {}, log: () => {} }),
     );
+    return Array.isArray(result) ? result : (result?.findings ?? []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

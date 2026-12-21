@@ -70,12 +70,11 @@ test('deps provider: skips composer platform requirements', async () => {
     );
     writeFileSync(join(root, 'composer.lock'), '{}');
 
-    const findings = /** @type {import('../src/types.mjs').Finding[]} */ (
-      await depsProvider.run(
-        /** @type {any} */ ({}),
-        /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'composer.json')], log: () => {} }),
-      )
+    const result = await depsProvider.run(
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'composer.json')], log: () => {} }),
     );
+    const findings = Array.isArray(result) ? result : (result?.findings ?? []);
     const floating = findings.filter((f) => f.source.ruleId === 'floating-version');
     // Only pimcore/pimcore (`*`) is flagged; php/ext-json platform + ^6.2 are not.
     assert.equal(floating.length, 1);
@@ -100,12 +99,11 @@ test('deps provider: flags missing lockfile + floating versions', async () => {
       'flask==2.3.0\nflask-cors\nrequests>=2.31\n',
     );
 
-    const findings = /** @type {import('../src/types.mjs').Finding[]} */ (
-      await depsProvider.run(
-        /** @type {any} */ ({}),
-        /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src'), join(root, 'package.json')], log: () => {} }),
-      )
+    const result = await depsProvider.run(
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src'), join(root, 'package.json')], log: () => {} }),
     );
+    const findings = Array.isArray(result) ? result : (result?.findings ?? []);
 
     const ruleIds = findings.map((f) => f.source.ruleId).sort();
     assert.deepEqual(ruleIds, ['floating-version', 'floating-version', 'floating-version', 'no-lockfile']);
@@ -136,12 +134,11 @@ test('deps provider: lockfile in root satisfies workspace manifests', async () =
     writeFileSync(join(root, 'packages', 'a', 'package.json'), JSON.stringify({ name: 'a', dependencies: { lodash: '^4' } }));
     writeFileSync(join(root, 'package-lock.json'), '{}');
 
-    const findings = /** @type {import('../src/types.mjs').Finding[]} */ (
-      await depsProvider.run(
-        /** @type {any} */ ({}),
-        /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'packages')], log: () => {} }),
-      )
+    const result = await depsProvider.run(
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'packages')], log: () => {} }),
     );
+    const findings = Array.isArray(result) ? result : (result?.findings ?? []);
     assert.equal(findings.some((f) => f.source.ruleId === 'no-lockfile'), false);
   } finally {
     rmSync(root, { recursive: true, force: true });

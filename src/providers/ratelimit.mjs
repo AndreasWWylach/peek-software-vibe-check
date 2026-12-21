@@ -68,21 +68,59 @@ export const rateLimitProvider = {
   async run(_config, ctx) {
     const files = collectAll(ctx.repoRoot, ctx.targets);
     if (files.length === 0) {
-      ctx.log('  no existing targets — nothing to scan');
-      return [];
+      ctx.log('  no readable inputs — nothing to scan');
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no readable inputs found — nothing to inspect',
+        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+      };
     }
 
-    const frameworks = detectServerFrameworks(ctx.repoRoot, files);
+    const { frameworks, incomplete: frameworkIncomplete } = detectServerFrameworks(ctx.repoRoot, files);
     if (frameworks.size === 0) {
+      if (frameworkIncomplete) {
+        // C6-F04: framework absence is NOT established while framework
+        // evidence could not be fully read — never a typed non-applicability.
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'web-server framework absence not established — framework evidence could not be fully read',
+          limitations: ['server-framework detection was incomplete: one or more manifests could not be read'],
+          counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
+        };
+      }
       ctx.log('  no server framework detected — skipping');
-      return [];
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no server framework detected — rate-limiting inspection not applicable',
+        counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
+      };
     }
 
     const evidence = findRateLimitEvidence(ctx.repoRoot, files);
-    ctx.log(`  server(s): ${[...frameworks].join(', ')}; rate-limit evidence: ${evidence ? 'yes' : 'no'}`);
+    ctx.log(`  server(s): ${[...frameworks].join(', ')}; rate-limit evidence: ${evidence.found ? 'yes' : 'no'}`);
 
-    if (evidence) return [];
-    return [noRateLimitingFinding(frameworks, ctx)];
+    if (evidence.found) {
+      return {
+        findings: [],
+        limitations: [`rate-limiting evidence detected (${[...frameworks].join(', ')}) — nothing to flag`],
+        counts: evidence.counts,
+      };
+    }
+    if (evidence.incomplete) {
+      // C6-F04: rate-limiting absence is NOT established while some files or
+      // manifests could not be read — suppress the unsupported absence finding.
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'rate-limiting absence not established — incomplete file inspection',
+        limitations: evidence.limitations,
+        counts: evidence.counts,
+      };
+    }
+    return { findings: [noRateLimitingFinding(frameworks, ctx)], counts: evidence.counts };
   },
 };
 
@@ -90,11 +128,12 @@ export const rateLimitProvider = {
  * Detect web-server frameworks from package manifests.
  * @param {string} repoRoot
  * @param {string[]} files — repo-relative paths collected under targets + root.
- * @returns {Set<string>} detected framework/package names.
+ * @returns {{ frameworks: Set<string>; incomplete: boolean }}
  */
 function detectServerFrameworks(repoRoot, files) {
   /** @type {Set<string>} */
   const frameworks = new Set();
+  let incomplete = false;
 
   for (const file of files) {
     const base = file.split(/[\\/]/).pop() ?? '';
@@ -103,6 +142,7 @@ function detectServerFrameworks(repoRoot, files) {
       try {
         data = JSON.parse(readFileSync(join(repoRoot, file), 'utf8'));
       } catch {
+        incomplete = true;
         continue;
       }
       for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
@@ -117,6 +157,7 @@ function detectServerFrameworks(repoRoot, files) {
       try {
         content = readFileSync(join(repoRoot, file), 'utf8');
       } catch {
+        incomplete = true;
         continue;
       }
       for (const line of content.split('\n')) {
@@ -130,6 +171,7 @@ function detectServerFrameworks(repoRoot, files) {
       try {
         content = readFileSync(join(repoRoot, file), 'utf8');
       } catch {
+        incomplete = true;
         continue;
       }
       for (const pkg of PY_SERVER_DEPS) {
@@ -137,83 +179,120 @@ function detectServerFrameworks(repoRoot, files) {
       }
     }
   }
-  return frameworks;
+  return { frameworks, incomplete };
 }
 
 /**
  * Does the repo contain any rate-limiting evidence: a rate-limit dependency,
  * a usage pattern in code, or `limit_req` in committed reverse-proxy config?
+ *
+ * C6-F04: read failures are distinguished from genuine absence — evidence
+ * absence is only established when every eligible input was fully read.
  * @param {string} repoRoot
  * @param {string[]} files
- * @returns {boolean}
+ * @returns {{ found: boolean; incomplete: boolean; limitations: string[]; counts: { eligibleFiles: number; analyzedFiles: number; skippedFiles: number } }}
  */
 function findRateLimitEvidence(repoRoot, files) {
   /** @type {Set<string>} */
   const npmDeps = new Set();
   /** @type {Set<string>} */
   const pyDeps = new Set();
+  let eligible = 0;
+  let analyzed = 0;
+  let skipped = 0;
+  const limitations = [];
+  let manifestFailure = false;
 
   for (const file of files) {
     const base = file.split(/[\\/]/).pop() ?? '';
     const ext = file.slice(file.lastIndexOf('.')).toLowerCase();
 
     if (base === 'package.json') {
-      collectNpmDeps(join(repoRoot, file), npmDeps);
+      if (!collectNpmDeps(join(repoRoot, file), npmDeps)) {
+        manifestFailure = true;
+        limitations.push(`manifest ${file} could not be read — its rate-limiting dependencies were not inspected`);
+      }
       continue;
     }
     if (base === 'requirements.txt' || base === 'pyproject.toml') {
-      collectPyDeps(join(repoRoot, file), pyDeps);
+      if (!collectPyDeps(join(repoRoot, file), pyDeps)) {
+        manifestFailure = true;
+        limitations.push(`manifest ${file} could not be read — its rate-limiting dependencies were not inspected`);
+      }
       continue;
     }
 
+    if (!(CODE_EXTS.has(ext) || CONF_EXTS.has(ext))) continue;
+    eligible += 1;
     let content = '';
     try {
       content = readFileSync(join(repoRoot, file), 'utf8');
     } catch {
+      skipped += 1;
+      limitations.push(`source file ${file} could not be read — its rate-limit evidence was not inspected`);
       continue;
     }
-    if (CODE_EXTS.has(ext) && RATELIMIT_EVIDENCE_RE.test(content)) return true;
-    if (CONF_EXTS.has(ext) && NGINX_LIMIT_RE.test(content)) return true;
+    analyzed += 1;
+    if (CODE_EXTS.has(ext) && RATELIMIT_EVIDENCE_RE.test(content)) {
+      return { found: true, incomplete: false, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped } };
+    }
+    if (CONF_EXTS.has(ext) && NGINX_LIMIT_RE.test(content)) {
+      return { found: true, incomplete: false, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped } };
+    }
   }
 
   for (const dep of npmDeps) {
-    if (NPM_RATELIMIT_DEPS.has(dep) && dep !== '@upstash/redis') return true;
-    if (dep === '@upstash/redis' && npmDeps.has('@upstash/ratelimit')) return true;
+    if (NPM_RATELIMIT_DEPS.has(dep) && dep !== '@upstash/redis') {
+      return { found: true, incomplete: false, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped } };
+    }
+    if (dep === '@upstash/redis' && npmDeps.has('@upstash/ratelimit')) {
+      return { found: true, incomplete: false, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped } };
+    }
   }
   for (const dep of pyDeps) {
-    if (PY_RATELIMIT_DEPS.has(dep)) return true;
+    if (PY_RATELIMIT_DEPS.has(dep)) {
+      return { found: true, incomplete: false, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped } };
+    }
   }
-  return false;
+  return {
+    found: false,
+    incomplete: skipped > 0 || manifestFailure,
+    limitations,
+    counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped },
+  };
 }
 
 /**
  * @param {string} abs
  * @param {Set<string>} out
+ * @returns {boolean} false when the manifest could not be read.
  */
 function collectNpmDeps(abs, out) {
   let data;
   try {
     data = JSON.parse(readFileSync(abs, 'utf8'));
   } catch {
-    return;
+    return false;
   }
   for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
     const deps = /** @type {Record<string, unknown> | undefined} */ (data?.[key]);
     if (!deps || typeof deps !== 'object') continue;
     for (const name of Object.keys(deps)) out.add(name);
   }
+  return true;
 }
 
 /**
  * @param {string} abs
  * @param {Set<string>} out
+ * @returns {boolean} false when the manifest could not be read.
  */
 function collectPyDeps(abs, out) {
   let content = '';
   try {
     content = readFileSync(abs, 'utf8');
   } catch {
-    return;
+    return false;
   }
   if (abs.endsWith('requirements.txt')) {
     for (const line of content.split('\n')) {
@@ -226,6 +305,7 @@ function collectPyDeps(abs, out) {
       if (new RegExp(`(^|\\s)${dep}\\s*(=|>|<)`, 'i').test(content)) out.add(dep);
     }
   }
+  return true;
 }
 
 /**

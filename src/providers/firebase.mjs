@@ -43,11 +43,23 @@ export const firebaseProvider = {
     const cloudFunctions = markers.has('cloudFunctions');
 
     if (!firestore && !storage && !cloudFunctions) {
-      return []; // not a Firebase app — nothing to check.
+      // C6-F04: positively established non-applicability — typed, never an
+      // ordinary clean completion.
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no Firebase markers (firestore/storage/cloudFunctions) detected — nothing to check',
+        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+      };
     }
 
     /** @type {Finding[]} */
     const findings = [];
+    /** @type {string[]} */
+    const limitations = [];
+    let rulesEligible = 0;
+    let rulesRead = 0;
+    let rulesUnreadable = 0;
 
     if (firestore) {
       const rulesFile = rulesFiles.get('firestore.rules') ?? null;
@@ -59,27 +71,47 @@ export const firebaseProvider = {
         // softer signal.
         findings.push(missingRulesFinding('Firestore', clientFirestore ? 'critical' : 'medium', clientFirestore));
       } else {
-        const content = readFileSafely(join(ctx.repoRoot, rulesFile));
-        if (isOpenRules(content)) {
-          findings.push(openRulesFinding(rulesFile, 'critical'));
-        } else if (!requiresAuth(content)) {
-          findings.push(noAuthFinding(rulesFile, 'high'));
-        }
-        // Query side: cross-check client reads against the rule-required scope
-        // (the rule/query mismatch class this engine was built to catch).
-        for (const mismatch of crossCheckQueries(ctx, content)) {
-          findings.push(ruleQueryMismatchFinding(mismatch));
-        }
-        // Write side: client writes to collections the rules deny are dead code
-        // today and a rules-loosening away from client-writable money/inventory.
-        for (const denied of crossCheckWrites(ctx, content)) {
-          findings.push(writeDeniedFinding(denied));
-        }
-        // Fence side: in a multi-product rules file, a block that reads another
-        // product's collections is an advisory (the static half of the
-        // cross-product negative tests the owning repo's harness enforces).
-        for (const fence of findCrossFamilyGets(content)) {
-          findings.push(crossFamilyFinding(fence));
+        rulesEligible += 1;
+        const read = readRulesFile(join(ctx.repoRoot, rulesFile));
+        if (!read.ok) {
+          // C6-F04: an unreadable rules file is NEVER evidence of absent
+          // authentication — judgments depending on rules content (open-rules,
+          // requires-auth, rule/query + write cross-checks) are skipped and
+          // the failed inspection is disclosed.
+          rulesUnreadable += 1;
+          limitations.push('firestore.rules could not be read — open-rules and authentication judgments, and rule/query + write cross-checks, were skipped (unreadable rules content)');
+        } else {
+          rulesRead += 1;
+          const content = read.text;
+          if (isOpenRules(content)) {
+            findings.push(openRulesFinding(rulesFile, 'critical'));
+          } else if (!requiresAuth(content)) {
+            findings.push(noAuthFinding(rulesFile, 'high'));
+          }
+          // Query side: cross-check client reads against the rule-required scope
+          // (the rule/query mismatch class this engine was built to catch).
+          const queryCheck = crossCheckQueries(ctx, content);
+          for (const mismatch of queryCheck.mismatches) {
+            findings.push(ruleQueryMismatchFinding(mismatch));
+          }
+          if (queryCheck.unreadable > 0) {
+            limitations.push(`${queryCheck.unreadable} client source file(s) could not be read during the rule/query cross-check — their queries were not inspected`);
+          }
+          // Write side: client writes to collections the rules deny are dead code
+          // today and a rules-loosening away from client-writable money/inventory.
+          const writeCheck = crossCheckWrites(ctx, content);
+          for (const denied of writeCheck.denied) {
+            findings.push(writeDeniedFinding(denied));
+          }
+          if (writeCheck.unreadable > 0) {
+            limitations.push(`${writeCheck.unreadable} client source file(s) could not be read during the rule/write cross-check — their writes were not inspected`);
+          }
+          // Fence side: in a multi-product rules file, a block that reads another
+          // product's collections is an advisory (the static half of the
+          // cross-product negative tests the owning repo's harness enforces).
+          for (const fence of findCrossFamilyGets(content)) {
+            findings.push(crossFamilyFinding(fence));
+          }
         }
       }
     }
@@ -93,10 +125,17 @@ export const firebaseProvider = {
       } else {
         for (const file of storageFiles) {
           const relPath = /** @type {string} */ (rulesFiles.get(file));
-          const content = readFileSafely(join(ctx.repoRoot, relPath));
-          if (isOpenRules(content)) {
+          rulesEligible += 1;
+          const read = readRulesFile(join(ctx.repoRoot, relPath));
+          if (!read.ok) {
+            rulesUnreadable += 1;
+            limitations.push(`${file} could not be read — open-rules and authentication judgments were skipped (unreadable rules content)`);
+            continue;
+          }
+          rulesRead += 1;
+          if (isOpenRules(read.text)) {
             findings.push(openRulesFinding(file, 'critical'));
-          } else if (!requiresAuth(content)) {
+          } else if (!requiresAuth(read.text)) {
             findings.push(noAuthFinding(file, 'high'));
           }
         }
@@ -109,7 +148,36 @@ export const firebaseProvider = {
       }
     }
 
-    return findings;
+    const counts = { eligibleFiles: rulesEligible, analyzedFiles: rulesRead, skippedFiles: rulesUnreadable };
+
+    if (findings.length > 0) {
+      // Legitimate findings from independently usable evidence are preserved;
+      // read failures are disclosed alongside them.
+      return limitations.length > 0
+        ? { findings, status: 'partially-completed', reason: 'incomplete inspection — rules or client files could not be read (disclosed)', limitations, counts }
+        : { findings, counts };
+    }
+    if (rulesUnreadable > 0 && rulesRead === 0) {
+      // C6-F04: rules inputs exist but none of the unreadable ones yielded
+      // usable evidence — the inspection failed rather than completed clean.
+      return {
+        findings: [],
+        status: 'failed',
+        reason: `rules file(s) exist but could not be read (${rulesUnreadable} of ${rulesEligible}) — no usable rules evidence; auth/open judgments skipped`,
+        limitations,
+        counts,
+      };
+    }
+    if (limitations.length > 0) {
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'incomplete inspection — client source files could not be read (disclosed)',
+        limitations,
+        counts,
+      };
+    }
+    return { findings: [], counts };
   },
 };
 
@@ -242,6 +310,21 @@ function noHandlerAuthFinding(file) {
 }
 
 /**
+ * Read a file's content, distinguishing a successful read (including genuinely
+ * empty content) from a read failure (C6-F04) — an unreadable rules file is
+ * never evidence of absent authentication.
+ * @param {string} file
+ * @returns {{ ok: true; text: string } | { ok: false }}
+ */
+function readRulesFile(file) {
+  try {
+    return { ok: true, text: readFileSync(file, 'utf8') };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
  * Read a file's content, tolerating a missing/unreadable file (returns '').
  * @param {string} file
  * @returns {string}
@@ -286,13 +369,15 @@ function collectClientFiles(dir, repoRoot, out) {
 
 /**
  * Cross-check every client read query against the rule-required scope fields.
+ * C6-F04: client files that cannot be read are counted and disclosed — their
+ * queries are never silently treated as absent.
  * @param {import('../types.mjs').RunContext} ctx
  * @param {string} rulesText
- * @returns {Array<{ file: string, pathKey: string, alternatives: string[][], line: number }>}
+ * @returns {{ mismatches: Array<{ file: string, pathKey: string, alternatives: string[][], line: number }>; unreadable: number }}
  */
 function crossCheckQueries(ctx, rulesText) {
   const scope = parseRulesScope(rulesText);
-  if (scope.size === 0) return [];
+  if (scope.size === 0) return { mismatches: [], unreadable: 0 };
 
   /** @type {Set<string>} */
   const files = new Set();
@@ -300,9 +385,15 @@ function crossCheckQueries(ctx, rulesText) {
 
   /** @type {Array<{ file: string, pathKey: string, alternatives: string[][], line: number }>} */
   const mismatches = [];
+  let unreadable = 0;
   for (const abs of files) {
-    const source = readFileSafely(abs);
-    if (!source) continue;
+    let source = '';
+    try {
+      source = readFileSync(abs, 'utf8');
+    } catch {
+      unreadable += 1;
+      continue;
+    }
     const repoFile = relative(ctx.repoRoot, abs).replace(/^[/\\]+/, '');
     for (const query of scanFirestoreQueries(source)) {
       if (!query.read) continue;
@@ -317,7 +408,7 @@ function crossCheckQueries(ctx, rulesText) {
       }
     }
   }
-  return mismatches;
+  return { mismatches, unreadable };
 }
 
 /**
@@ -326,13 +417,14 @@ function crossCheckQueries(ctx, rulesText) {
  * if false`) can never succeed - or worse, someone loosened the rules to make
  * it succeed. Server-side Admin SDK code (functions/) is exempt: it bypasses
  * rules by design.
+ * C6-F04: client files that cannot be read are counted and disclosed.
  * @param {import('../types.mjs').RunContext} ctx
  * @param {string} rulesText
- * @returns {Array<{ file: string, pathKey: string, line: number }>}
+ * @returns {{ denied: Array<{ file: string, pathKey: string, line: number }>; unreadable: number }}
  */
 function crossCheckWrites(ctx, rulesText) {
   const scope = parseRulesScope(rulesText);
-  if (scope.size === 0) return [];
+  if (scope.size === 0) return { denied: [], unreadable: 0 };
 
   /** @type {Set<string>} */
   const files = new Set();
@@ -340,11 +432,18 @@ function crossCheckWrites(ctx, rulesText) {
 
   /** @type {Array<{ file: string, pathKey: string, line: number }>} */
   const denied = [];
+  let unreadable = 0;
   for (const abs of files) {
     const repoFile = relative(ctx.repoRoot, abs).replace(/^[/\\]+/, '');
     if (isServerFile(repoFile)) continue;
-    const source = readFileSafely(abs);
-    if (!source || /firebase-admin|firebase-functions/.test(source)) continue;
+    let source = '';
+    try {
+      source = readFileSync(abs, 'utf8');
+    } catch {
+      unreadable += 1;
+      continue;
+    }
+    if (/firebase-admin|firebase-functions/.test(source)) continue;
     for (const write of scanFirestoreWrites(source)) {
       if (!write.pathKey || write.pathKey.split('/').every((seg) => seg === '*')) continue;
       const rules = matchScopeRules(scope, write.pathKey);
@@ -354,7 +453,7 @@ function crossCheckWrites(ctx, rulesText) {
       }
     }
   }
-  return denied;
+  return { denied, unreadable };
 }
 
 /**

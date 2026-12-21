@@ -65,34 +65,99 @@ export const corsProvider = {
   async run(_config, ctx) {
     const files = collectAll(ctx.repoRoot, ctx.targets);
     if (files.length === 0) {
-      ctx.log('  no existing targets — nothing to scan');
-      return [];
+      ctx.log('  no readable inputs — nothing to scan');
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no readable inputs found — nothing to inspect',
+        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+      };
     }
 
-    const frameworks = detectServerFrameworks(ctx.repoRoot, files);
+    const { frameworks, incomplete: frameworkIncomplete } = detectServerFrameworks(ctx.repoRoot, files);
     if (frameworks.size === 0) {
+      if (frameworkIncomplete) {
+        // C6-F04: server-framework absence is NOT established while framework
+        // evidence could not be fully read.
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'web-server framework absence not established — framework evidence could not be fully read',
+          limitations: ['server-framework detection was incomplete: one or more manifests could not be read'],
+          counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
+        };
+      }
       ctx.log('  no server framework or hosting config — skipping');
-      return [];
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no server framework or hosting config detected — wildcard-CORS inspection not applicable',
+        counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
+      };
     }
     ctx.log(`  server(s): ${[...frameworks].join(', ')}`);
 
     /** @type {Finding[]} */
     const findings = [];
+    /** @type {string[]} */
+    const limitations = [];
+    let eligible = 0;
+    let analyzed = 0;
+    let skipped = 0;
+    let boundExceeded = 0;
     for (const file of files) {
       if (!isScannable(file)) continue;
+      eligible += 1;
       let content = '';
       try {
         content = readFileSync(join(ctx.repoRoot, file), 'utf8');
       } catch {
+        skipped += 1;
+        limitations.push(`source file ${file} could not be read — its CORS configuration was not inspected`);
         continue;
       }
-      // Bound the scan per file — CORS setup lives near the top.
-      if (!WILDCARD_CORS_RE.test(content.slice(0, 200000))) continue;
-      findings.push(wildcardFinding(file, CREDENTIALS_RE.test(content.slice(0, 200000))));
+      // C6-F04: the per-file inspection bound is 200,000 UTF-16 code units
+      // (`String.prototype.slice` semantics) — NOT bytes. Content beyond the
+      // bound is not inspected and that incompleteness is disclosed.
+      const beyondBound = content.length > CORS_SCAN_BOUND;
+      if (beyondBound) {
+        boundExceeded += 1;
+        limitations.push(`source file ${file} exceeds the ${CORS_SCAN_BOUND.toLocaleString('en-US')}-UTF-16-code-unit inspection bound — CORS evidence beyond the bound is not established`);
+      } else {
+        analyzed += 1;
+      }
+      const inspected = beyondBound ? content.slice(0, CORS_SCAN_BOUND) : content;
+      if (!WILDCARD_CORS_RE.test(inspected)) continue;
+      findings.push(wildcardFinding(file, CREDENTIALS_RE.test(inspected)));
     }
-    return findings;
+
+    const counts = { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped + boundExceeded };
+    if (findings.length > 0) {
+      return limitations.length > 0
+        ? { findings, status: 'partially-completed', reason: 'positive wildcard evidence retained; inspection incomplete (disclosed)', limitations, counts }
+        : { findings, counts };
+    }
+    if (skipped > 0 || boundExceeded > 0) {
+      // No complete coverage may be claimed from bounded or unsuccessful
+      // inspection — the clean result is only established over the inspected
+      // content and is disclosed as such.
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'wildcard-CORS absence not established over the full population — inspection incomplete (disclosed)',
+        limitations,
+        counts,
+      };
+    }
+    return { findings: [], counts };
   },
 };
+
+/**
+ * Per-file CORS inspection bound in UTF-16 code units (`String.prototype.slice`
+ * semantics — NOT a byte limit). C6-F04: exceedance is disclosed.
+ */
+const CORS_SCAN_BOUND = 200000;
 
 /**
  * Should this file be scanned for CORS evidence? Code files only for
@@ -143,11 +208,12 @@ function wildcardFinding(file, withCredentials) {
  * Detect web-server frameworks from package manifests.
  * @param {string} repoRoot
  * @param {string[]} files — repo-relative paths collected under targets + root.
- * @returns {Set<string>} detected framework/package names.
+ * @returns {{ frameworks: Set<string>; incomplete: boolean }} detected framework/package names + read-failure disclosure.
  */
 function detectServerFrameworks(repoRoot, files) {
   /** @type {Set<string>} */
   const frameworks = new Set();
+  let incomplete = false;
 
   for (const file of files) {
     const base = file.split(/[\\/]/).pop() ?? '';
@@ -160,6 +226,7 @@ function detectServerFrameworks(repoRoot, files) {
       try {
         data = JSON.parse(readFileSync(join(repoRoot, file), 'utf8'));
       } catch {
+        incomplete = true;
         continue;
       }
       for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
@@ -174,6 +241,7 @@ function detectServerFrameworks(repoRoot, files) {
       try {
         content = readFileSync(join(repoRoot, file), 'utf8');
       } catch {
+        incomplete = true;
         continue;
       }
       for (const line of content.split('\n')) {
@@ -188,7 +256,7 @@ function detectServerFrameworks(repoRoot, files) {
       frameworks.add('php');
     }
   }
-  return frameworks;
+  return { frameworks, incomplete };
 }
 
 /**

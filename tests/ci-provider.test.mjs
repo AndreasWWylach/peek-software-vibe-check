@@ -24,12 +24,11 @@ async function scan(files) {
       mkdirSync(join(abs, '..'), { recursive: true });
       writeFileSync(abs, content);
     }
-    return /** @type {import('../src/types.mjs').Finding[]} */ (
-      await ciProvider.run(
-        /** @type {any} */ ({}),
-        /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src')], log: () => {} }),
-      )
+    const result = await ciProvider.run(
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({ repoRoot: root, targets: [join(root, 'src')], log: () => {} }),
     );
+    return Array.isArray(result) ? result : (result?.findings ?? []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

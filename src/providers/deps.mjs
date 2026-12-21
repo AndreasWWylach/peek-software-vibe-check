@@ -100,10 +100,26 @@ export const depsProvider = {
       return MANIFEST_LOCKFILES.has(base) || base === REQUIREMENTS;
     });
 
+    if (manifests.length === 0) {
+      ctx.log('  no dependency manifests found');
+      // C6-F04: absence of eligible inputs — typed non-applicability, never an
+      // ordinary clean completion.
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no dependency manifests found — nothing to inspect',
+        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+      };
+    }
+
     /** @type {Finding[]} */
     const findings = [];
+    /** @type {string[]} */
+    const limitations = [];
     let missingLockfiles = 0;
     let floating = 0;
+    let unreadable = 0;
+    let unparseable = 0;
 
     for (const repoFile of manifests) {
       const base = repoFile.split(/[\\/]/).pop() ?? '';
@@ -112,9 +128,14 @@ export const depsProvider = {
       try {
         content = readFileSync(abs, 'utf8');
       } catch {
+        unreadable += 1;
+        limitations.push(`dependency manifest ${repoFile} could not be read — lockfile and floating-version inspection unavailable for it`);
         continue;
       }
 
+      // C6-F04: the conservative missing-lockfile behavior is preserved —
+      // `declaresDependencies` treats an unparseable JSON manifest as
+      // dependency-bearing so the lockfile check is never suppressed.
       if (base !== REQUIREMENTS && declaresDependencies(base, content)) {
         const lockfiles = MANIFEST_LOCKFILES.get(base) ?? [];
         const hasLockfile = lockfiles.some((lock) => existsSync(join(dirname(abs), lock)));
@@ -127,11 +148,45 @@ export const depsProvider = {
         }
       }
 
+      // C6-F04: no floating-version evidence may be fabricated from content
+      // that cannot be parsed — unparseable JSON manifests are disclosed and
+      // their floating-version inspection is skipped (lockfile check above
+      // still ran).
+      if (base === 'package.json' || base === 'composer.json') {
+        let parseable = true;
+        try {
+          JSON.parse(content);
+        } catch {
+          parseable = false;
+        }
+        if (!parseable) {
+          unparseable += 1;
+          limitations.push(`dependency manifest ${repoFile} is unparseable — floating-version inspection unavailable for it (lockfile check preserved conservatively)`);
+          continue;
+        }
+      }
+
       floating += collectFloating(repoFile, base, content, findings);
     }
 
     ctx.log(`  ${manifests.length} manifest(s), ${missingLockfiles} missing lockfile(s), ${floating} floating version(s)`);
-    return findings;
+    const counts = {
+      // C6-F03: the eligible population IS manifest files — file-count fields
+      // hold file counts. Missing-lockfile and floating counts are NOT file
+      // counts and are not represented in the count fields.
+      eligibleFiles: manifests.length,
+      analyzedFiles: manifests.length - unreadable,
+      skippedFiles: unreadable,
+    };
+
+    if (unreadable > 0 || unparseable > 0) {
+      const reason = 'incomplete dependency-manifest inspection — unreadable or unparseable manifests (disclosed)';
+      if (findings.length > 0) {
+        return { findings, status: 'partially-completed', reason, limitations, counts };
+      }
+      return { findings: [], status: 'partially-completed', reason, limitations, counts };
+    }
+    return findings.length > 0 ? { findings, counts } : { findings: [], counts };
   },
 };
 

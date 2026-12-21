@@ -51,31 +51,77 @@ export const ciProvider = {
     const ciFiles = findCiFiles(ctx.repoRoot);
     if (ciFiles.length === 0) {
       ctx.log('  no CI pipeline detected');
-      return [noCiFinding(ctx)];
+      // C6-F04: absence is established under the supported discovery contract
+      // (the fixed CI_LOCATIONS set) — the no-CI finding is preserved.
+      return {
+        findings: [noCiFinding(ctx)],
+        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+      };
     }
 
     ctx.log(`  ${ciFiles.length} CI file(s)`);
     /** @type {string[]} */
     const contents = [];
+    /** @type {string[]} */
+    const unreadable = [];
     for (const file of ciFiles) {
       try {
         contents.push(readFileSync(join(ctx.repoRoot, file), 'utf8'));
       } catch {
-        // unreadable config — skip
+        unreadable.push(file);
       }
     }
     const all = contents.join('\n');
+    const counts = { eligibleFiles: ciFiles.length, analyzedFiles: contents.length, skippedFiles: unreadable.length };
+
+    // C6-F04: an unreadable CI configuration is never evidence that the
+    // pipeline contains no test or coverage command.
+    if (unreadable.length > 0) {
+      const detail = `${unreadable.length} CI configuration file(s) could not be read (${unreadable.join(', ')}) — their test/coverage commands were not inspected`;
+      if (contents.length === 0) {
+        // No usable evidence at all — the inspection failed; no absence
+        // proposition may be derived from unreadable content.
+        ctx.log(`  ${detail}`);
+        return { findings: [], status: 'failed', reason: 'CI configuration could not be read — no usable evidence', limitations: [detail], counts };
+      }
+      const limitations = [detail];
+      if (!TEST_CMD_RE.test(all)) {
+        // Test-command absence is NOT established while some configs are
+        // unreadable — suppress the unsupported absence proposition.
+        ctx.log('  tests may run in unreadable config — absence not established');
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'incomplete CI inspection — test-command absence not established while configuration is unreadable',
+          limitations,
+          counts,
+        };
+      }
+      if (!COVERAGE_RE.test(all)) {
+        ctx.log('  coverage may be configured in unreadable config — absence not established');
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'incomplete CI inspection — coverage absence not established while configuration is unreadable',
+          limitations,
+          counts,
+        };
+      }
+      // Readable configs establish tests + coverage; unreadable ones disclosed.
+      ctx.log(`  tests + coverage detected in readable config — ${detail}`);
+      return { findings: [], limitations, counts };
+    }
 
     if (!TEST_CMD_RE.test(all)) {
       ctx.log('  pipeline runs no test command');
-      return [noTestsFinding(ciFiles[0])];
+      return { findings: [noTestsFinding(ciFiles[0])], counts };
     }
     if (!COVERAGE_RE.test(all)) {
       ctx.log('  tests run without a coverage reference');
-      return [noCoverageFinding(ciFiles[0])];
+      return { findings: [noCoverageFinding(ciFiles[0])], counts };
     }
     ctx.log('  tests + coverage detected — nothing to flag');
-    return [];
+    return { findings: [], counts };
   },
 };
 

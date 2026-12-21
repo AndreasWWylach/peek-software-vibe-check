@@ -84,6 +84,18 @@ const CSRF_EVIDENCE_RE =
 /** PHP cookie sessions start here — a strong cookie-auth signal. */
 const PHP_SESSION_RE = /\bsession_start\s*\(/;
 
+/**
+ * PHP session-scan bound in UTF-16 code units (`String.prototype.slice`
+ * semantics — NOT a byte limit). C6-F04: exceedance is disclosed.
+ */
+const PHP_SESSION_BOUND = 40000;
+
+/**
+ * Per-file CSRF-evidence scan bound in UTF-16 code units (`String.prototype.slice`
+ * semantics — NOT a byte limit). C6-F04: exceedance is disclosed.
+ */
+const CSRF_EVIDENCE_BOUND = 200000;
+
 /** @type {Provider} */
 export const csrfProvider = {
   id: 'csrf',
@@ -93,25 +105,71 @@ export const csrfProvider = {
   async run(_config, ctx) {
     const files = collectAll(ctx.repoRoot, ctx.targets);
     if (files.length === 0) {
-      ctx.log('  no existing targets — nothing to scan');
-      return [];
+      ctx.log('  no readable inputs — nothing to scan');
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no readable inputs found — nothing to inspect',
+        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+      };
     }
 
     const auth = detectCookieAuth(ctx.repoRoot, files);
     if (auth.kind === 'none') {
+      if (auth.incomplete) {
+        // C6-F04: cookie-auth absence is NOT established while auth evidence
+        // could not be fully read or lies beyond an inspection bound — never
+        // a typed non-applicability.
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'cookie-based-authentication absence not established — auth evidence inspection incomplete',
+          limitations: auth.limitations,
+          counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
+        };
+      }
       ctx.log('  no cookie-based auth detected — CSRF not applicable');
-      return [];
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no cookie-based authentication detected — CSRF not applicable',
+        counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
+      };
     }
     if (auth.kind === 'builtin-protected') {
       ctx.log(`  CSRF built in (${auth.label}) — nothing to flag`);
-      return [];
+      // Positively established protection — a clean applicable inspection.
+      return {
+        findings: [],
+        limitations: [`CSRF protection built in (${auth.label}) — nothing to flag`],
+        counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
+      };
     }
 
-    const protectedEvidence = findCsrfEvidence(ctx.repoRoot, files);
-    ctx.log(`  cookie auth: ${auth.label}; CSRF evidence: ${protectedEvidence ? 'yes' : 'no'}`);
+    const evidence = findCsrfEvidence(ctx.repoRoot, files);
+    ctx.log(`  cookie auth: ${auth.label}; CSRF evidence: ${evidence.found ? 'yes' : 'no'}`);
 
-    if (protectedEvidence) return [];
-    return [noCsrfFinding(auth, ctx)];
+    if (evidence.found) {
+      // Positively observed protection evidence — preserved.
+      return {
+        findings: [],
+        limitations: [`cookie auth (${auth.label}); CSRF protection evidence detected — nothing to flag`],
+        counts: evidence.counts,
+      };
+    }
+    if (evidence.incomplete) {
+      // C6-F04: protection-absence is NOT established while some files could
+      // not be read or exceed the inspection bound — suppress the unsupported
+      // absence finding and disclose.
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'CSRF-protection absence not established — incomplete file inspection',
+        limitations: evidence.limitations,
+        counts: evidence.counts,
+      };
+    }
+    return { findings: [noCsrfFinding(auth, ctx)], counts: evidence.counts };
   },
 };
 
@@ -121,9 +179,11 @@ export const csrfProvider = {
  * explicitly disabled), so it is folded into the `protected` bucket by the
  * caller — here it is reported as `builtin-protected`.
  *
+ * C6-F04: unreadable manifests and PHP files beyond the session-scan bound
+ * make the ABSENCE conclusion incomplete — never established.
  * @param {string} repoRoot
  * @param {string[]} files — repo-relative paths.
- * @returns {{ kind: 'none' } | { kind: 'cookie-auth'; label: string } | { kind: 'builtin-protected'; label: string }}
+ * @returns {{ kind: 'none' | 'cookie-auth' | 'builtin-protected'; label: string; incomplete: boolean; limitations: string[] }}
  */
 export function detectCookieAuth(repoRoot, files) {
   /** @type {Set<string>} */
@@ -132,29 +192,54 @@ export function detectCookieAuth(repoRoot, files) {
   const builtin = new Set();
   /** @type {boolean} */
   let phpSession = false;
+  let incomplete = false;
+  /** @type {string[]} */
+  const limitations = [];
 
   for (const file of files) {
     const base = file.split(/[\\/]/).pop() ?? '';
     if (base === 'package.json') {
-      const deps = readJsonDeps(join(repoRoot, file));
+      const { deps, ok } = readJsonDeps(join(repoRoot, file));
+      if (!ok) {
+        incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its cookie-auth/CSRF dependencies were not inspected`);
+        continue;
+      }
       for (const name of Object.keys(deps)) {
         if (NPM_COOKIE_AUTH.has(name)) cookieAuth.add(name);
         if (NPM_CSRF_DEPS.has(name)) builtin.add(name);
       }
     } else if (base === 'requirements.txt') {
-      for (const pkg of readRequirements(join(repoRoot, file))) {
+      const { pkgs, ok } = readRequirements(join(repoRoot, file));
+      if (!ok) {
+        incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its cookie-auth/CSRF dependencies were not inspected`);
+        continue;
+      }
+      for (const pkg of pkgs) {
         if (PY_COOKIE_AUTH.has(pkg)) cookieAuth.add(pkg);
         if (PY_CSRF_DEPS.has(pkg)) builtin.add(pkg);
       }
     } else if (base === 'composer.json') {
-      const deps = readJsonDeps(join(repoRoot, file));
+      const { deps, ok } = readJsonDeps(join(repoRoot, file));
+      if (!ok) {
+        incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its CSRF dependencies were not inspected`);
+        continue;
+      }
       for (const name of Object.keys(deps)) {
         if (COMPOSER_CSRF_BUILTIN.has(name)) builtin.add(name);
       }
     } else if (base === 'composer.lock') {
       // Transitive packages live only in the lockfile — Pimcore's
       // symfony/security-csrf is a classic case.
-      for (const name of readComposerLockNames(join(repoRoot, file))) {
+      const { names, ok } = readComposerLockNames(join(repoRoot, file));
+      if (!ok) {
+        incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its CSRF dependencies were not inspected`);
+        continue;
+      }
+      for (const name of names) {
         if (COMPOSER_CSRF_BUILTIN.has(name)) builtin.add(name);
       }
     } else if (base.endsWith('.php') && !phpSession) {
@@ -162,50 +247,91 @@ export function detectCookieAuth(repoRoot, files) {
       try {
         content = readFileSync(join(repoRoot, file), 'utf8');
       } catch {
+        incomplete = true;
+        limitations.push(`source file ${file} could not be read — its PHP session bootstrap was not inspected`);
         continue;
       }
-      // Bound the scan: only the session bootstrap matters.
-      if (PHP_SESSION_RE.test(content.slice(0, 40000))) phpSession = true;
+      // Bound the scan: only the session bootstrap matters. C6-F04: content
+      // beyond PHP_SESSION_BOUND UTF-16 code units is not inspected.
+      if (PHP_SESSION_RE.test(content.slice(0, PHP_SESSION_BOUND))) {
+        phpSession = true;
+      } else if (content.length > PHP_SESSION_BOUND) {
+        incomplete = true;
+        limitations.push(`source file ${file} exceeds the ${PHP_SESSION_BOUND.toLocaleString('en-US')}-UTF-16-code-unit session-scan bound — session evidence beyond the bound is not established`);
+      }
     }
   }
 
   if (builtin.size > 0) {
-    return { kind: 'builtin-protected', label: [...builtin].join(', ') };
+    return { kind: 'builtin-protected', label: [...builtin].join(', '), incomplete, limitations };
   }
   if (phpSession) {
-    return { kind: 'cookie-auth', label: 'PHP session_start' };
+    return { kind: 'cookie-auth', label: 'PHP session_start', incomplete, limitations };
   }
   if (cookieAuth.size > 0) {
-    return { kind: 'cookie-auth', label: [...cookieAuth].join(', ') };
+    return { kind: 'cookie-auth', label: [...cookieAuth].join(', '), incomplete, limitations };
   }
-  return { kind: 'none' };
+  return { kind: 'none', label: '', incomplete, limitations };
 }
 
 /**
  * Does any source file contain CSRF-protection evidence?
+ *
+ * C6-F04: read failures and inspection-bound exceedance make the ABSENCE
+ * conclusion incomplete; positive evidence found within the inspected content
+ * is preserved.
  * @param {string} repoRoot
  * @param {string[]} files
- * @returns {boolean}
+ * @returns {{ found: boolean; incomplete: boolean; limitations: string[]; counts: { eligibleFiles: number; analyzedFiles: number; skippedFiles: number } }}
  */
 export function findCsrfEvidence(repoRoot, files) {
+  let eligible = 0;
+  let analyzed = 0;
+  let skipped = 0;
+  const limitations = [];
   for (const file of files) {
     const dot = file.lastIndexOf('.');
     if (dot === -1 || !CODE_EXTS.has(file.slice(dot).toLowerCase())) continue;
+    eligible += 1;
     let content = '';
     try {
       content = readFileSync(join(repoRoot, file), 'utf8');
     } catch {
+      skipped += 1;
+      limitations.push(`source file ${file} could not be read — its CSRF-protection evidence was not inspected`);
       continue;
     }
     // Bound the scan per file — evidence shows up in middleware/session setup.
-    if (CSRF_EVIDENCE_RE.test(content.slice(0, 200000))) return true;
+    // C6-F04: the bound is UTF-16 code units (`String.prototype.slice`
+    // semantics), NOT bytes; exceedance is disclosed.
+    const beyondBound = content.length > CSRF_EVIDENCE_BOUND;
+    if (beyondBound) {
+      skipped += 1;
+      limitations.push(`source file ${file} exceeds the ${CSRF_EVIDENCE_BOUND.toLocaleString('en-US')}-UTF-16-code-unit inspection bound — CSRF evidence beyond the bound is not established`);
+    } else {
+      analyzed += 1;
+    }
+    const inspected = beyondBound ? content.slice(0, CSRF_EVIDENCE_BOUND) : content;
+    if (CSRF_EVIDENCE_RE.test(inspected)) {
+      return {
+        found: true,
+        incomplete: false,
+        limitations,
+        counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped },
+      };
+    }
   }
-  return false;
+  return {
+    found: false,
+    incomplete: skipped > 0,
+    limitations,
+    counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped },
+  };
 }
 
 /**
  * The "no CSRF protection" advisory.
- * @param {{ kind: 'cookie-auth'; label: string }} auth
+ * @param {{ kind: 'none' | 'cookie-auth' | 'builtin-protected'; label: string; incomplete: boolean; limitations: string[] }} auth
  * @param {RunContext} ctx
  * @returns {Finding}
  */
@@ -233,7 +359,7 @@ function noCsrfFinding(auth, ctx) {
 /**
  * Package names declared in a composer.lock (`packages` + `packages-dev`).
  * @param {string} file
- * @returns {Set<string>}
+ * @returns {{ names: Set<string>; ok: boolean }}
  */
 function readComposerLockNames(file) {
   /** @type {Set<string>} */
@@ -242,7 +368,7 @@ function readComposerLockNames(file) {
   try {
     data = JSON.parse(readFileSync(file, 'utf8'));
   } catch {
-    return names;
+    return { names, ok: false };
   }
   for (const key of ['packages', 'packages-dev']) {
     const list = /** @type {Array<Record<string, unknown>> | undefined} */ (data?.[key]);
@@ -251,20 +377,20 @@ function readComposerLockNames(file) {
       if (typeof item?.name === 'string') names.add(item.name);
     }
   }
-  return names;
+  return { names, ok: true };
 }
 
 /**
  * The dependency maps of a JSON manifest (all dep sections merged).
  * @param {string} file
- * @returns {Record<string, unknown>}
+ * @returns {{ deps: Record<string, unknown>; ok: boolean }}
  */
 function readJsonDeps(file) {
   let data;
   try {
     data = JSON.parse(readFileSync(file, 'utf8'));
   } catch {
-    return {};
+    return { deps: {}, ok: false };
   }
   /** @type {Record<string, unknown>} */
   const merged = {};
@@ -272,13 +398,13 @@ function readJsonDeps(file) {
     const deps = /** @type {Record<string, unknown> | undefined} */ (data?.[key]);
     if (deps && typeof deps === 'object') Object.assign(merged, deps);
   }
-  return merged;
+  return { deps: merged, ok: true };
 }
 
 /**
  * Package names declared in a requirements.txt.
  * @param {string} file
- * @returns {Set<string>}
+ * @returns {{ pkgs: Set<string>; ok: boolean }}
  */
 function readRequirements(file) {
   /** @type {Set<string>} */
@@ -287,14 +413,14 @@ function readRequirements(file) {
   try {
     content = readFileSync(file, 'utf8');
   } catch {
-    return packages;
+    return { pkgs: packages, ok: false };
   }
   for (const line of content.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('-')) continue;
     packages.add(trimmed.split(/[<>=~!*[\s#]/)[0].trim().toLowerCase());
   }
-  return packages;
+  return { pkgs: packages, ok: true };
 }
 
 /**
