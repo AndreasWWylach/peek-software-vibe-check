@@ -45,15 +45,15 @@ export const headersProvider = {
     const files = collectAll(ctx.repoRoot, ctx.targets);
     if (files.length === 0) {
       ctx.log('  no readable inputs — nothing to scan');
+      // C6A-R03: no inspection population was measured — counts stay unknown.
       return {
         findings: [],
         status: 'not-applicable',
         reason: 'no readable inputs found — nothing to inspect',
-        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
       };
     }
 
-    const { frameworks, incomplete: frameworkIncomplete } = detectServerFrameworks(ctx.repoRoot, files);
+    const { frameworks, incomplete: frameworkIncomplete, limitations: frameworkLimitations } = detectServerFrameworks(ctx.repoRoot, files);
     if (frameworks.size === 0) {
       if (frameworkIncomplete) {
         // C6-F04: framework absence is NOT established while framework
@@ -62,8 +62,7 @@ export const headersProvider = {
           findings: [],
           status: 'partially-completed',
           reason: 'web-server framework absence not established — framework evidence could not be fully read',
-          limitations: ['server-framework detection was incomplete: one or more manifests could not be read'],
-          counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
+          limitations: frameworkLimitations,
         };
       }
       ctx.log('  no server framework detected — skipping');
@@ -71,18 +70,35 @@ export const headersProvider = {
         findings: [],
         status: 'not-applicable',
         reason: 'no server framework detected — security-headers inspection not applicable',
-        counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
       };
     }
 
     const evidence = findHeaderEvidence(ctx.repoRoot, files);
     ctx.log(`  server(s): ${[...frameworks].join(', ')}; header evidence: ${evidence.found ? 'yes' : 'no'}`);
 
+    // C6A-R01: manifest inspection failures observed during framework
+    // detection remain disclosed after applicability is established.
+    const merged = [...frameworkLimitations, ...evidence.limitations];
+
     if (evidence.found) {
-      // Positively observed evidence — a clean applicable inspection.
+      // C6A-R02: positively observed evidence and observed inspection failures
+      // are independent facts — failures observed before the legitimate early
+      // termination remain visible and keep the status partial. Counts are
+      // omitted (early termination visited only a prefix of the population —
+      // C6A-R03).
+      const positives = [`security-header evidence detected (${[...frameworks].join(', ')}) — nothing to flag`];
+      return merged.length > 0
+        ? { findings: [], status: 'partially-completed', reason: 'positive security-header evidence retained; inspection incomplete (disclosed)', limitations: [...positives, ...merged] }
+        : { findings: [], limitations: positives };
+    }
+    if (evidence.eligible > 0 && evidence.analyzed === 0 && evidence.readFailures > 0) {
+      // C6A-R04: a population consisting entirely of failed source reads is
+      // not usable evidence inspection — never a partial completion.
       return {
         findings: [],
-        limitations: [`security-header evidence detected (${[...frameworks].join(', ')}) — nothing to flag`],
+        status: 'failed',
+        reason: `all ${evidence.eligible} eligible source file(s) could not be read — no usable security-header evidence inspection`,
+        limitations: merged,
         counts: evidence.counts,
       };
     }
@@ -92,12 +108,23 @@ export const headersProvider = {
       return {
         findings: [],
         status: 'partially-completed',
-        reason: 'security-header absence not established — incomplete file inspection',
-        limitations: evidence.limitations,
+        reason: 'security-header absence not established — incomplete inspection',
+        limitations: merged,
         counts: evidence.counts,
       };
     }
-    return { findings: [noHeadersFinding(frameworks, ctx)], counts: evidence.counts };
+    // C6A-R01/R02: the absence finding is supported by the complete code scan;
+    // a framework-DETECTION failure (applicability already established) keeps
+    // the finding but is disclosed and keeps the status partial.
+    return frameworkIncomplete
+      ? {
+          findings: [noHeadersFinding(frameworks, ctx)],
+          status: 'partially-completed',
+          reason: 'security-header absence finding retained; framework evidence inspection incomplete (disclosed)',
+          limitations: merged,
+          counts: evidence.counts,
+        }
+      : { findings: [noHeadersFinding(frameworks, ctx)], counts: evidence.counts };
   },
 };
 
@@ -105,12 +132,14 @@ export const headersProvider = {
  * Detect web-server frameworks from package manifests.
  * @param {string} repoRoot
  * @param {string[]} files — repo-relative paths collected under targets + root.
- * @returns {{ frameworks: Set<string>; incomplete: boolean }}
+ * @returns {{ frameworks: Set<string>; incomplete: boolean; limitations: string[] }}
  */
 function detectServerFrameworks(repoRoot, files) {
   /** @type {Set<string>} */
   const frameworks = new Set();
   let incomplete = false;
+  /** @type {string[]} */
+  const limitations = [];
 
   for (const file of files) {
     const base = file.split(/[\\/]/).pop() ?? '';
@@ -120,6 +149,7 @@ function detectServerFrameworks(repoRoot, files) {
         data = JSON.parse(readFileSync(join(repoRoot, file), 'utf8'));
       } catch {
         incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
         continue;
       }
       for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
@@ -135,6 +165,7 @@ function detectServerFrameworks(repoRoot, files) {
         content = readFileSync(join(repoRoot, file), 'utf8');
       } catch {
         incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
         continue;
       }
       for (const line of content.split('\n')) {
@@ -149,6 +180,7 @@ function detectServerFrameworks(repoRoot, files) {
         content = readFileSync(join(repoRoot, file), 'utf8');
       } catch {
         incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
         continue;
       }
       for (const pkg of PY_SERVER_DEPS) {
@@ -156,7 +188,7 @@ function detectServerFrameworks(repoRoot, files) {
       }
     }
   }
-  return { frameworks, incomplete };
+  return { frameworks, incomplete, limitations };
 }
 
 /**
@@ -166,12 +198,12 @@ function detectServerFrameworks(repoRoot, files) {
  * absence is only established when every eligible file was fully read.
  * @param {string} repoRoot
  * @param {string[]} files
- * @returns {{ found: boolean; incomplete: boolean; limitations: string[]; counts: { eligibleFiles: number; analyzedFiles: number; skippedFiles: number } }}
+ * @returns {{ found: boolean; incomplete: boolean; readFailures: number; eligible: number; analyzed: number; limitations: string[]; counts: { eligibleFiles: number; analyzedFiles: number; skippedFiles: number } }}
  */
 function findHeaderEvidence(repoRoot, files) {
   let eligible = 0;
   let analyzed = 0;
-  let skipped = 0;
+  let readFailures = 0;
   const limitations = [];
   let found = false;
   for (const file of files) {
@@ -182,7 +214,7 @@ function findHeaderEvidence(repoRoot, files) {
     try {
       content = readFileSync(join(repoRoot, file), 'utf8');
     } catch {
-      skipped += 1;
+      readFailures += 1;
       limitations.push(`source file ${file} could not be read — its security-header evidence was not inspected`);
       continue;
     }
@@ -194,9 +226,12 @@ function findHeaderEvidence(repoRoot, files) {
   }
   return {
     found,
-    incomplete: skipped > 0 && !found,
+    incomplete: readFailures > 0 && !found,
+    readFailures,
+    eligible,
+    analyzed,
     limitations,
-    counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped },
+    counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures },
   };
 }
 

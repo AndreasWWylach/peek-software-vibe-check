@@ -161,7 +161,7 @@ export const depsProvider = {
         }
         if (!parseable) {
           unparseable += 1;
-          limitations.push(`dependency manifest ${repoFile} is unparseable — floating-version inspection unavailable for it (lockfile check preserved conservatively)`);
+          limitations.push(`dependency manifest ${repoFile} is unparseable — floating-version inspection unavailable for it (lockfile check preserved conservatively); excluded from the analyzed-file count`);
           continue;
         }
       }
@@ -174,11 +174,26 @@ export const depsProvider = {
       // C6-F03: the eligible population IS manifest files — file-count fields
       // hold file counts. Missing-lockfile and floating counts are NOT file
       // counts and are not represented in the count fields.
+      // C6A-R03: `analyzedFiles` counts manifests whose full inspection
+      // (lockfile + floating-version) was possible — unparseable manifests are
+      // read but not semantically inspected, so they are counted as skipped
+      // and their narrower handling is disclosed.
       eligibleFiles: manifests.length,
-      analyzedFiles: manifests.length - unreadable,
-      skippedFiles: unreadable,
+      analyzedFiles: manifests.length - unreadable - unparseable,
+      skippedFiles: unreadable + unparseable,
     };
 
+    if (unreadable === manifests.length && findings.length === 0) {
+      // C6A-R04: an applicable inspection attempted but entirely unsuccessful,
+      // with no usable evidence, is failed — never a partial completion.
+      return {
+        findings: [],
+        status: 'failed',
+        reason: `all ${manifests.length} dependency manifest(s) could not be read — no usable evidence`,
+        limitations,
+        counts,
+      };
+    }
     if (unreadable > 0 || unparseable > 0) {
       const reason = 'incomplete dependency-manifest inspection — unreadable or unparseable manifests (disclosed)';
       if (findings.length > 0) {

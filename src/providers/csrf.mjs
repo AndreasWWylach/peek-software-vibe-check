@@ -106,11 +106,11 @@ export const csrfProvider = {
     const files = collectAll(ctx.repoRoot, ctx.targets);
     if (files.length === 0) {
       ctx.log('  no readable inputs — nothing to scan');
+      // C6A-R03: no inspection population was measured — counts stay unknown.
       return {
         findings: [],
         status: 'not-applicable',
         reason: 'no readable inputs found — nothing to inspect',
-        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
       };
     }
 
@@ -125,7 +125,6 @@ export const csrfProvider = {
           status: 'partially-completed',
           reason: 'cookie-based-authentication absence not established — auth evidence inspection incomplete',
           limitations: auth.limitations,
-          counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
         };
       }
       ctx.log('  no cookie-based auth detected — CSRF not applicable');
@@ -133,39 +132,59 @@ export const csrfProvider = {
         findings: [],
         status: 'not-applicable',
         reason: 'no cookie-based authentication detected — CSRF not applicable',
-        counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
       };
     }
     if (auth.kind === 'builtin-protected') {
       ctx.log(`  CSRF built in (${auth.label}) — nothing to flag`);
-      // Positively established protection — a clean applicable inspection.
-      return {
-        findings: [],
-        limitations: [`CSRF protection built in (${auth.label}) — nothing to flag`],
-        counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
-      };
+      // C6A-R02: built-in protection never erases previously observed auth
+      // inspection failures — they remain disclosed and keep the status
+      // partial. (No evidence-scan phase runs here, so no counts are measured.)
+      return auth.incomplete
+        ? {
+            findings: [],
+            status: 'partially-completed',
+            reason: 'built-in CSRF protection retained; authentication evidence inspection incomplete (disclosed)',
+            limitations: [`CSRF protection built in (${auth.label}) — nothing to flag`, ...auth.limitations],
+          }
+        : { findings: [], limitations: [`CSRF protection built in (${auth.label}) — nothing to flag`] };
     }
 
     const evidence = findCsrfEvidence(ctx.repoRoot, files);
     ctx.log(`  cookie auth: ${auth.label}; CSRF evidence: ${evidence.found ? 'yes' : 'no'}`);
 
+    // C6A-R02: auth-phase and evidence-phase failures are both retained —
+    // positive evidence never erases an observed failure.
+    const merged = [...auth.limitations, ...evidence.limitations];
+
     if (evidence.found) {
-      // Positively observed protection evidence — preserved.
+      // Positive protection evidence preserved; early termination means only
+      // a prefix of the evidence population was visited — counts omitted
+      // (C6A-R03). Failures observed in either phase are never erased (C6A-R02).
+      const positives = [`cookie auth (${auth.label}); CSRF protection evidence detected — nothing to flag`];
+      return merged.length > 0 || auth.incomplete
+        ? { findings: [], status: 'partially-completed', reason: 'positive CSRF-protection evidence retained; inspection incomplete (disclosed)', limitations: [...positives, ...merged] }
+        : { findings: [], limitations: positives };
+    }
+    if (evidence.eligible > 0 && evidence.analyzed === 0 && evidence.readFailures > 0) {
+      // C6A-R04: a population consisting entirely of failed source reads is
+      // not usable evidence inspection — never a partial completion.
       return {
         findings: [],
-        limitations: [`cookie auth (${auth.label}); CSRF protection evidence detected — nothing to flag`],
+        status: 'failed',
+        reason: `all ${evidence.eligible} eligible source file(s) could not be read — no usable CSRF-protection evidence inspection`,
+        limitations: merged,
         counts: evidence.counts,
       };
     }
-    if (evidence.incomplete) {
+    if (evidence.incomplete || auth.incomplete) {
       // C6-F04: protection-absence is NOT established while some files could
       // not be read or exceed the inspection bound — suppress the unsupported
       // absence finding and disclose.
       return {
         findings: [],
         status: 'partially-completed',
-        reason: 'CSRF-protection absence not established — incomplete file inspection',
-        limitations: evidence.limitations,
+        reason: 'CSRF-protection absence not established — incomplete inspection',
+        limitations: merged,
         counts: evidence.counts,
       };
     }
@@ -282,12 +301,13 @@ export function detectCookieAuth(repoRoot, files) {
  * is preserved.
  * @param {string} repoRoot
  * @param {string[]} files
- * @returns {{ found: boolean; incomplete: boolean; limitations: string[]; counts: { eligibleFiles: number; analyzedFiles: number; skippedFiles: number } }}
+ * @returns {{ found: boolean; incomplete: boolean; readFailures: number; eligible: number; analyzed: number; limitations: string[]; counts: { eligibleFiles: number; analyzedFiles: number; skippedFiles: number } }}
  */
 export function findCsrfEvidence(repoRoot, files) {
   let eligible = 0;
   let analyzed = 0;
-  let skipped = 0;
+  let readFailures = 0;
+  let boundExceeded = 0;
   const limitations = [];
   for (const file of files) {
     const dot = file.lastIndexOf('.');
@@ -297,7 +317,7 @@ export function findCsrfEvidence(repoRoot, files) {
     try {
       content = readFileSync(join(repoRoot, file), 'utf8');
     } catch {
-      skipped += 1;
+      readFailures += 1;
       limitations.push(`source file ${file} could not be read — its CSRF-protection evidence was not inspected`);
       continue;
     }
@@ -306,7 +326,7 @@ export function findCsrfEvidence(repoRoot, files) {
     // semantics), NOT bytes; exceedance is disclosed.
     const beyondBound = content.length > CSRF_EVIDENCE_BOUND;
     if (beyondBound) {
-      skipped += 1;
+      boundExceeded += 1;
       limitations.push(`source file ${file} exceeds the ${CSRF_EVIDENCE_BOUND.toLocaleString('en-US')}-UTF-16-code-unit inspection bound — CSRF evidence beyond the bound is not established`);
     } else {
       analyzed += 1;
@@ -316,16 +336,22 @@ export function findCsrfEvidence(repoRoot, files) {
       return {
         found: true,
         incomplete: false,
+        readFailures,
+        eligible,
+        analyzed,
         limitations,
-        counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped },
+        counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures + boundExceeded },
       };
     }
   }
   return {
     found: false,
-    incomplete: skipped > 0,
+    incomplete: readFailures > 0 || boundExceeded > 0,
+    readFailures,
+    eligible,
+    analyzed,
     limitations,
-    counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped },
+    counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures + boundExceeded },
   };
 }
 

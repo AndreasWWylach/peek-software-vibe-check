@@ -66,15 +66,15 @@ export const corsProvider = {
     const files = collectAll(ctx.repoRoot, ctx.targets);
     if (files.length === 0) {
       ctx.log('  no readable inputs — nothing to scan');
+      // C6A-R03: no inspection population was measured — counts stay unknown.
       return {
         findings: [],
         status: 'not-applicable',
         reason: 'no readable inputs found — nothing to inspect',
-        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
       };
     }
 
-    const { frameworks, incomplete: frameworkIncomplete } = detectServerFrameworks(ctx.repoRoot, files);
+    const { frameworks, incomplete: frameworkIncomplete, limitations: frameworkLimitations } = detectServerFrameworks(ctx.repoRoot, files);
     if (frameworks.size === 0) {
       if (frameworkIncomplete) {
         // C6-F04: server-framework absence is NOT established while framework
@@ -83,8 +83,7 @@ export const corsProvider = {
           findings: [],
           status: 'partially-completed',
           reason: 'web-server framework absence not established — framework evidence could not be fully read',
-          limitations: ['server-framework detection was incomplete: one or more manifests could not be read'],
-          counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
+          limitations: frameworkLimitations,
         };
       }
       ctx.log('  no server framework or hosting config — skipping');
@@ -92,18 +91,21 @@ export const corsProvider = {
         findings: [],
         status: 'not-applicable',
         reason: 'no server framework or hosting config detected — wildcard-CORS inspection not applicable',
-        counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
       };
     }
     ctx.log(`  server(s): ${[...frameworks].join(', ')}`);
 
     /** @type {Finding[]} */
     const findings = [];
+    // C6A-R01: manifest inspection failures observed during framework
+    // detection remain disclosed after applicability is established — a
+    // successful applicability observation never manufactures complete
+    // inspection coverage.
     /** @type {string[]} */
-    const limitations = [];
+    const limitations = [...frameworkLimitations];
     let eligible = 0;
     let analyzed = 0;
-    let skipped = 0;
+    let readFailures = 0;
     let boundExceeded = 0;
     for (const file of files) {
       if (!isScannable(file)) continue;
@@ -112,7 +114,7 @@ export const corsProvider = {
       try {
         content = readFileSync(join(ctx.repoRoot, file), 'utf8');
       } catch {
-        skipped += 1;
+        readFailures += 1;
         limitations.push(`source file ${file} could not be read — its CORS configuration was not inspected`);
         continue;
       }
@@ -131,16 +133,29 @@ export const corsProvider = {
       findings.push(wildcardFinding(file, CREDENTIALS_RE.test(inspected)));
     }
 
-    const counts = { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped + boundExceeded };
+    const counts = { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures + boundExceeded };
     if (findings.length > 0) {
       return limitations.length > 0
         ? { findings, status: 'partially-completed', reason: 'positive wildcard evidence retained; inspection incomplete (disclosed)', limitations, counts }
         : { findings, counts };
     }
-    if (skipped > 0 || boundExceeded > 0) {
+    if (eligible > 0 && analyzed === 0 && boundExceeded === 0 && readFailures > 0) {
+      // C6A-R04: a population consisting entirely of failed source reads is
+      // NOT usable CORS inspection merely because framework applicability was
+      // established — no usable evidence.
+      return {
+        findings: [],
+        status: 'failed',
+        reason: `all ${eligible} scannable source file(s) could not be read — no usable CORS inspection evidence`,
+        limitations,
+        counts,
+      };
+    }
+    if (readFailures > 0 || boundExceeded > 0 || frameworkIncomplete) {
       // No complete coverage may be claimed from bounded or unsuccessful
       // inspection — the clean result is only established over the inspected
-      // content and is disclosed as such.
+      // content and is disclosed as such. Bounded content is usable partial
+      // evidence, never a failure.
       return {
         findings: [],
         status: 'partially-completed',
@@ -208,12 +223,14 @@ function wildcardFinding(file, withCredentials) {
  * Detect web-server frameworks from package manifests.
  * @param {string} repoRoot
  * @param {string[]} files — repo-relative paths collected under targets + root.
- * @returns {{ frameworks: Set<string>; incomplete: boolean }} detected framework/package names + read-failure disclosure.
+ * @returns {{ frameworks: Set<string>; incomplete: boolean; limitations: string[] }} detected framework/package names + read-failure disclosure.
  */
 function detectServerFrameworks(repoRoot, files) {
   /** @type {Set<string>} */
   const frameworks = new Set();
   let incomplete = false;
+  /** @type {string[]} */
+  const limitations = [];
 
   for (const file of files) {
     const base = file.split(/[\\/]/).pop() ?? '';
@@ -227,6 +244,7 @@ function detectServerFrameworks(repoRoot, files) {
         data = JSON.parse(readFileSync(join(repoRoot, file), 'utf8'));
       } catch {
         incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
         continue;
       }
       for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
@@ -242,6 +260,7 @@ function detectServerFrameworks(repoRoot, files) {
         content = readFileSync(join(repoRoot, file), 'utf8');
       } catch {
         incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
         continue;
       }
       for (const line of content.split('\n')) {
@@ -256,7 +275,7 @@ function detectServerFrameworks(repoRoot, files) {
       frameworks.add('php');
     }
   }
-  return { frameworks, incomplete };
+  return { frameworks, incomplete, limitations };
 }
 
 /**

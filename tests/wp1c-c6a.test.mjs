@@ -390,7 +390,7 @@ test('C6-F04 cors: unreadable framework evidence prevents claiming non-applicabi
     const out = record(await corsProvider.run(/** @type {any} */ ({}), ctxFor(root)));
     assert.equal(out.status, 'partially-completed');
     assert.equal(out.findings.length, 0);
-    assert.ok(out.limitations.some((l) => /incomplete/.test(l)));
+    assert.ok(out.limitations.some((l) => /could not be read/.test(l)));
   } finally {
     cleanup();
   }
@@ -435,7 +435,7 @@ test('C6-F03 deps: counts count manifest FILES — never findings or declaration
   }
 });
 
-test('C6-F04 deps: unreadable manifest is disclosed — never a clean completion', async (t) => {
+test('C6-F04 deps: unreadable manifest is disclosed — never a clean completion (C6A-R04: failed)', async (t) => {
   if (typeof process.getuid === 'function' && process.getuid() === 0) {
     t.skip('root bypasses chmod-based unreadability');
     return;
@@ -446,7 +446,7 @@ test('C6-F04 deps: unreadable manifest is disclosed — never a clean completion
   });
   try {
     const out = record(await depsProvider.run(/** @type {any} */ ({}), ctxFor(root)));
-    assert.equal(out.status, 'partially-completed');
+    assert.equal(out.status, 'failed', 'all eligible manifests unreadable — no usable evidence');
     assert.equal(out.findings.length, 0);
     assert.ok(out.limitations.some((l) => /package\.json could not be read/.test(l)));
     assert.deepEqual(out.counts, { eligibleFiles: 1, analyzedFiles: 0, skippedFiles: 1, executedRules: null });
@@ -634,14 +634,14 @@ test('C6-F04 ci: test-command absence is suppressed while any config is unreadab
   }
 });
 
-test('C6-F04 ci: readable tests+coverage with an unreadable sibling is clean-with-limitation', async () => {
+test('C6-F04 ci: readable tests+coverage with an unreadable sibling is partial-with-limitation (C6A-R02)', async () => {
   const { root, cleanup } = repo((r) => {
     mkdirSync(join(r, '.github', 'workflows', 'broken.yml'), { recursive: true });
     writeFileSync(join(r, '.github', 'workflows', 'ci.yml'), 'name: ci\njobs:\n  test:\n    steps:\n      - run: npm test -- --coverage\n');
   });
   try {
     const out = record(await ciProvider.run(/** @type {any} */ ({}), ctxFor(root)));
-    assert.equal(out.status, undefined, 'completed path — positive evidence retained');
+    assert.equal(out.status, 'partially-completed', 'positive evidence never erases the unreadable-config incompleteness');
     assert.equal(out.findings.length, 0);
     assert.ok(out.limitations.some((l) => /could not be read/.test(l)));
   } finally {

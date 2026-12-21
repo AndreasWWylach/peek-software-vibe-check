@@ -69,15 +69,15 @@ export const rateLimitProvider = {
     const files = collectAll(ctx.repoRoot, ctx.targets);
     if (files.length === 0) {
       ctx.log('  no readable inputs — nothing to scan');
+      // C6A-R03: no inspection population was measured — counts stay unknown.
       return {
         findings: [],
         status: 'not-applicable',
         reason: 'no readable inputs found — nothing to inspect',
-        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
       };
     }
 
-    const { frameworks, incomplete: frameworkIncomplete } = detectServerFrameworks(ctx.repoRoot, files);
+    const { frameworks, incomplete: frameworkIncomplete, limitations: frameworkLimitations } = detectServerFrameworks(ctx.repoRoot, files);
     if (frameworks.size === 0) {
       if (frameworkIncomplete) {
         // C6-F04: framework absence is NOT established while framework
@@ -86,8 +86,7 @@ export const rateLimitProvider = {
           findings: [],
           status: 'partially-completed',
           reason: 'web-server framework absence not established — framework evidence could not be fully read',
-          limitations: ['server-framework detection was incomplete: one or more manifests could not be read'],
-          counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
+          limitations: frameworkLimitations,
         };
       }
       ctx.log('  no server framework detected — skipping');
@@ -95,17 +94,34 @@ export const rateLimitProvider = {
         findings: [],
         status: 'not-applicable',
         reason: 'no server framework detected — rate-limiting inspection not applicable',
-        counts: { eligibleFiles: files.length, analyzedFiles: files.length, skippedFiles: 0 },
       };
     }
 
     const evidence = findRateLimitEvidence(ctx.repoRoot, files);
     ctx.log(`  server(s): ${[...frameworks].join(', ')}; rate-limit evidence: ${evidence.found ? 'yes' : 'no'}`);
 
+    // C6A-R01: manifest inspection failures observed during framework
+    // detection remain disclosed after applicability is established.
+    const merged = [...frameworkLimitations, ...evidence.limitations];
+
     if (evidence.found) {
+      // C6A-R02: positive evidence never erases observed failures — early
+      // termination is preserved, but failures observed before it remain
+      // visible and keep the status partial. Counts are omitted (a prefix of
+      // the population was visited — C6A-R03).
+      const positives = [`rate-limiting evidence detected (${[...frameworks].join(', ')}) — nothing to flag`];
+      return merged.length > 0
+        ? { findings: [], status: 'partially-completed', reason: 'positive rate-limiting evidence retained; inspection incomplete (disclosed)', limitations: [...positives, ...merged] }
+        : { findings: [], limitations: positives };
+    }
+    if (evidence.eligible > 0 && evidence.analyzed === 0 && evidence.readFailures > 0) {
+      // C6A-R04: a population consisting entirely of failed source reads is
+      // not usable evidence inspection — never a partial completion.
       return {
         findings: [],
-        limitations: [`rate-limiting evidence detected (${[...frameworks].join(', ')}) — nothing to flag`],
+        status: 'failed',
+        reason: `all ${evidence.eligible} eligible source file(s) could not be read — no usable rate-limiting evidence inspection`,
+        limitations: merged,
         counts: evidence.counts,
       };
     }
@@ -115,12 +131,23 @@ export const rateLimitProvider = {
       return {
         findings: [],
         status: 'partially-completed',
-        reason: 'rate-limiting absence not established — incomplete file inspection',
-        limitations: evidence.limitations,
+        reason: 'rate-limiting absence not established — incomplete inspection',
+        limitations: merged,
         counts: evidence.counts,
       };
     }
-    return { findings: [noRateLimitingFinding(frameworks, ctx)], counts: evidence.counts };
+    // C6A-R01/R02: the absence finding is supported by the complete evidence
+    // scan; a framework-DETECTION failure (applicability already established)
+    // keeps the finding but is disclosed and keeps the status partial.
+    return frameworkIncomplete
+      ? {
+          findings: [noRateLimitingFinding(frameworks, ctx)],
+          status: 'partially-completed',
+          reason: 'rate-limiting absence finding retained; framework evidence inspection incomplete (disclosed)',
+          limitations: merged,
+          counts: evidence.counts,
+        }
+      : { findings: [noRateLimitingFinding(frameworks, ctx)], counts: evidence.counts };
   },
 };
 
@@ -128,12 +155,14 @@ export const rateLimitProvider = {
  * Detect web-server frameworks from package manifests.
  * @param {string} repoRoot
  * @param {string[]} files — repo-relative paths collected under targets + root.
- * @returns {{ frameworks: Set<string>; incomplete: boolean }}
+ * @returns {{ frameworks: Set<string>; incomplete: boolean; limitations: string[] }}
  */
 function detectServerFrameworks(repoRoot, files) {
   /** @type {Set<string>} */
   const frameworks = new Set();
   let incomplete = false;
+  /** @type {string[]} */
+  const limitations = [];
 
   for (const file of files) {
     const base = file.split(/[\\/]/).pop() ?? '';
@@ -143,6 +172,7 @@ function detectServerFrameworks(repoRoot, files) {
         data = JSON.parse(readFileSync(join(repoRoot, file), 'utf8'));
       } catch {
         incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
         continue;
       }
       for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
@@ -158,6 +188,7 @@ function detectServerFrameworks(repoRoot, files) {
         content = readFileSync(join(repoRoot, file), 'utf8');
       } catch {
         incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
         continue;
       }
       for (const line of content.split('\n')) {
@@ -172,6 +203,7 @@ function detectServerFrameworks(repoRoot, files) {
         content = readFileSync(join(repoRoot, file), 'utf8');
       } catch {
         incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
         continue;
       }
       for (const pkg of PY_SERVER_DEPS) {
@@ -179,7 +211,7 @@ function detectServerFrameworks(repoRoot, files) {
       }
     }
   }
-  return { frameworks, incomplete };
+  return { frameworks, incomplete, limitations };
 }
 
 /**
@@ -190,7 +222,7 @@ function detectServerFrameworks(repoRoot, files) {
  * absence is only established when every eligible input was fully read.
  * @param {string} repoRoot
  * @param {string[]} files
- * @returns {{ found: boolean; incomplete: boolean; limitations: string[]; counts: { eligibleFiles: number; analyzedFiles: number; skippedFiles: number } }}
+ * @returns {{ found: boolean; incomplete: boolean; readFailures: number; eligible: number; analyzed: number; limitations: string[]; counts: { eligibleFiles: number; analyzedFiles: number; skippedFiles: number } }}
  */
 function findRateLimitEvidence(repoRoot, files) {
   /** @type {Set<string>} */
@@ -199,7 +231,7 @@ function findRateLimitEvidence(repoRoot, files) {
   const pyDeps = new Set();
   let eligible = 0;
   let analyzed = 0;
-  let skipped = 0;
+  let readFailures = 0;
   const limitations = [];
   let manifestFailure = false;
 
@@ -228,37 +260,40 @@ function findRateLimitEvidence(repoRoot, files) {
     try {
       content = readFileSync(join(repoRoot, file), 'utf8');
     } catch {
-      skipped += 1;
+      readFailures += 1;
       limitations.push(`source file ${file} could not be read — its rate-limit evidence was not inspected`);
       continue;
     }
     analyzed += 1;
     if (CODE_EXTS.has(ext) && RATELIMIT_EVIDENCE_RE.test(content)) {
-      return { found: true, incomplete: false, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped } };
+      return { found: true, incomplete: false, readFailures, eligible, analyzed, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures } };
     }
     if (CONF_EXTS.has(ext) && NGINX_LIMIT_RE.test(content)) {
-      return { found: true, incomplete: false, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped } };
+      return { found: true, incomplete: false, readFailures, eligible, analyzed, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures } };
     }
   }
 
   for (const dep of npmDeps) {
     if (NPM_RATELIMIT_DEPS.has(dep) && dep !== '@upstash/redis') {
-      return { found: true, incomplete: false, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped } };
+      return { found: true, incomplete: false, readFailures, eligible, analyzed, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures } };
     }
     if (dep === '@upstash/redis' && npmDeps.has('@upstash/ratelimit')) {
-      return { found: true, incomplete: false, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped } };
+      return { found: true, incomplete: false, readFailures, eligible, analyzed, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures } };
     }
   }
   for (const dep of pyDeps) {
     if (PY_RATELIMIT_DEPS.has(dep)) {
-      return { found: true, incomplete: false, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped } };
+      return { found: true, incomplete: false, readFailures, eligible, analyzed, limitations, counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures } };
     }
   }
   return {
     found: false,
-    incomplete: skipped > 0 || manifestFailure,
+    incomplete: readFailures > 0 || manifestFailure,
+    readFailures,
+    eligible,
+    analyzed,
     limitations,
-    counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: skipped },
+    counts: { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures },
   };
 }
 

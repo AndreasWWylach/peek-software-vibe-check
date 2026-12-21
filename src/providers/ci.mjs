@@ -108,8 +108,16 @@ export const ciProvider = {
         };
       }
       // Readable configs establish tests + coverage; unreadable ones disclosed.
+      // C6A-R02: positive evidence never erases the incomplete status arising
+      // from unreadable configurations — partial with usable evidence.
       ctx.log(`  tests + coverage detected in readable config — ${detail}`);
-      return { findings: [], limitations, counts };
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'tests and coverage established in readable configuration; inspection incomplete — unreadable configuration disclosed',
+        limitations,
+        counts,
+      };
     }
 
     if (!TEST_CMD_RE.test(all)) {
