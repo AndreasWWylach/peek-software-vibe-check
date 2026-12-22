@@ -5,8 +5,10 @@
 /**
  * @fileoverview WP1-C6-B contract fixtures — bounded RLS correctness and
  * dialect applicability (C6B-R01..R05) plus the consolidated closure findings
- * (C6B-F01..F04): component-scoped table identity, Supabase promotion
- * attribution, duplicate-index ordering, and withheld absence assertions.
+ * (C6B-F01..F04) and the final bounded attribution closure (C6B-MC01/MC02):
+ * component-scoped table identity, cross-scope relation restriction, Supabase
+ * promotion attribution to the canonical layout, duplicate-index ordering, and
+ * withheld absence assertions.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -288,13 +290,116 @@ test('F02 mixed-component Supabase repo: client-direct severity promotion is wit
 test('F02 single-scope Supabase repo keeps the critical promotion (control)', async () => {
   const { record } = await run(
     {
-      '001_init.sql': `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`,
+      // C6B-MC02: promotion requires the canonical Supabase project layout.
+      'supabase/migrations/001_init.sql': `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`,
     },
     { sql: true, supabase: true },
   );
   assert.equal(record.findings.length, 1);
   assert.equal(record.findings[0].severity, 'critical');
   assert.ok(!(record.limitations ?? []).some((l) => /promotion withheld/.test(l)));
+});
+
+// ---------------------------------------------------------------------------
+// C6B-MC01 — directory separation is not established database identity
+// ---------------------------------------------------------------------------
+
+test('MC01 cross-directory related transition restricts the absence assertion, never merges', async () => {
+  const { record } = await run({
+    'migrations/schema/001_create.sql': `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`,
+    'migrations/security/002_enable.sql': 'ALTER TABLE orders ENABLE ROW LEVEL SECURITY;\n',
+  });
+  // The ENABLE in migrations/security cannot be attributed to the orders table
+  // in migrations/schema (both directories may belong to the same database) —
+  // the absence assertion is withheld and disclosed, never an unsupported
+  // missing-RLS conclusion and never a speculative merge.
+  assert.equal(record.findings.length, 0);
+  assert.equal(record.status, 'partially-completed');
+  assert.ok((record.limitations ?? []).some((l) => /cannot be attributed reliably/.test(l)));
+  assert.ok((record.limitations ?? []).some((l) => /assertions withheld for 1 table\(s\) \(orders\)/.test(l)));
+});
+
+test('MC01 qualified cross-scope reference is also restricted, never merged', async () => {
+  const { record } = await run({
+    'db-a/001_init.sql': `${PG}\nCREATE TABLE public.orders (id BIGINT PRIMARY KEY);\n`,
+    'db-b/002_guard.sql': 'ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;\n',
+  });
+  assert.equal(record.findings.length, 0);
+  assert.equal(record.status, 'partially-completed');
+  assert.ok((record.limitations ?? []).some((l) => /cannot be attributed reliably/.test(l)));
+});
+
+test('MC01 cross-scope POLICY reference also restricts the table', async () => {
+  const { record } = await run({
+    'migrations/schema/001_create.sql': `${PG}\nCREATE TABLE posts (id BIGINT PRIMARY KEY);\n`,
+    'migrations/security/002_policy.sql': `${PG}\nCREATE POLICY "read" ON posts USING (true);\n`,
+  });
+  assert.equal(record.findings.length, 0);
+  assert.equal(record.status, 'partially-completed');
+  assert.ok((record.limitations ?? []).some((l) => /cannot be attributed reliably/.test(l)));
+});
+
+test('MC01 same-directory transition stays established (control)', async () => {
+  const { record } = await run({
+    'migrations/001_create.sql': `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`,
+    'migrations/002_enable.sql': 'ALTER TABLE orders ENABLE ROW LEVEL SECURITY;\n',
+  });
+  assert.equal(record.findings.length, 0, 'established same-scope transition preserved');
+  assert.equal(record.status, undefined, 'clean completion without withholding');
+});
+
+test('MC01 cross-scope reference to a nonexistent table preserves the legitimate finding (control)', async () => {
+  const { record } = await run({
+    'migrations/schema/001_create.sql': `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`,
+    'migrations/security/002_enable.sql': 'ALTER TABLE other_thing ENABLE ROW LEVEL SECURITY;\n',
+  });
+  assert.equal(record.findings.length, 1);
+  assert.match(record.findings[0].title, /orders/);
+});
+
+// ---------------------------------------------------------------------------
+// C6B-MC02 — SDK attribution is not established by a single detected PG scope
+// ---------------------------------------------------------------------------
+
+test('MC02 single non-canonical migration scope does not receive the SDK promotion', async () => {
+  const { record } = await run(
+    {
+      'migrations/legacy/001_init.sql': `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`,
+    },
+    { sql: true, supabase: true },
+  );
+  // One application may use Supabase without local migrations while another
+  // owns the repository's only PostgreSQL migration scope — the repo-wide SDK
+  // dependency is not attributable to this component.
+  assert.equal(record.findings.length, 1);
+  assert.equal(record.findings[0].severity, 'medium');
+  assert.ok((record.limitations ?? []).some((l) => /promotion withheld/.test(l)));
+  assert.equal(record.status, 'partially-completed');
+});
+
+test('MC02 canonical Supabase layout keeps the critical promotion (control)', async () => {
+  const { record } = await run(
+    {
+      'supabase/migrations/001_init.sql': `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`,
+    },
+    { sql: true, supabase: true },
+  );
+  assert.equal(record.findings.length, 1);
+  assert.equal(record.findings[0].severity, 'critical');
+  assert.ok(!(record.limitations ?? []).some((l) => /promotion withheld/.test(l)));
+});
+
+test('MC02 canonical scope plus an unrelated scope still withholds (control)', async () => {
+  const { record } = await run(
+    {
+      'supabase/migrations/001_init.sql': `${PG}\nCREATE TABLE orders (id BIGINT PRIMARY KEY);\n`,
+      'svc-b/001_init.sql': `${PG}\nCREATE TABLE logs (id BIGINT PRIMARY KEY);\n`,
+    },
+    { sql: true, supabase: true },
+  );
+  assert.equal(record.findings.length, 2);
+  for (const finding of record.findings) assert.equal(finding.severity, 'medium');
+  assert.ok((record.limitations ?? []).some((l) => /promotion withheld/.test(l)));
 });
 
 // ---------------------------------------------------------------------------

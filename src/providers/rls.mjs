@@ -21,12 +21,16 @@
  * never authorizes RLS conclusions for unrelated or dialect-unknown artifacts;
  * ClickHouse/MySQL artifacts are excluded with typed disclosure.
  *
- * Component identity (C6B-F01/F02/F03/F04): table identity is scoped to the
- * migration component (repo-relative directory) — independent components are
- * never merged; the Supabase client-direct promotion is withheld when the SDK
- * dependency cannot be attributed to one component; equal numeric prefixes do
- * not establish execution order; absence assertions are withheld where the
- * same scope holds unreadable artifacts or ambiguous references.
+ * Component identity (C6B-F01/F02/F03/F04 + MC01/MC02): table identity is
+ * scoped to the migration component (repo-relative directory) — independent
+ * components are never merged, and a cross-directory reference that cannot be
+ * attributed is disclosed and restricts the affected absence assertion
+ * (directory separation is not established database identity); the Supabase
+ * client-direct promotion is only attributable to a single migration scope
+ * inside the canonical `supabase/` project tree, withheld and disclosed
+ * otherwise; equal numeric prefixes do not establish execution order; absence
+ * assertions are withheld where the same scope holds unreadable artifacts or
+ * ambiguous references.
  */
 import { readFileSync } from 'node:fs';
 import { relative } from 'node:path';
@@ -146,6 +150,8 @@ export function numericOrderIndex(name) {
  * @property {Set<string>} unestablishedOrderScopes — scopes whose migration order cannot be established.
  * @property {number} ambiguousRefs — unqualified references that could not be attributed to exactly one table (C6B-R02).
  * @property {Set<string>} ambiguousTables — table keys whose state could be affected by an ambiguous reference (C6B-F04).
+ * @property {number} crossScopeRefs — references unresolvable in their own scope that potentially target same-named tables in another migration scope (C6B-MC01).
+ * @property {Set<string>} crossScopeRelated — table keys with a potentially related cross-scope state transition (C6B-MC01).
  */
 
 /**
@@ -154,25 +160,37 @@ export function numericOrderIndex(name) {
  *  - qualified `schema.table` → the exact qualified identity in the same scope;
  *  - unqualified `table` → the single same-scoped table with that bare name,
  *    or ambiguity when several candidates exist.
- * References NEVER cross component scopes — independent migration components
- * containing the same schema-qualified identity are never merged.
+ * References NEVER merge across component scopes — independent migration
+ * components containing the same schema-qualified identity stay independent.
+ * When NO same-scope candidate exists, `related` carries the keys of
+ * same-named tables in OTHER scopes (C6B-MC01): directory separation is not
+ * established database identity, so those tables' absence assertions get
+ * restricted by the caller instead of being merged or silently ignored.
  * @param {Map<string, RlsTable>} tables — keyed by `${scope}\u0000${identity}`.
  * @param {string} scope — the referencing file's component scope.
  * @param {string | null} schema
  * @param {string} table
- * @returns {{ table: RlsTable | null; ambiguous: boolean; candidates: string[] }}
+ * @returns {{ table: RlsTable | null; ambiguous: boolean; candidates: string[]; related: string[] }}
  */
 function resolveReference(tables, scope, schema, table) {
   const scoped = [...tables.values()].filter((entry) => entry.scope === scope);
   if (schema !== null) {
     const qualified = `${unquote(schema)}.${unquote(table)}`;
     const entry = scoped.find((candidate) => candidate.identity === qualified) ?? null;
-    return { table: entry, ambiguous: false, candidates: entry ? [entry.key] : [] };
+    if (entry) return { table: entry, ambiguous: false, candidates: [entry.key], related: [] };
+    const related = [...tables.values()]
+      .filter((candidate) => candidate.scope !== scope && candidate.identity === qualified)
+      .map((candidate) => candidate.key);
+    return { table: null, ambiguous: false, candidates: [], related };
   }
   const name = unquote(table);
   const candidates = scoped.filter((entry) => entry.table === name);
-  if (candidates.length === 1) return { table: candidates[0], ambiguous: false, candidates: [candidates[0].key] };
-  return { table: null, ambiguous: candidates.length > 1, candidates: candidates.map((entry) => entry.key) };
+  if (candidates.length === 1) return { table: candidates[0], ambiguous: false, candidates: [candidates[0].key], related: [] };
+  if (candidates.length > 1) return { table: null, ambiguous: true, candidates: candidates.map((entry) => entry.key), related: [] };
+  const related = [...tables.values()]
+    .filter((candidate) => candidate.scope !== scope && candidate.table === name)
+    .map((candidate) => candidate.key);
+  return { table: null, ambiguous: false, candidates: [], related };
 }
 
 /**
@@ -213,6 +231,21 @@ export function analyzeRls(files) {
   let ambiguousRefs = 0;
   /** @type {Set<string>} */
   const ambiguousTables = new Set();
+  // C6B-MC01: references that cannot be resolved within their own migration
+  // scope may still target a same-named table in ANOTHER scope (directory
+  // separation is not established database identity). They are never merged —
+  // the potentially related tables get their absence assertions restricted.
+  let crossScopeRefs = 0;
+  /** @type {Set<string>} */
+  const crossScopeRelated = new Set();
+  /** Record a cross-scope relation without merging anything (C6B-MC01).
+   * @param {string[]} related — keys of same-named tables in other scopes. */
+  const registerCrossScope = (related) => {
+    if (related.length > 0) {
+      crossScopeRefs += 1;
+      for (const key of related) crossScopeRelated.add(key);
+    }
+  };
 
   for (const file of files) {
     const scope = file.scope;
@@ -276,7 +309,13 @@ export function analyzeRls(files) {
         continue; // never invent an identity
       }
       const entry = resolved.table;
-      if (!entry) continue; // altered here, created outside the collected files
+      if (!entry) {
+        // C6B-MC01: no same-scope table — a same-named table in another
+        // migration scope is a potentially related state transition that
+        // cannot be attributed reliably. Never merge; restrict instead.
+        registerCrossScope(resolved.related);
+        continue;
+      }
       const action = (match[3] ?? '').toUpperCase().replace(/\s+/g, ' ');
       if (action === 'DISABLE') entry.rlsOn = false;
       else if (action !== 'NO FORCE') entry.rlsOn = true; // ENABLE or FORCE
@@ -297,11 +336,17 @@ export function analyzeRls(files) {
         continue;
       }
       const entry = resolved.table;
-      if (entry) entry.policies += 1;
+      if (!entry) {
+        // C6B-MC01: a policy in another scope referencing this table name is a
+        // potentially related state transition — restrict, never merge.
+        registerCrossScope(resolved.related);
+        continue;
+      }
+      entry.policies += 1;
     }
   }
 
-  return { tables: [...tables.values()], filesWithoutOrder, duplicateIndexFiles, unestablishedOrderScopes, ambiguousRefs, ambiguousTables };
+  return { tables: [...tables.values()], filesWithoutOrder, duplicateIndexFiles, unestablishedOrderScopes, ambiguousRefs, ambiguousTables, crossScopeRefs, crossScopeRelated };
 }
 
 /** @type {Provider} */
@@ -441,15 +486,18 @@ export const rlsProvider = {
     // `supabase` marker = the browser SDK is a dependency, so a direct client
     // path to the database exists — an RLS-less table is then fully reachable.
     // Attributable evidence (the SDK dependency itself), kept from the
-    // accepted REG-004 severity ladder. C6B-F02: the dependency is repo-wide
-    // evidence — attributable in a single-component repo, but NOT attributable
-    // to any specific migration component across several, so severity
-    // promotion is withheld there and disclosed.
+    // accepted REG-004 severity ladder. C6B-MC02: the dependency is repo-wide
+    // evidence — it is only attributable to a PostgreSQL component whose
+    // migrations live inside the canonical Supabase project tree (`supabase/…`)
+    // as a single scope. Several scopes, or a single scope outside the
+    // canonical layout, withhold the promotion and disclose it.
     const pgScopes = new Set(pgFiles.map((file) => file.scope));
-    const clientDirect = stack.supabase === true && pgScopes.size <= 1;
-    if (stack.supabase === true && pgScopes.size > 1) {
+    const singleMigrationScope = pgScopes.size <= 1;
+    const canonicalSupabaseScope = [...pgScopes].some((scope) => scope === 'supabase' || scope.startsWith('supabase/'));
+    const clientDirect = stack.supabase === true && singleMigrationScope && canonicalSupabaseScope;
+    if (stack.supabase === true && !clientDirect) {
       limitations.push(
-        `Supabase client-direct severity promotion withheld — the SDK dependency cannot be attributed to a specific migration component across ${pgScopes.size} component scope(s); findings keep the bounded hardening authority`,
+        `Supabase client-direct severity promotion withheld — the SDK dependency cannot be attributed to the PostgreSQL migration component (scope(s): ${[...pgScopes].join(', ')}); findings keep the bounded hardening authority`,
       );
     }
 
@@ -480,6 +528,10 @@ export const rlsProvider = {
           suppressed.add(table.key);
           return false;
         }
+        if (analysis.crossScopeRelated.has(table.key)) {
+          suppressed.add(table.key);
+          return false;
+        }
         return !table.rlsOn;
       })
       .map((table) => unprotectedTableFinding(table, clientDirect));
@@ -506,6 +558,12 @@ export const rlsProvider = {
     if (ambiguousSuppressed.length > 0) {
       limitations.push(
         `RLS assertions withheld for ${ambiguousSuppressed.length} table(s) (${ambiguousSuppressed.map((table) => table.identity).join(', ')}) — ambiguous unqualified RLS reference(s) could not be attributed to exactly one table`,
+      );
+    }
+    const crossScopeSuppressed = analysis.tables.filter((table) => analysis.crossScopeRelated.has(table.key) && suppressed.has(table.key));
+    if (crossScopeSuppressed.length > 0) {
+      limitations.push(
+        `RLS assertions withheld for ${crossScopeSuppressed.length} table(s) (${crossScopeSuppressed.map((table) => table.identity).join(', ')}) — potentially related state transition(s) in other migration scope(s) cannot be attributed reliably (directory separation is not established database identity)`,
       );
     }
 

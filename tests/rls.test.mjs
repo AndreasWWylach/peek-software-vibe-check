@@ -163,7 +163,8 @@ const PG_MARKED = (ddl) => `${ddl}\nCREATE EXTENSION IF NOT EXISTS "uuid-ossp";\
 test('rlsProvider: unprotected table in a Supabase app is a critical finding', async () => {
   const { findings } = await runProvider(
     {
-      '001_init.sql': PG_MARKED(`
+      // C6B-MC02: promotion requires the canonical Supabase project layout.
+      'supabase/migrations/001_init.sql': PG_MARKED(`
 CREATE TABLE clients (id BIGINT PRIMARY KEY);
 ALTER TABLE clients ENABLE ROW LEVEL SECURITY;
 CREATE TABLE orders (id BIGINT PRIMARY KEY);
@@ -173,7 +174,7 @@ CREATE TABLE orders (id BIGINT PRIMARY KEY);
   );
   assert.equal(findings.length, 1);
   const [finding] = findings;
-  assert.equal(finding.file, '001_init.sql');
+  assert.equal(finding.file, 'supabase/migrations/001_init.sql');
   assert.equal(finding.severity, 'critical');
   assert.equal(finding.teardownId, 'TD-008');
   assert.equal(finding.pillar, 'security');
@@ -274,5 +275,18 @@ ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;`,
   assert.equal(b.scope, 'svc-b');
   assert.equal(a.policies, 0);
   assert.equal(b.policies, 0);
+});
+
+test('analyzeRls: cross-scope references are recorded and restricted, never merged (MC01)', () => {
+  const analysis = analyzeRls([
+    file('CREATE TABLE orders (id BIGINT PRIMARY KEY);', 'migrations/schema/001_create.sql', 1),
+    file('ALTER TABLE orders ENABLE ROW LEVEL SECURITY;', 'migrations/security/002_enable.sql', 2),
+  ]);
+  const orders = analysis.tables.find((t) => t.identity === 'orders');
+  assert.ok(orders, 'orders table collected');
+  assert.equal(orders.rlsOn, false, 'never merged across scopes');
+  assert.equal(orders.stateFiles.size, 1, 'cross-scope file never joins stateFiles');
+  assert.ok(analysis.crossScopeRelated.has(orders.key), 'potentially related table recorded');
+  assert.equal(analysis.crossScopeRefs, 1);
 });
 
