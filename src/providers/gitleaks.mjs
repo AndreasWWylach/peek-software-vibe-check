@@ -126,6 +126,7 @@ const VERSION_RE = /^(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/;
  * @property {string} file — repo-relative attributed path.
  * @property {string} absFile — the ORIGINAL absolute path (classification window evidence).
  * @property {number | null} line
+ * @property {number | null} column — admitted match-start byte column (R01, WP1-D).
  * @property {'scored' | 'synthetic'} classification — post-classifier disposition.
  */
 
@@ -225,6 +226,15 @@ export function analyzeGitleaksOutput(stdout, repoRoot, target) {
     }
     const description = typeof leak.Description === 'string' ? leak.Description : '';
 
+    // R01 (WP1-D): admit the analyzer-reported match-start byte column when it
+    // is a positive safe integer — positional evidence only. It does NOT
+    // establish a credential boundary or a verified Unicode character position
+    // (captured multibyte caveat: an observed case-specific +1 deviation).
+    // Malformed/missing coordinates stay null; an unavailable optional
+    // coordinate never discards an otherwise valid observation.
+    const columnRaw = leak.StartColumn;
+    const column = typeof columnRaw === 'number' && Number.isSafeInteger(columnRaw) && columnRaw > 0 ? columnRaw : null;
+
     // B1-F01 attribution: containment, then submission membership.
     const normalized = isAbsolute(leak.File) ? normalize(leak.File) : null;
     if (normalized === null || !(normalized === root || normalized.startsWith(rootBoundary))) {
@@ -274,6 +284,7 @@ export function analyzeGitleaksOutput(stdout, repoRoot, target) {
       file: repoFile,
       absFile: normalized,
       line: typeof lineRaw === 'number' && lineRaw > 0 ? lineRaw : null,
+      column,
       classification,
     });
   }
@@ -512,7 +523,7 @@ export function parseGitleaksJson(stdout) {
  * Build a finding from a parsed leak (no secret value). RC-5 bounds apply to
  * the analyzer-derived title/message (disclosed; the admission counters use
  * the same inputs).
- * @param {{ ruleId: string; description: string; file: string; line: number | null }} leak
+ * @param {{ ruleId: string; description: string; file: string; line: number | null; column: number | null }} leak
  * @param {string} repoRoot
  * @param {TeardownFact | undefined} fact — catalog facts, when vendored.
  * @returns {Finding}
@@ -521,6 +532,9 @@ function toFinding(leak, repoRoot, fact) {
   const repoFile = repoRelative(leak.file, repoRoot);
   const line = leak.line !== null && leak.line > 0 ? leak.line : null;
   const ruleId = leak.ruleId || 'unknown';
+  // R01 (WP1-D): the admitted byte column is positional occurrence evidence
+  // only (see admission).
+  const column = leak.column;
 
   // A secret in a conventional config file (parameters.yaml / database.yaml /
   // config/) is the framework's documented placement — flag it as an advisory,
@@ -533,7 +547,7 @@ function toFinding(leak, repoRoot, fact) {
       kind: 'hygiene',
       file: repoFile,
       line,
-      column: null,
+      column,
       severity: 'low',
       pillar: 'security',
       teardownId: null,
@@ -555,7 +569,7 @@ function toFinding(leak, repoRoot, fact) {
     kind: 'teardown',
     file: repoFile,
     line,
-    column: null,
+    column,
     severity: clientExposed ? fact?.severity ?? DEFAULTS.severity : 'high',
     pillar: fact?.pillar ?? DEFAULTS.pillar,
     teardownId: TEARDOWN_ID,
@@ -573,7 +587,7 @@ function toFinding(leak, repoRoot, fact) {
  * An informational finding for a deterministic synthetic credential shape
  * (A3): reported for transparency with a recorded rationale — never scored,
  * never silently dropped. The secret value itself is never copied out.
- * @param {{ ruleId: string; description: string; file: string; line: number | null }} leak
+ * @param {{ ruleId: string; description: string; file: string; line: number | null; column: number | null }} leak
  * @param {string} repoRoot
  * @returns {Finding}
  */
@@ -585,7 +599,7 @@ function syntheticFinding(leak, repoRoot) {
     kind: 'hygiene',
     file: repoFile,
     line,
-    column: null,
+    column: leak.column,
     severity: 'low',
     pillar: 'security',
     teardownId: null,

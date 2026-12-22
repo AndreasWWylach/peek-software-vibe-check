@@ -465,6 +465,13 @@ export function createTrivyProvider(deps = {}) {
       if (analysis.excludedSecrets > 0) {
         limitations.push(`trivy ${analysis.excludedSecrets} secret entrie(s) excluded by classification (public-by-design/inert)`);
       }
+      // R06 (WP1-D): unresolved same-line secret multiplicity — retained trivy
+      // secret observations that share indistinguishable line-level
+      // coordinates cannot be separated into distinct credentials without
+      // reading the values (prohibited). Preserved conservatively; disclosed.
+      for (const [location, count] of groupSecretsByLine(analysis.retained)) {
+        limitations.push(`trivy reported ${count} secret observation(s) at ${location} sharing indistinguishable line-level coordinates — the number of distinct credentials at that location cannot be established from coordinates alone; observations are preserved conservatively`);
+      }
       if (analysis.unknownSeverities > 0) {
         limitations.push(`trivy ${analysis.unknownSeverities} entrie(s) with unrecognized severity — reported as low advisories, never fabricated authority (B3-F06)`);
       }
@@ -517,6 +524,32 @@ export function createTrivyProvider(deps = {}) {
 
 /** The registry instance (production runners). */
 export const trivyProvider = createTrivyProvider();
+
+/**
+ * R06 (WP1-D): group retained trivy secret observations by their
+ * indistinguishable line-level identity (ruleId + file + line). Returns only
+ * groups with more than one observation — the disclosed limitation describes
+ * the observation count, never an asserted number of distinct credentials.
+ * @param {import('../types.mjs').Finding[]} findings — retained provider findings.
+ * @returns {Map<string, number>} location label → observation count.
+ */
+function groupSecretsByLine(findings) {
+  /** @type {Map<string, number>} */
+  const groups = new Map();
+  for (const finding of findings) {
+    if (finding.kind !== 'hygiene') continue;
+    const key = `${String(finding.source?.ruleId ?? '')}\u0000${finding.file}\u0000${finding.line ?? 'null'}`;
+    groups.set(key, (groups.get(key) ?? 0) + 1);
+  }
+  /** @type {Map<string, number>} */
+  const out = new Map();
+  for (const [key, count] of groups) {
+    if (count < 2) continue;
+    const [ruleId, file, line] = key.split('\u0000');
+    out.set(`${file}:${line} (rule ${ruleId})`, count);
+  }
+  return out;
+}
 
 /**
  * PRODUCTION vulnerability finding (strict admission; no fabricated ids or
