@@ -471,9 +471,19 @@ function renderSummary(codeFindings, dependencies, testFindings, advisories) {
   const advisoriesByProvider = bucketByProvider(advisories);
   const testsByProvider = bucketByProvider(testFindings);
   const order = ['semgrep', 'gitleaks', 'trivy', 'firebase', 'madge', 'deps', 'headers', 'ci', 'checkov', 'hadolint', 'bandit', 'gosec', 'phpstan', 'scc', 'eslint', 'tests', 'osv'];
+  // C7-B2: providers absent from the known order but present in ANY of the
+  // three buckets (code / advisory / test) get exactly one additional row, in
+  // deterministic alphabetical order — future providers are included
+  // automatically, and no eligible finding is silently omitted.
+  /** @type {Set<string>} */
+  const extra = new Set();
+  for (const key of [...byProvider.keys(), ...advisoriesByProvider.keys(), ...testsByProvider.keys()]) {
+    if (!order.includes(key)) extra.add(key);
+  }
+  const rows = [...order, ...[...extra].sort()];
   /** @type {string[]} */
   const lines = [];
-  for (const provider of order) {
+  for (const provider of rows) {
     if (provider === 'osv') {
       if (dependencies && dependencies.total > 0) {
         lines.push(`| OSV-Scanner | ${dependencies.total} affected package(s) | ${severitySpread(dependencies)} — see External Dependencies |`);
