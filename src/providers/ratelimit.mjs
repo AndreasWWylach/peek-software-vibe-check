@@ -19,16 +19,16 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { isIgnoredDir } from '../ignore.mjs';
+import { detectServerFrameworks } from '../stack.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').RunContext} RunContext */
 /** @typedef {import('../types.mjs').Finding} Finding */
 
-/** npm dependency names that imply a web server owns the rate-limit decision. */
-const NPM_SERVER_DEPS = new Set(['express', 'next', 'koa', 'fastify', '@nestjs/core', 'hono', 'sveltekit']);
-
-/** Python package names that imply a web server owns the rate-limit decision. */
-const PY_SERVER_DEPS = new Set(['flask', 'fastapi', 'django', 'starlette', 'aiohttp', 'sanic', 'tornado']);
+/** npm dependency names that imply a web server owns the rate-limit decision.
+ * C7-B1: the manifest-recognition mechanics + dependency-name sets are the
+ * shared `detectServerFrameworks` from `src/stack.mjs`.
+ */
 
 /** npm rate-limiting packages. */
 const NPM_RATELIMIT_DEPS = new Set([
@@ -150,69 +150,6 @@ export const rateLimitProvider = {
       : { findings: [noRateLimitingFinding(frameworks, ctx)], counts: evidence.counts };
   },
 };
-
-/**
- * Detect web-server frameworks from package manifests.
- * @param {string} repoRoot
- * @param {string[]} files — repo-relative paths collected under targets + root.
- * @returns {{ frameworks: Set<string>; incomplete: boolean; limitations: string[] }}
- */
-function detectServerFrameworks(repoRoot, files) {
-  /** @type {Set<string>} */
-  const frameworks = new Set();
-  let incomplete = false;
-  /** @type {string[]} */
-  const limitations = [];
-
-  for (const file of files) {
-    const base = file.split(/[\\/]/).pop() ?? '';
-    if (base === 'package.json') {
-      let data;
-      try {
-        data = JSON.parse(readFileSync(join(repoRoot, file), 'utf8'));
-      } catch {
-        incomplete = true;
-        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
-        continue;
-      }
-      for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
-        const deps = /** @type {Record<string, unknown> | undefined} */ (data?.[key]);
-        if (!deps || typeof deps !== 'object') continue;
-        for (const name of Object.keys(deps)) {
-          if (NPM_SERVER_DEPS.has(name)) frameworks.add(name);
-        }
-      }
-    } else if (base === 'requirements.txt') {
-      let content = '';
-      try {
-        content = readFileSync(join(repoRoot, file), 'utf8');
-      } catch {
-        incomplete = true;
-        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
-        continue;
-      }
-      for (const line of content.split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('-')) continue;
-        const pkg = trimmed.split(/[<>=~!*[\s#]/)[0].trim().toLowerCase();
-        if (PY_SERVER_DEPS.has(pkg)) frameworks.add(pkg);
-      }
-    } else if (base === 'pyproject.toml') {
-      let content = '';
-      try {
-        content = readFileSync(join(repoRoot, file), 'utf8');
-      } catch {
-        incomplete = true;
-        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
-        continue;
-      }
-      for (const pkg of PY_SERVER_DEPS) {
-        if (new RegExp(`(^|\\s)${pkg}\\s*(=|>|<)`, 'i').test(content)) frameworks.add(pkg);
-      }
-    }
-  }
-  return { frameworks, incomplete, limitations };
-}
 
 /**
  * Does the repo contain any rate-limiting evidence: a rate-limit dependency,

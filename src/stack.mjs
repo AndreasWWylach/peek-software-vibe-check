@@ -142,6 +142,89 @@ export function findRulesFile(repoRoot, targets, name) {
   return rulesFiles.get(name) ?? null;
 }
 
+/** npm dependency names that imply a web server owns the response security decisions. */
+const NPM_SERVER_DEPS = new Set(['express', 'next', 'koa', 'fastify', '@nestjs/core', 'hono', 'sveltekit']);
+
+/** Python package names that imply a web server owns the response security decisions. */
+const PY_SERVER_DEPS = new Set(['flask', 'fastapi', 'django', 'starlette', 'aiohttp', 'sanic', 'tornado']);
+
+/**
+ * Shared manifest-based web-server framework recognition (C7-B1 consolidation).
+ * Detects web-server frameworks from package manifests (package.json
+ * dependencies/devDependencies/peerDependencies, requirements.txt,
+ * pyproject.toml) with read/parse-failure disclosure — the common mechanics
+ * previously duplicated in the headers/ratelimit/cors providers.
+ *
+ * C7-B1 ownership boundary: this recognizer owns ONLY the manifest-recognition
+ * mechanics and its failure disclosure. Applicability decisions, severity,
+ * findings, evidence inspection and accounting stay provider-local. The
+ * returned `frameworks` set preserves first-observation insertion order.
+ *
+ * @param {string} repoRoot
+ * @param {string[]} files — repo-relative paths (the caller's collection).
+ * @param {{ pyproject?: boolean }} [options] pyproject: false omits pyproject.toml
+ *   recognition (cors: its accepted evidence domain excludes pyproject signals
+ *   — no semantic expansion).
+ * @returns {{ frameworks: Set<string>; incomplete: boolean; limitations: string[] }}
+ */
+export function detectServerFrameworks(repoRoot, files, options = {}) {
+  const includePyproject = options.pyproject !== false;
+  /** @type {Set<string>} */
+  const frameworks = new Set();
+  let incomplete = false;
+  /** @type {string[]} */
+  const limitations = [];
+
+  for (const file of files) {
+    const base = file.split(/[\\/]/).pop() ?? '';
+    if (base === 'package.json') {
+      let data;
+      try {
+        data = JSON.parse(readFileSync(join(repoRoot, file), 'utf8'));
+      } catch {
+        incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
+        continue;
+      }
+      for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
+        const deps = /** @type {Record<string, unknown> | undefined} */ (data?.[key]);
+        if (!deps || typeof deps !== 'object') continue;
+        for (const name of Object.keys(deps)) {
+          if (NPM_SERVER_DEPS.has(name)) frameworks.add(name);
+        }
+      }
+    } else if (base === 'requirements.txt') {
+      let content = '';
+      try {
+        content = readFileSync(join(repoRoot, file), 'utf8');
+      } catch {
+        incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
+        continue;
+      }
+      for (const line of content.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('-')) continue;
+        const pkg = trimmed.split(/[<>=~!*[\s#]/)[0].trim().toLowerCase();
+        if (PY_SERVER_DEPS.has(pkg)) frameworks.add(pkg);
+      }
+    } else if (includePyproject && base === 'pyproject.toml') {
+      let content = '';
+      try {
+        content = readFileSync(join(repoRoot, file), 'utf8');
+      } catch {
+        incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
+        continue;
+      }
+      for (const pkg of PY_SERVER_DEPS) {
+        if (new RegExp(`(^|\\s)${pkg}\\s*(=|>|<)`, 'i').test(content)) frameworks.add(pkg);
+      }
+    }
+  }
+  return { frameworks, incomplete, limitations };
+}
+
 /**
  * Recursively walk a directory, recording stack markers, rules-file paths, and
  * Firebase content signals (client Firestore usage + unauthenticated handlers).

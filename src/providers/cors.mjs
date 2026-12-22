@@ -27,16 +27,16 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { IGNORED_DIRS } from '../ignore.mjs';
+import { detectServerFrameworks as detectServerFrameworksShared } from '../stack.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').RunContext} RunContext */
 /** @typedef {import('../types.mjs').Finding} Finding */
 
-/** npm dependency names that imply a web server owns CORS. */
-const NPM_SERVER_DEPS = new Set(['express', 'next', 'koa', 'fastify', '@nestjs/core', 'hono', 'sveltekit']);
-
-/** Python package names that imply a web server owns CORS. */
-const PY_SERVER_DEPS = new Set(['flask', 'fastapi', 'django', 'starlette', 'aiohttp', 'sanic', 'tornado']);
+/** npm dependency names that imply a web server owns CORS.
+ * C7-B1: the manifest-recognition mechanics + dependency-name sets are the
+ * shared `detectServerFrameworks` from `src/stack.mjs`.
+ */
 
 /** Source file extensions whose text is scanned for CORS evidence. */
 const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py', '.php']);
@@ -220,60 +220,35 @@ function wildcardFinding(file, withCredentials) {
 }
 
 /**
- * Detect web-server frameworks from package manifests.
+ * Detect web-server frameworks: the shared manifest recognizer (package.json /
+ * requirements.txt — pyproject.toml is NOT part of cors's accepted evidence
+ * domain, C7-B1) plus cors's provider-local hosting-config and PHP signals.
  * @param {string} repoRoot
  * @param {string[]} files — repo-relative paths collected under targets + root.
  * @returns {{ frameworks: Set<string>; incomplete: boolean; limitations: string[] }} detected framework/package names + read-failure disclosure.
  */
 function detectServerFrameworks(repoRoot, files) {
+  // C7-B1: per-file delegation to the shared recognizer preserves the ORIGINAL
+  // single-pass insertion order across mixed manifest/hosting/PHP fixtures.
   /** @type {Set<string>} */
   const frameworks = new Set();
   let incomplete = false;
   /** @type {string[]} */
   const limitations = [];
-
   for (const file of files) {
     const base = file.split(/[\\/]/).pop() ?? '';
     if (HOSTING_CONFIGS.has(base)) {
       frameworks.add(base);
       continue;
     }
-    if (base === 'package.json') {
-      let data;
-      try {
-        data = JSON.parse(readFileSync(join(repoRoot, file), 'utf8'));
-      } catch {
-        incomplete = true;
-        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
-        continue;
-      }
-      for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
-        const deps = /** @type {Record<string, unknown> | undefined} */ (data?.[key]);
-        if (!deps || typeof deps !== 'object') continue;
-        for (const name of Object.keys(deps)) {
-          if (NPM_SERVER_DEPS.has(name)) frameworks.add(name);
-        }
-      }
-    } else if (base === 'requirements.txt') {
-      let content = '';
-      try {
-        content = readFileSync(join(repoRoot, file), 'utf8');
-      } catch {
-        incomplete = true;
-        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
-        continue;
-      }
-      for (const line of content.split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('-')) continue;
-        const pkg = trimmed.split(/[<>=~!*[\s#]/)[0].trim().toLowerCase();
-        if (PY_SERVER_DEPS.has(pkg)) frameworks.add(pkg);
-      }
-    } else if (base === 'composer.json') {
+    if (base === 'composer.json' || base.endsWith('.php')) {
       frameworks.add('php'); // any composer app with a web entry can set CORS headers
-    } else if (base.endsWith('.php')) {
-      frameworks.add('php');
+      continue;
     }
+    const single = detectServerFrameworksShared(repoRoot, [file], { pyproject: false });
+    for (const name of single.frameworks) frameworks.add(name);
+    if (single.incomplete) incomplete = true;
+    limitations.push(...single.limitations);
   }
   return { frameworks, incomplete, limitations };
 }
