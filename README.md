@@ -14,7 +14,7 @@ Open-source, local deep-scan engine for [peek.software](https://peek.software). 
 ## Trust statement
 
 1. **Zero telemetry.** The engine never calls peek.software.
-2. **Offline & deterministic.** `run` never touches the network — only the OSV CVE lookup does, plus the separate, opt-in `probe <url>` command, which talks exclusively to the URL you provide.
+2. **Local execution, no isolation guarantee.** `run` executes entirely on your machine. The scanner itself performs no network communication except through the external analyzers it invokes: the OSV advisory-API lookup and Trivy's self-managed vulnerability-database updates (managed by Trivy, not by the scanner — their actual network activity depends on the analyzers' own configuration, cache state and environment). The separately authorized, opt-in `probe <url>` command talks exclusively to the URL you provide. The scanner enforces **no network-isolation guarantee**. Processing of fixed inputs is deterministic; results across runs can differ when analyzer versions, vulnerability databases or advisory data change.
 3. **Inert config.** `peek-config.json` is schema-validated data — never executed code.
 4. **Open & reviewable.** Apache-2.0. No hidden actions.
 
