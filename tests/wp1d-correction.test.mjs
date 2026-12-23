@@ -121,6 +121,51 @@ test('R01 provider finding carries the admitted column (production toFinding)', 
 });
 
 // ---------------------------------------------------------------------------
+// F01 (WP1-D final closure) — associated-line validation
+// ---------------------------------------------------------------------------
+
+test('F01 valid column with missing/invalid line — retained, line null, column null, never malformed', () => {
+  const { root, cleanup } = tmpRepo();
+  try {
+    // Each case carries a VALID column (12) paired with a missing or invalid
+    // line. F01: the observation is never discarded; the column is forced to
+    // null; coordinates are never coerced and never count as structural
+    // malformation.
+    const cases = [
+      { StartLine: undefined },
+      { StartLine: null },
+      { StartLine: 0 },
+      { StartLine: -1 },
+      { StartLine: 1.5 },
+      { StartLine: Number.MAX_SAFE_INTEGER + 1 },
+      { StartLine: '1' },
+      { StartLine: 'NaN' },
+    ];
+    for (const extra of cases) {
+      const a = analyzeGitleaksOutput(JSON.stringify([GL_ENTRY(root, extra)]), root, root);
+      assert.equal(a.retained.length, 1, `observation retained for ${JSON.stringify(extra)}`);
+      assert.equal(a.retained[0].line, null, `line null for ${JSON.stringify(extra)}`);
+      assert.equal(a.retained[0].column, null, `column null for ${JSON.stringify(extra)}`);
+      assert.equal(a.malformed, 0, `coordinates are never structural malformation for ${JSON.stringify(extra)}`);
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test('F01 valid line + valid positive safe-integer column retain both (no coercion)', () => {
+  const { root, cleanup } = tmpRepo();
+  try {
+    const a = analyzeGitleaksOutput(JSON.stringify([GL_ENTRY(root)]), root, root);
+    assert.equal(a.retained.length, 1);
+    assert.equal(a.retained[0].line, 1);
+    assert.equal(a.retained[0].column, 12);
+  } finally {
+    cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // R02 — end-to-end identity integrity
 // ---------------------------------------------------------------------------
 

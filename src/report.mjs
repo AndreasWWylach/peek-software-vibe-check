@@ -239,6 +239,23 @@ export function renderMarkdown(report) {
     }
     lines.push('');
     lines.push('_Zero-match executions are genuine negative results; `—` means the measurement is unavailable (not counted, not zero) or the provider never ran._');
+
+    // F02 (WP1-D final closure): provider-execution limitations are persisted
+    // in peek-report.json — they are user-facing trust-boundary facts and must
+    // also be visible in the human report. Analyzer observation counts below
+    // are distinct from normalized finding counts and never establish a count
+    // of distinct credentials.
+    const providerNotes = providerExecution.filter((run) => (run.limitations ?? []).length > 0);
+    if (providerNotes.length > 0) {
+      lines.push('');
+      lines.push('### Provider Limitations');
+      lines.push('_Persisted provider-execution limitations (as recorded in `peek-report.json`). Observation counts are analyzer counts — distinct from normalized finding counts and never an established count of distinct credentials._');
+      for (const run of providerNotes) {
+        for (const note of run.limitations) {
+          lines.push(`- **${run.provider}:** ${note}`);
+        }
+      }
+    }
   }
 
   if ((disabledChecks ?? []).length > 0) {

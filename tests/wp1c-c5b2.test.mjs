@@ -353,7 +353,7 @@ test('B2 gitleaks: public-by-design / inert classification boundaries are preser
   assert.ok((result.limitations ?? []).some((l) => /excluded by policy/.test(l)));
 });
 
-test('B2 gitleaks: malformed leaks are excluded, never findings', async () => {
+test('B2 gitleaks: malformed leaks are excluded; F01 coordinate-less observations are retained', async () => {
   const { result } = await runGitleaks({
     probe: { status: 0, stdout: '8.30.1\n', signal: null },
     create: ['src/a.js'],
@@ -368,9 +368,15 @@ test('B2 gitleaks: malformed leaks are excluded, never findings', async () => {
       ]),
     }],
   });
-  assert.equal(result.findings?.length, 1);
+  // F01 (WP1-D final closure): an invalid line no longer discards the
+  // observation — it is retained with null coordinates. Only the structural
+  // RuleID failure remains malformed.
+  assert.equal(result.findings?.length, 2);
+  const nullLine = /** @type {any[]} */ (result.findings).find((f) => f.line === null);
+  assert.ok(nullLine, 'coordinate-less observation retained');
+  assert.equal(nullLine.column, null, 'column null without a valid line');
   assert.equal(result.status, 'partially-completed');
-  assert.ok((result.limitations ?? []).some((l) => /2 malformed leak entrie/.test(l)));
+  assert.ok((result.limitations ?? []).some((l) => /1 malformed leak entrie/.test(l)));
 });
 
 test('B2 gitleaks: containment + membership — out-of-repo and out-of-target leaks excluded', async () => {

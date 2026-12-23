@@ -356,3 +356,67 @@ test('renderMarkdown discloses unsupported-context findings instead of hiding th
   assert.ok(markdown.includes('Missing tenant isolation'), markdown);
   assert.ok(markdown.includes('transaction abstraction'), markdown);
 });
+
+test('F02 provider-execution limitations are surfaced in the rendered audit report', () => {
+  const report = {
+    engine: { name: 'vibe-check', version: '0.1.0', commit: 'abc1234' },
+    generatedAt: '2026-12-22T00:00:00.000Z',
+    riskScore: { total: 15, max: 350, tier: 'green', riskPercentage: 4 },
+    pillars: [],
+    findings: [],
+    dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
+    skippedProviders: [],
+    notStaticallyVerifiable: [],
+    providerExecution: [
+      {
+        provider: 'trivy',
+        status: 'completed-with-findings',
+        matches: 1,
+        analyzedFiles: 5,
+        limitations: [
+          'trivy reported 2 secret observation(s) at app.js:1 (rule github-pat) sharing indistinguishable line-level coordinates — the number of distinct credentials at that location cannot be established from coordinates alone; observations are preserved conservatively',
+        ],
+      },
+      {
+        provider: 'gitleaks',
+        status: 'completed-with-findings',
+        matches: 2,
+        analyzedFiles: 5,
+        limitations: ['gitleaks identity: version declaration unavailable'],
+      },
+    ],
+  };
+
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.match(markdown, /### Provider Limitations/);
+  assert.match(markdown, /\*\*trivy:\*\* trivy reported 2 secret observation\(s\) at app\.js:1 \(rule github-pat\)/);
+  assert.match(markdown, /cannot be established from coordinates alone/);
+  assert.match(markdown, /Observation counts are analyzer counts/);
+  assert.match(markdown, /\*\*gitleaks:\*\* gitleaks identity: version declaration unavailable/);
+});
+
+test('F02 single-observation control renders no spurious multiplicity disclosure', () => {
+  const report = {
+    engine: { name: 'vibe-check', version: '0.1.0', commit: 'abc1234' },
+    generatedAt: '2026-12-22T00:00:00.000Z',
+    riskScore: { total: 15, max: 350, tier: 'green', riskPercentage: 4 },
+    pillars: [],
+    findings: [],
+    dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
+    skippedProviders: [],
+    notStaticallyVerifiable: [],
+    providerExecution: [
+      {
+        provider: 'trivy',
+        status: 'completed-with-findings',
+        matches: 1,
+        analyzedFiles: 5,
+        limitations: [],
+      },
+    ],
+  };
+
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.doesNotMatch(markdown, /Provider Limitations/);
+  assert.doesNotMatch(markdown, /indistinguishable line-level coordinates/);
+});

@@ -19,7 +19,9 @@
  *   source (EMPTY stdout + `FTL stat` on stderr, capture gl-04). Payload
  *   recognition resolves it — empty stdout is a declared failure, never
  *   clean, never findings.
- * - Admission consumes RuleID / File / StartLine / Description ONLY.
+ * - Admission consumes RuleID / File / Description structurally; StartLine /
+ *   StartColumn are OPTIONAL positional evidence — a missing/invalid
+ *   coordinate never discards an otherwise valid observation (F01).
  *   Secret/Match/Fingerprint are never consumed or persisted (credential
  *   non-persistence, standing rule). The `file:rule:line` fingerprint is NOT
  *   established as a unique occurrence identity — no coordinate-equivalence
@@ -219,21 +221,31 @@ export function analyzeGitleaksOutput(stdout, repoRoot, target) {
       continue;
     }
     const lineRaw = leak.StartLine;
-    const lineOk = lineRaw === undefined || lineRaw === null || (typeof lineRaw === 'number' && Number.isSafeInteger(lineRaw) && lineRaw > 0);
-    if (!lineOk) {
-      analysis.malformed += 1;
-      continue;
-    }
+    // F01 (WP1-D final closure): coordinates are optional positional evidence,
+    // never a validity gate. A missing/invalid line must NOT discard an
+    // otherwise valid observation; the column is admitted only when it is
+    // associated with a valid positive safe-integer line. No numeric coercion.
+    const line =
+      typeof lineRaw === 'number' && Number.isSafeInteger(lineRaw) && lineRaw > 0
+        ? lineRaw
+        : null;
+
     const description = typeof leak.Description === 'string' ? leak.Description : '';
 
-    // R01 (WP1-D): admit the analyzer-reported match-start byte column when it
-    // is a positive safe integer — positional evidence only. It does NOT
+    // R01/F01: admit the analyzer-reported match-start byte column as
+    // positional evidence only, and only when its line is valid. It does NOT
     // establish a credential boundary or a verified Unicode character position
     // (captured multibyte caveat: an observed case-specific +1 deviation).
     // Malformed/missing coordinates stay null; an unavailable optional
     // coordinate never discards an otherwise valid observation.
     const columnRaw = leak.StartColumn;
-    const column = typeof columnRaw === 'number' && Number.isSafeInteger(columnRaw) && columnRaw > 0 ? columnRaw : null;
+    const column =
+      line !== null &&
+      typeof columnRaw === 'number' &&
+      Number.isSafeInteger(columnRaw) &&
+      columnRaw > 0
+        ? columnRaw
+        : null;
 
     // B1-F01 attribution: containment, then submission membership.
     const normalized = isAbsolute(leak.File) ? normalize(leak.File) : null;
@@ -258,7 +270,9 @@ export function analyzeGitleaksOutput(stdout, repoRoot, target) {
     }
     // Transient file-line consumption by the existing classifier (never the
     // payload's Secret/Match fields; the value itself is never copied out).
-    const flaggedLine = readLine(normalized, typeof lineRaw === 'number' ? lineRaw : 0);
+    // A missing/invalid line yields no line text — the observation is still
+    // classified and retained with null coordinates (F01).
+    const flaggedLine = line === null ? '' : readLine(normalized, line);
     const secretClass = classifySecretValue(flaggedLine, normalized);
     if (secretClass === 'public-by-design' || secretClass === 'inert') {
       analysis.excludedByPolicy += 1;
@@ -283,7 +297,7 @@ export function analyzeGitleaksOutput(stdout, repoRoot, target) {
       description,
       file: repoFile,
       absFile: normalized,
-      line: typeof lineRaw === 'number' && lineRaw > 0 ? lineRaw : null,
+      line,
       column,
       classification,
     });
