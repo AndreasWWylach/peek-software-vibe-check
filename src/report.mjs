@@ -681,11 +681,19 @@ function formatFinding(finding) {
   if (finding.message && finding.message !== finding.title) {
     parts.push(`  - ${finding.message}`);
   }
-  // Fix strategies render only for CONFIRMED dispositions — a suspected /
-  // hardening / informational observation must not read like a mandate.
+  // Stage 1B: fix strategies render only for evidence-supported DEFECT
+  // confirmations — a transitional (pattern-match/advisory) confirmation keeps
+  // disposition 'confirmed' for contract compatibility but never reads like a
+  // mandate. The assessment's own mode remains authoritative and is never
+  // overridden here.
   const disposition = finding.assessment?.disposition;
-  if (finding.fixSummary && (disposition === 'confirmed' || disposition === undefined)) {
+  if (finding.fixSummary && finding.assessment?.confirmation === 'defect') {
     parts.push(`  - 🔧 Fix: ${finding.fixSummary}`);
+  }
+  if (disposition === 'confirmed' && finding.assessment?.confirmation !== 'defect') {
+    parts.push(
+      `  - ⚠️ Transitional confirmation — the pattern/advisory observation is recorded, not an established defect; assessed mode: ${finding.assessment?.mode ?? 'investigate'}.`,
+    );
   }
   if (finding.corroboratedBy && finding.corroboratedBy.length > 0) {
     parts.push(`  - 🤝 Confirmed by ${finding.corroboratedBy.join(' + ')} (cross-tool agreement).`);
@@ -764,8 +772,13 @@ function formatFindingGroup(key, findings) {
 
   const lines = [`- ${marker} **${key}** — ${first.title} (${findings.length})`];
   if (first.message && first.message !== first.title) lines.push(`  - ${first.message}`);
-  if (first.fixSummary && (first.assessment?.disposition === 'confirmed' || first.assessment?.disposition === undefined)) {
+  if (first.fixSummary && first.assessment?.confirmation === 'defect') {
     lines.push(`  - 🔧 Fix: ${first.fixSummary}`);
+  }
+  if (first.assessment?.disposition === 'confirmed' && first.assessment?.confirmation !== 'defect') {
+    lines.push(
+      `  - ⚠️ Transitional confirmation — the pattern/advisory observation is recorded, not an established defect; assessed mode: ${first.assessment?.mode ?? 'investigate'}.`,
+    );
   }
   if (first.corroboratedBy?.length) {
     lines.push(`  - 🤝 Confirmed by ${first.corroboratedBy.join(' + ')} (cross-tool agreement).`);

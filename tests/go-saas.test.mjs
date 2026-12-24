@@ -77,11 +77,17 @@ test('go-saas: every expected defect is detected end-to-end', { skip }, async ()
       `${entry.teardownId} prompt must cite ${entry.file}`,
     );
   }
-  // Every introduced defect carries strategy evidence → a Fix block exists for
-  // each (advisory groups render Review instead).
+  // Stage 1B §4.2: introduced semgrep defects are PATTERN MATCHES — the
+  // authoritative downstream action is investigation, never mandatory
+  // correction. Each introduced defect must have an Investigate block and
+  // NONE may render a Fix block (no defect confirmation exists).
   assert.ok(
-    (fixPrompts.match(/^\*\*Fix:\*\*/gm) ?? []).length >= expected.length,
-    'every introduced defect has a fix block',
+    (fixPrompts.match(/^\*\*Investigate:\*\*/gm) ?? []).length >= expected.length,
+    'every introduced defect has an investigate block',
+  );
+  assert.ok(
+    !fixPrompts.includes('**Fix:**'),
+    'no pattern-matched finding may render a mandatory fix block',
   );
   // No cross-stack remediation leakage.
   for (const forbidden of ['execFile', 'prepare()', 'wp_ajax', 'multer']) {

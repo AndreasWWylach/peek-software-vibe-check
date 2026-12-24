@@ -112,7 +112,7 @@ const DEFAULTS = {
   pillar: /** @type {Pillar} */ ('security'),
   severity: /** @type {Severity} */ ('critical'),
   fixSummary:
-    'Move the secret to the server: use a server-only environment variable and call it from a route handler — never ship the SDK or the key to the browser.',
+    'Establish whether the matched value is an actual credential. If confirmed, remove it from the exposed location, use an appropriate secret-management mechanism, and revoke or rotate the affected credential as necessary.',
 };
 
 /** Bounded declared-version token from `gitleaks version` ("8.30.1"). */
@@ -591,7 +591,7 @@ function toFinding(leak, repoRoot, fact) {
     message: message !== null && message.length > REPRESENTATION_BOUNDS.message ? message.slice(0, REPRESENTATION_BOUNDS.message) : message,
     fixSummary: clientExposed
       ? fact?.fixSummary ?? DEFAULTS.fixSummary
-      : 'Move the value to a server-side environment variable or secrets manager and rotate it — it is committed to git history.',
+      : 'Establish whether the matched value is an actual credential. If confirmed, remove it from the exposed location, use an appropriate secret-management mechanism, and revoke or rotate the affected credential as necessary — it is committed to git history.',
     source: { provider: 'gitleaks', ruleId: leak.ruleId },
     dependency: null,
   };

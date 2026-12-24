@@ -19,7 +19,10 @@ const CLEAN_CI = { noPipeline: false, noTests: false, noCoverage: false };
 function readiness(overrides) {
   return computeReadiness({
     deps: { critical: 0, high: 0 },
-    code: { critical: 0, high: 0 },
+    // Stage 1B: code input is authority-scoped — only DEFECT-confirmed
+    // findings carry correction authority; unresolved observations are
+    // reported separately (investigate, not fix).
+    code: { criticalDefects: 0, highDefects: 0, criticalUnresolved: 0, highUnresolved: 0 },
     ci: CLEAN_CI,
     appCheckOff: null,
     disabledCount: 0,
@@ -47,15 +50,15 @@ test('computeReadiness: critical CVE → no-go', () => {
 });
 
 test('REG-013: confirmed critical code findings → no-go', () => {
-  const r = readiness({ code: { critical: 1, high: 0 } });
+  const r = readiness({ code: { criticalDefects: 1, highDefects: 0, criticalUnresolved: 0, highUnresolved: 0 } });
   assert.equal(r.status, 'no-go');
-  assert.ok(r.conditions.some((c) => c.includes('1 confirmed critical code finding')));
+  assert.ok(r.conditions.some((c) => c.includes('1 confirmed critical code defect')));
 });
 
 test('REG-013: confirmed high code findings → conditional review', () => {
-  const r = readiness({ code: { critical: 0, high: 4 } });
+  const r = readiness({ code: { criticalDefects: 0, highDefects: 4, criticalUnresolved: 0, highUnresolved: 0 } });
   assert.equal(r.status, 'conditional');
-  assert.ok(r.conditions.some((c) => c.includes('4 confirmed high code finding')));
+  assert.ok(r.conditions.some((c) => c.includes('4 confirmed high code defect')));
 });
 
 test('computeReadiness: App Check off is a condition; opt-in disabled checks are notes, not blockers', () => {

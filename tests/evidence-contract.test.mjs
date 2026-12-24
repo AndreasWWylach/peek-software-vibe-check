@@ -216,13 +216,15 @@ test('transition contract: advisory evidence does NOT establish deployment, reac
 
 test('decision path: resolveDisposition distinguishes defect-level, transitional and rejected outcomes', () => {
   // Observation-level evidence → confirmed, but TRANSITIONAL (legacy), never defect.
+  // Stage 1B §4.2: a pattern-match observation is an unresolved risk — the
+  // authorized downstream action is investigation, never mandatory correction.
   const transitional = resolveDisposition(evidence({ origin: 'pattern-match', proposition: 'pattern-matched' }), {
     artifactRole: 'production',
     confidence: 'high',
     confirmedRationale: 'application-level pattern match',
   });
   assert.equal(transitional.disposition, 'confirmed');
-  assert.equal(transitional.mode, 'fix');
+  assert.equal(transitional.mode, 'investigate');
   assert.equal(transitional.confirmation, 'transitional', 'a confirmed pattern occurrence is NOT evidence-supported defect confirmation');
 
   const notConfirmed = resolveDisposition(evidence({ origin: 'pattern-match', proposition: 'defect-demonstrated' }), {
@@ -239,11 +241,11 @@ test('decision path: resolveDisposition distinguishes defect-level, transitional
 
 test('decision path: assessFinding routes through the three-state confirmation contract (production integration)', () => {
   // A provider matched THIS code with the bounded proposition 'pattern-matched'
-  // — disposition/mode preserved (legacy), but labeled TRANSITIONAL: never an
-  // evidence-supported defect confirmation.
+  // — disposition preserved (legacy), labeled TRANSITIONAL, and the Stage 1B
+  // authorized action is investigation: never an evidence-supported defect.
   const teardown = assessFinding(finding({ kind: 'teardown', teardownId: 'TD-033' }));
   assert.equal(teardown.disposition, 'confirmed');
-  assert.equal(teardown.mode, 'fix');
+  assert.equal(teardown.mode, 'investigate');
   assert.equal(teardown.evidence?.proposition, 'pattern-matched');
   assert.equal(teardown.confirmation, 'transitional');
 
@@ -256,6 +258,9 @@ test('decision path: assessFinding routes through the three-state confirmation c
   assert.equal(dependency.disposition, 'confirmed');
   assert.equal(dependency.evidence?.proposition, 'component-affected');
   assert.equal(dependency.confirmation, 'transitional');
+  // Dependency advisories are a distinct evidence origin: their confirmed
+  // action remains fix (the database entry is the demonstrated defect).
+  assert.equal(dependency.mode, 'fix', 'advisory-database evidence keeps fix authority');
 
   // The heuristic class is rejected by the SAME decision path.
   const heuristic = assessFinding(
@@ -275,9 +280,11 @@ test('decision path: assessFinding routes through the three-state confirmation c
 test('legacy behavior boundary: disposition semantics are preserved; the transitional label is machine-readable', () => {
   const assessment = assessFinding(finding({ kind: 'teardown', teardownId: 'TD-008', severity: 'critical' }));
   // The disposition contract keeps its established meaning (Phase B):
-  // confirmed + fix for a provider-verified teardown match.
+  // confirmed for a provider-verified teardown match — but Stage 1B §4.2
+  // removes mandatory-correction authority from pattern matches: the
+  // confirmed action is investigation.
   assert.equal(assessment.disposition, 'confirmed');
-  assert.equal(assessment.mode, 'fix');
+  assert.equal(assessment.mode, 'investigate');
   // The EVIDENCE scopes exactly which claim was confirmed — the bounded
   // pattern proposition, never exposure/exploitability/authorization.
   assert.equal(assessment.evidence?.proposition, 'pattern-matched');

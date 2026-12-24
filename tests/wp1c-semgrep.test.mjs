@@ -1032,7 +1032,11 @@ test('R-C4-30: properly admitted legitimate findings retain authorized downstrea
     const { codeFindings, scores, markdown } = await productionChain(findings, executions);
     assert.equal(codeFindings.length, 2, 'both legitimately scored');
     assert.ok(scores.total > 0, 'scoring authority intact');
-    assert.ok(markdown.includes('**Fix:**'), 'fix authority intact for legitimate findings');
+    // Stage 1B §4.2: pattern-matched findings keep their admission and score
+    // but their authoritative downstream action is investigation — a fix
+    // directive without defect confirmation would be an authority failure.
+    assert.ok(markdown.includes('**Investigate:**'), 'investigation authority intact for legitimate pattern matches');
+    assert.ok(!markdown.includes('**Fix:**'), 'no mandatory fix authority without defect confirmation');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

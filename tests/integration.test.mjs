@@ -101,7 +101,12 @@ test(
     const fixPrompts = await readFile(join(outDir, 'FIX-PROMPTS.md'), 'utf8');
     assert.ok(fixPrompts.includes('TD-016'), 'expected FIX-PROMPTS.md to mention TD-016');
     assert.ok(fixPrompts.includes('## Checklist'), 'expected the prompt checklist');
-    assert.ok(fixPrompts.includes('vibe-check run --config'), 'expected re-run verification instructions');
+    // Stage 1B §4.2: the fixture's findings are pattern matches — the
+    // authoritative directive is investigation. The re-run verification
+    // instruction is fix-only; investigate groups carry the evidence-first
+    // verification criterion instead (contract change, GO §11).
+    assert.ok(fixPrompts.includes('**Investigate:**'), 'expected investigation directives');
+    assert.ok(!fixPrompts.includes('vibe-check run --config'), 'no mandatory re-scan directive for unresolved observations');
     assert.ok(markdown.includes('## Fix Prompts'), 'expected the Fix Prompts report section');
     // The calibration overlay renders: the self-report vs. scan table + the
     // per-hotspot moments (⚠️ = self-report contradicted, ✅ = not found).

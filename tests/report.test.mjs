@@ -104,6 +104,16 @@ test('renderMarkdown explains each finding with its message and fix', () => {
         message: 'Output is unbounded and spend is unconstrained.',
         fixSummary: 'Cap max_tokens, require auth, and rate-limit per user.',
         source: { provider: 'semgrep', ruleId: 'peek-td-002' },
+        // Stage 1B: the finding block only renders a fix strategy for an
+        // evidence-supported DEFECT confirmation.
+        assessment: {
+          disposition: 'confirmed',
+          mode: 'fix',
+          confidence: 'high',
+          artifactRole: 'production',
+          rationale: 'Direct application evidence demonstrates the defect.',
+          confirmation: 'defect',
+        },
       },
     ],
     dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },

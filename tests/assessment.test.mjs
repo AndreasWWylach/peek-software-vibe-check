@@ -52,18 +52,24 @@ test('advisory findings assess as informational with mode none and a recorded ra
   assert.match(assessment.rationale, /advisory/i);
 });
 
-test('teardown findings assess as confirmed with mode fix and high confidence', () => {
+test('teardown pattern matches assess as confirmed-transitional with investigate mode (Stage 1B)', () => {
+  // Stage 1B §4.2: a pattern match is an unresolved risk observation —
+  // disposition stays 'confirmed' for contract compatibility, confirmation
+  // is 'transitional', and the authorized action is investigation, never
+  // mandatory correction.
   const assessment = assessFinding(finding({ kind: 'teardown', teardownId: 'TD-033' }));
   assert.equal(assessment.disposition, 'confirmed');
-  assert.equal(assessment.mode, 'fix');
+  assert.equal(assessment.mode, 'investigate');
+  assert.equal(assessment.confirmation, 'transitional');
   assert.equal(assessment.confidence, 'high');
   assert.match(assessment.rationale, /teardown rule/i);
 });
 
-test('hygiene findings are confirmed but at medium confidence', () => {
+test('hygiene findings are confirmed-transitional but at medium confidence', () => {
   const assessment = assessFinding(finding({}));
   assert.equal(assessment.disposition, 'confirmed');
-  assert.equal(assessment.mode, 'fix');
+  assert.equal(assessment.mode, 'investigate');
+  assert.equal(assessment.confirmation, 'transitional');
   assert.equal(assessment.confidence, 'medium');
 });
 
@@ -567,12 +573,16 @@ test('D01 unrelated high/critical findings: unchanged downstream assessment and 
       assert.ok(unrefinedBefore, `${severity}: unrelated rule untouched`);
       // Downstream behavior is unchanged — not merely the absence of refinement.
       assessFindings([f]);
+      // Stage 1B §4.2: unrelated non-advisory findings keep disposition
+      // 'confirmed' but are transitional risk observations — the authorized
+      // downstream action is investigation, never mandatory correction.
       assert.equal(f.assessment?.disposition, 'confirmed', `${severity}: unrelated non-advisory stays confirmed`);
-      assert.equal(f.assessment?.mode, 'fix', `${severity}: code-modifying authority unchanged for unrelated findings`);
+      assert.equal(f.assessment?.mode, 'investigate', `${severity}: unresolved observation investigates, never mandatorily fixes`);
+      assert.equal(f.assessment?.confirmation, 'transitional', `${severity}: pattern evidence is transitional`);
       assert.equal(f.severity, severity, `${severity}: original severity preserved`);
       const markdown = renderFinding(f);
-      assert.match(markdown, /Mode:\*\* Fix/);
-      assert.ok(markdown.includes('**Fix:**'), `${severity}: mandatory fix directive remains for unrelated findings`);
+      assert.match(markdown, /Mode:\*\* Investigate/);
+      assert.ok(!markdown.includes('**Fix:**'), `${severity}: no mandatory fix directive for an unresolved observation`);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

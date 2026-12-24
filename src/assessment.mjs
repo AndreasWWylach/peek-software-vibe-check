@@ -177,6 +177,42 @@ export function canConfirm(evidence) {
 }
 
 /**
+ * Stage 1B — the single derived authority classification for downstream
+ * consumers (NOT persisted; derived from the existing assessment contract
+ * fields — no parallel representation). Three classes cover every finding:
+ *
+ * - `defect`: `confirmation === 'defect'` — evidence-supported defect
+ *   confirmation. Only this class authorizes defect-language treatment
+ *   (readiness resolve-conditions, fix-mode remediation, fix-strategy
+ *   presentation).
+ * - `unresolved`: everything else that remains a code-security risk signal —
+ *   transitional/observation/unknown confirmations, suspected/hardening
+ *   dispositions, and MISSING assessment (missing assessment is unresolved,
+ *   never defect — Stage 1B §4.4/§6).
+ * - `non-defect`: advisory/informational observations whose evidence does not
+ *   support the claimed defect (reported, not scored — existing contract).
+ *   NOTE: unscored does NOT establish safety — informational advisories stay
+ *   visible with their rationale and limitations.
+ *
+ * Disposition alone cannot express this: the transitional contract keeps
+ * disposition `confirmed` for compatibility, so consumers must read
+ * `confirmation`. A single shared predicate prevents duplicated
+ * confirmation logic with divergent semantics in each consumer.
+ * @param {Finding} finding
+ * @returns {'defect' | 'unresolved' | 'non-defect'}
+ */
+export function authorityOf(finding) {
+  const assessment = finding.assessment;
+  if (!assessment) return 'unresolved'; // missing assessment never defect
+  if (assessment.confirmation === 'defect') return 'defect';
+  if (finding.advisory === true) return 'non-defect';
+  if (assessment.disposition === 'unsupported' || assessment.disposition === 'suppressed') {
+    return 'non-defect'; // reported, never scored — existing contract treatment
+  }
+  return 'unresolved';
+}
+
+/**
  * The transition-rule explanation for a confirmation decision (used by the
  * contract fixtures and the recorded rationale).
  * @param {Evidence} evidence
@@ -215,11 +251,14 @@ export function confirmationRule(evidence) {
  *
  * - `canConfirmDefect(evidence)` → disposition `confirmed`, mode `fix`,
  *   confirmation **`defect`** — evidence-supported defect confirmation.
- * - `canConfirmObservation(evidence)` → disposition `confirmed`, mode `fix`,
+ * - `canConfirmObservation(evidence)` → disposition `confirmed`,
  *   confirmation **`transitional`** — LEGACY assessment preserved for
  *   operational compatibility; the confirmed pattern occurrence is NOT an
- *   evidence-supported defect confirmation (WP3/WP5/WP6 must adopt the
- *   authoritative assessment before release acceptance).
+ *   evidence-supported defect confirmation. Mode is `investigate` for
+ *   pattern matches (Stage 1B — the authorized action is investigation,
+ *   never mandatory correction); `advisory-database` evidence keeps mode
+ *   `fix` (the component-affected proposition is established and the
+ *   universal upgrade remediation remains appropriate).
  * - otherwise → disposition `suspected`, mode `investigate`, confirmation
  *   `transitional` (legacy), `observation` (application evidence observed but
  *   proposition unsupported) or `unknown` (missing evidence).
@@ -242,9 +281,19 @@ export function resolveDisposition(evidence, options) {
     };
   }
   if (canConfirmObservation(evidence)) {
+    // Transitional legacy assessment: disposition/confirmation preserved for
+    // contract compatibility, but the observation does NOT establish the
+    // defect suggested by its analyzer rule. Authorized action is therefore
+    // investigation, never mandatory correction (Stage 1B — assessment
+    // authority is set here, at the assessment boundary, not in renderers).
+    const mode =
+      evidence.origin === 'advisory-database'
+        ? 'fix' // dependency advisories: the component-affected proposition IS
+        // established; the universal upgrade remediation remains appropriate.
+        : 'investigate';
     return {
       disposition: 'confirmed',
-      mode: DEFAULT_MODE_FOR_DISPOSITION.confirmed,
+      mode,
       confidence: options.confidence,
       artifactRole: options.artifactRole,
       rationale: options.confirmedRationale,
@@ -469,6 +518,55 @@ export function assessFindings(findings) {
  * @returns {Finding} the same finding, assessment refined in place.
  */
 export function applySourceContext(finding, repoRoot) {
+  // Stage 1B §4.3 — bounded evidence-supported non-defect refinement for the
+  // demonstrated gosec G101 false-positive class. This is a SOURCE-CONTEXT
+  // determination, not a hardcoded exception: the actual matched line is read
+  // from the scanned file, and only the narrowest reliable shape qualifies.
+  if (
+    finding.teardownId === 'TD-016' &&
+    finding.source?.provider === 'gosec' &&
+    finding.source?.ruleId === 'G101' &&
+    finding.line != null &&
+    !finding.assessment
+  ) {
+    const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
+    const lineText = readLine(abs, finding.line);
+    if (lineText) {
+      // A single assignment of ONE quoted literal to a named constant/variable.
+      const assignment = /^\s*(?:const\s+)?[A-Za-z_]\w*\s*(?:[\w.*\[\]]+\s+)?=\s*"([^"]+)"\s*$/.exec(lineText);
+      if (assignment) {
+        const value = assignment[1];
+        // Pure lowercase word-list values (letters/underscores, length 3-48) are
+        // definitionally identifier material, not credential material of any
+        // reasonable strength. Values containing digits, case variation or
+        // symbols do NOT qualify — they stay unresolved risk observations.
+        if (/^[a-z][a-z_]{2,47}$/.test(value)) {
+          finding.advisory = true;
+          finding.assessment = {
+            disposition: 'informational',
+            mode: 'none',
+            confidence: 'high',
+            artifactRole: finding.inTests ? 'test' : 'production',
+            rationale: `Direct source evidence establishes that the matched value is an identifier-shaped named constant (${value.length} lowercase letters/underscores), not credential material — the G101 pattern match does not support the claimed hardcoded-credential defect.`,
+            evidence: {
+              origin: 'application-evidence',
+              proposition: 'non-credential-constant',
+              trustBoundary: 'inferred',
+              limitations: [
+                'This refinement recognizes only the narrowest reliable shape: a single quoted lowercase word-list value assigned to a named constant. Dotted, path-like, mixed-case or digit-bearing values are NOT classified here and remain unresolved risk observations.',
+                'A deliberately weak lowercase-only secret in the same shape would be misclassified — such values are still reported (informational), never treated as safe.',
+              ],
+            },
+            confirmation: 'observation',
+          };
+          return finding;
+        }
+      }
+    }
+    // Not reliably distinguishable — the observation stays unresolved and is
+    // disclosed through the standard transitional assessment path.
+    return finding;
+  }
   if (finding.teardownId !== 'TD-008' || finding.line == null || finding.assessment) return finding;
   const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
   const lineText = readLine(abs, finding.line);

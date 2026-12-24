@@ -13,6 +13,7 @@
  * same scan and confirm the specific finding is gone.
  */
 import { severityRank } from './scoring.mjs';
+import { authorityOf } from './assessment.mjs';
 
 /** @typedef {import('./types.mjs').Finding} Finding */
 /** @typedef {import('./types.mjs').Report} Report */
@@ -30,6 +31,7 @@ import { severityRank } from './scoring.mjs';
  * @property {string | null} rationale — the members' assessed rationale (why this mode was chosen).
  * @property {RemediationMode} mode — fix / investigate / harden / review / none (REG-008, B-03).
  * @property {RemediationMode | null} assessmentMode — the members' assessed mode (authoritative; null when findings carry no assessment).
+ * @property {boolean} defectConfirmed — the members' assessment carries evidence-supported defect confirmation — the ONLY class that authorizes mandatory correction (Stage 1B).
  * @property {boolean} unsupported — members carry an unsupported-abstraction disposition.
  * @property {string} key — the complete grouping identity (kind, id, title, disposition, mode, strategy) used as the deterministic sort tie-breaker.
  * @property {Array<{ file: string; line: number | null; note: string }>} locations
@@ -150,16 +152,26 @@ function betterText(current, incoming) {
  * catalog fix text is still investigated, never mandatorily fixed).
  * Unassessed findings (e.g. old persisted JSON) fall back to the evidence
  * heuristics: dependency → fix, advisory → review, unsupported → review,
- * strategy text present → fix, otherwise investigate (B-03 safe fallback).
+ * otherwise investigate (B-03 safe fallback). Stage 1B §4.4: an assessed
+ * mode 'fix' WITHOUT defect confirmation is an incomplete assessment and
+ * must not authorize mandatory correction — it falls through to the same
+ * unresolved handling (authorityOf-consistent).
  * @param {RemediationGroup} group
  * @returns {RemediationMode}
  */
 function deriveMode(group) {
   if (group.kind === 'dependency') return 'fix'; // universal upgrade strategy
-  if (group.assessmentMode) return group.assessmentMode;
+  // Stage 1B §4.4: an assessed fix mode is authoritative ONLY when the
+  // assessment carries defect confirmation — otherwise it is an incomplete
+  // assessment (unresolved, like a missing assessment).
+  if (group.assessmentMode && (group.assessmentMode !== 'fix' || group.defectConfirmed)) {
+    return group.assessmentMode;
+  }
   if (group.advisory) return 'review'; // informational — act only if intended
   if (group.unsupported) return 'review'; // REG-009: could not be established
-  return group.fixSummary ? 'fix' : 'investigate';
+  // Stage 1B §4.4: missing or incomplete assessment is unresolved — strategy
+  // text alone (a catalog fixSummary) never authorizes mandatory correction.
+  return 'investigate';
 }
 
 /**
@@ -202,6 +214,7 @@ function emptyGroup(finding, key) {
     rationale: finding.assessment?.rationale ?? null,
     mode: isDependency ? 'fix' : 'investigate', // re-derived after the loop
     assessmentMode: finding.assessment?.mode ?? null,
+    defectConfirmed: authorityOf(finding) === 'defect',
     unsupported: finding.assessment?.disposition === 'unsupported',
     key,
     locations: [],

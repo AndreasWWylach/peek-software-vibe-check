@@ -34,7 +34,7 @@
       "pillar": "security",
       "severity": "critical",
       "points": null,
-      "fixSummary": "Move the secret to the server: create the PaymentIntent in a route handler using a server-only environment variable, and have the client call that endpoint — never ship the SDK or the key to the browser.",
+      "fixSummary": "Establish whether the matched value is an actual credential. If confirmed, remove it from the exposed location, use an appropriate secret-management mechanism, and revoke or rotate the affected credential as necessary.",
       "mappedQuestion": "Q1.1",
       "languages": [
         "typescript",

@@ -98,6 +98,16 @@ test('renderFixPrompts includes evidence, fix, teardown link and verification', 
         severity: 'critical', file: 'src/db/users.ts', line: 45,
         message: 'SQL assembled by string concatenation.',
         fixSummary: 'Pass values as placeholders.',
+        // Stage 1B: fix-mode rendering requires an explicit evidence-supported
+        // DEFECT confirmation — a bare pattern match only investigates.
+        assessment: {
+          disposition: 'confirmed',
+          mode: 'fix',
+          confidence: 'high',
+          artifactRole: 'production',
+          rationale: 'Direct application evidence demonstrates the injection.',
+          confirmation: 'defect',
+        },
       }),
     ],
   };
@@ -144,7 +154,9 @@ test('A1: mode derivation — fix, investigate (safe fallback), review', () => {
     finding({ kind: 'hygiene', title: 'Conventional config secret', file: 'c.ts', advisory: true }),
   ]);
   const byTitle = new Map(groups.map((g) => [g.title, g]));
-  assert.equal(byTitle.get('SQL concat')?.mode, 'fix');
+  // Stage 1B §4.4: a catalog fixSummary without an assessment does NOT
+  // authorize mandatory correction — the safe fallback is investigation.
+  assert.equal(byTitle.get('SQL concat')?.mode, 'investigate', 'strategy text alone never authorizes a fix');
   assert.equal(byTitle.get('Opaque thing')?.mode, 'investigate', 'no strategy → investigate, never invent');
   assert.equal(byTitle.get('Conventional config secret')?.mode, 'review');
 });
@@ -191,7 +203,19 @@ test('B-03/REG-009: unsupported-abstraction members render as review, not fix', 
 });
 
 test('B-03/REG-018: confirmed and unsupported members never share a group', () => {
-  const confirmed = finding({ kind: 'teardown', teardownId: 'TD-008', severity: 'critical', title: 'T', fixSummary: 'Fix it.' });
+  const confirmed = finding({
+    kind: 'teardown', teardownId: 'TD-008', severity: 'critical', title: 'T', fixSummary: 'Fix it.',
+    // Stage 1B: membership in a fix-mode group requires an explicit DEFECT
+    // confirmation — without it the member derives investigate.
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Direct application evidence.',
+      confirmation: 'defect',
+    },
+  });
   const unsupported = finding({
     kind: 'teardown',
     teardownId: 'TD-008',
@@ -428,7 +452,8 @@ test('C1 punch list: identical rule/title/strategy with DIFFERENT modes never sh
   const confirmedFix = finding({
     kind: 'teardown', teardownId: 'TD-008', title: 'Query without tenant scope',
     file: 'a.go', line: 1, severity: 'critical', fixSummary: 'Scope the query.',
-    assessment: { disposition: 'confirmed', mode: 'fix', confidence: 'high', artifactRole: 'production', rationale: 'x' },
+    // Stage 1B: mode 'fix' is authoritative only WITH defect confirmation.
+    assessment: { disposition: 'confirmed', mode: 'fix', confidence: 'high', artifactRole: 'production', rationale: 'x', confirmation: 'defect' },
   });
   const confirmedReview = finding({
     kind: 'teardown', teardownId: 'TD-008', title: 'Query without tenant scope',

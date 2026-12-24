@@ -19,14 +19,20 @@
 /**
  * Compute the go-live readiness verdict.
  *
- * REG-013 (P0): CONFIRMED critical code findings are launch-blocking, exactly
- * like critical dependency CVEs — a low aggregate risk score must never
- * conceal a release-blocking vulnerability. Confirmed high-severity code
- * findings add review conditions (context-dependent release restriction).
+ * REG-013 (P0) + Stage 1B §6 policy:
+ *   - evidence-supported critical code DEFECTS block launch exactly like
+ *     critical dependency CVEs;
+ *   - eligible unresolved critical code-security OBSERVATIONS block launch
+ *     with an investigation requirement (never presented as established
+ *     defects);
+ *   - unresolved high observations require investigation (conditional);
+ *   - evidence-supported non-defects contribute no blocker;
+ *   - missing assessment is unresolved, never a confirmed defect.
+ * Confirmed high-severity code defects keep the existing review condition.
  *
  * @param {{
  *   deps: { critical: number; high: number };
- *   code: { critical: number; high: number };
+ *   code: { criticalDefects: number; highDefects: number; criticalUnresolved: number; highUnresolved: number };
  *   ci: { noPipeline: boolean; noTests: boolean; noCoverage: boolean };
  *   appCheckOff: boolean | null; // true = Firebase App Check off, false = on, null = n/a
  *   disabledCount: number;
@@ -47,12 +53,21 @@ export function computeReadiness({ deps, code, ci, appCheckOff, disabledCount })
     conditions.push(`${deps.high} high affected package(s) with advisories — upgrade before launch.`);
   }
 
-  // REG-013: confirmed critical CODE findings block launch the same way.
-  if (code.critical > 0) {
-    conditions.push(`${code.critical} confirmed critical code finding(s) — resolve before launch.`);
+  // Stage 1B §6: demonstrated code defects require resolution; unresolved
+  // code-security observations require investigation. The wording keeps the
+  // two apart — an unresolved observation is never reported as a confirmed
+  // defect.
+  if (code.criticalDefects > 0) {
+    conditions.push(`${code.criticalDefects} confirmed critical code defect(s) — resolve before launch.`);
   }
-  if (code.high > 0) {
-    conditions.push(`${code.high} confirmed high code finding(s) — review before launch.`);
+  if (code.highDefects > 0) {
+    conditions.push(`${code.highDefects} confirmed high code defect(s) — review before launch.`);
+  }
+  if (code.criticalUnresolved > 0) {
+    conditions.push(`${code.criticalUnresolved} unresolved critical code observation(s) — investigate before launch.`);
+  }
+  if (code.highUnresolved > 0) {
+    conditions.push(`${code.highUnresolved} unresolved high code observation(s) — investigation required before launch.`);
   }
 
   // CI maturity: a pipeline that runs tests and enforces coverage catches
@@ -80,9 +95,14 @@ export function computeReadiness({ deps, code, ci, appCheckOff, disabledCount })
     notes.push(`${disabledCount} opt-in check(s) left disabled — the score covers configured checks only; see the Disabled Checks section of the report.`);
   }
 
-  // Critical CVEs OR confirmed critical code findings are launch-blocking;
-  // anything else is "ship with conditions"; a clean bill is "ready to go
-  // live".
-  const status = deps.critical > 0 || code.critical > 0 ? 'no-go' : conditions.length > 0 ? 'conditional' : 'go';
+  // Stage 1B §6: critical dependency advisories, confirmed critical defects OR
+  // unresolved critical observations are launch-blocking; anything else is
+  // "ship with conditions"; a clean bill is "ready to go live".
+  const status =
+    deps.critical > 0 || code.criticalDefects > 0 || code.criticalUnresolved > 0
+      ? 'no-go'
+      : conditions.length > 0
+        ? 'conditional'
+        : 'go';
   return { status, conditions, notes };
 }
