@@ -167,6 +167,10 @@ function effectiveActionOf(finding) {
   if (finding.kind === 'dependency') return 'fix';
   const assessment = finding.assessment;
   if (assessment) {
+    // S1B-MC03: established non-defect evidence can neither authorize
+    // correction nor create an investigation obligation — regardless of a
+    // contradictory recorded mode.
+    if (authorityOf(finding) === 'non-defect') return 'none';
     if (assessment.mode === 'fix') {
       return authorityOf(finding) === 'defect' ? 'fix' : 'investigate';
     }

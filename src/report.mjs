@@ -686,16 +686,15 @@ function formatFinding(finding) {
   if (finding.message && finding.message !== finding.title) {
     parts.push(`  - ${finding.message}`);
   }
-  // Stage 1B: fix strategies render only for evidence-supported DEFECT
-  // confirmations — a transitional (pattern-match/advisory) confirmation keeps
-  // disposition 'confirmed' for contract compatibility but never reads like a
-  // mandate. The assessment's own mode remains authoritative and is never
-  // overridden here.
+  // Stage 1B + S1B-MC03: fix strategies render only for evidence-supported
+  // DEFECT authority — the derived classification, never the raw label (an
+  // unreconciled defect label without qualifying evidence must not authorize
+  // correction). The assessment's own mode remains authoritative otherwise.
   const disposition = finding.assessment?.disposition;
-  if (finding.fixSummary && finding.assessment?.confirmation === 'defect') {
+  if (finding.fixSummary && authorityOf(finding) === 'defect') {
     parts.push(`  - 🔧 Fix: ${finding.fixSummary}`);
   }
-  if (disposition === 'confirmed' && finding.assessment?.confirmation !== 'defect') {
+  if (disposition === 'confirmed' && authorityOf(finding) !== 'defect') {
     parts.push(
       `  - ⚠️ Transitional confirmation — the pattern/advisory observation is recorded, not an established defect; assessed mode: ${finding.assessment?.mode ?? 'investigate'}.`,
     );
@@ -750,12 +749,25 @@ function groupFindings(findings) {
     // Group only when the explanation is identical too — findings sharing an id
     // but with different messages (e.g. checkov per-resource detail) stay as
     // their own entries rather than collapsing the detail away.
-    // S1B-F05: the grouping identity also carries the derived assessment
-    // authority — one location's confirmation/rationale/fix strategy must
-    // never be presented as applying to another location with different
-    // evidence or authorized action.
-    const authority = authorityOf(finding);
-    const mapKey = `${pillar}\u0000${key}\u0000${finding.title}\u0000${finding.message ?? ''}\u0000${authority}`;
+    // S1B-F05 + S1B-MC02: the grouping identity also carries every DISPLAYED
+    // assessment property the renderer inherits from the first member
+    // (severity, advisory marker, confirmation, mode, fix summary, rationale,
+    // corroboration) — equal authority alone does not establish compatibility
+    // of the properties a location would otherwise inherit from another.
+    const assessment = finding.assessment;
+    const mapKey = [
+      pillar,
+      key,
+      finding.title,
+      finding.message ?? '',
+      finding.severity,
+      finding.advisory === true ? 'advisory' : 'scored',
+      assessment?.confirmation ?? '',
+      assessment?.mode ?? '',
+      finding.fixSummary ?? '',
+      assessment?.rationale ?? '',
+      (finding.corroboratedBy ?? []).join(','),
+    ].join('\u0000');
     const group = groups.get(mapKey);
     if (group) group.findings.push(finding);
     else groups.set(mapKey, { pillar, key, findings: [finding] });
@@ -782,10 +794,10 @@ function formatFindingGroup(key, findings) {
 
   const lines = [`- ${marker} **${key}** — ${first.title} (${findings.length})`];
   if (first.message && first.message !== first.title) lines.push(`  - ${first.message}`);
-  if (first.fixSummary && first.assessment?.confirmation === 'defect') {
+  if (first.fixSummary && authorityOf(first) === 'defect') {
     lines.push(`  - 🔧 Fix: ${first.fixSummary}`);
   }
-  if (first.assessment?.disposition === 'confirmed' && first.assessment?.confirmation !== 'defect') {
+  if (first.assessment?.disposition === 'confirmed' && authorityOf(first) !== 'defect') {
     lines.push(
       `  - ⚠️ Transitional confirmation — the pattern/advisory observation is recorded, not an established defect; assessed mode: ${first.assessment?.mode ?? 'investigate'}.`,
     );

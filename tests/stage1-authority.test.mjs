@@ -47,6 +47,7 @@ import { computeReadiness, countCodeReadiness } from '../src/readiness.mjs';
 import { groupRemediationFindings, renderFixPrompts } from '../src/fix-prompts.mjs';
 import { renderMarkdown } from '../src/report.mjs';
 import { lookupTeardown } from '../src/catalog.mjs';
+import { selectScoredCodeFindings } from '../src/run.mjs';
 
 /** @typedef {import('../src/types.mjs').Finding} Finding */
 /** @typedef {import('../src/types.mjs').Report} Report */
@@ -948,6 +949,95 @@ test('T14 (S1B-F05): AUDIT grouping distinguishes assessment authority — no lo
   twin.assessment = assessFinding(twin);
   const grouped = renderMarkdown(reportWith([unresolved, twin]));
   assert.ok(grouped.includes('(2)'), 'compatible unresolved findings stay grouped');
+
+  // --- S1B-MC02 discriminating cases ---
+  // 1. Same rule, title, message and unresolved authority, but different
+  //    hardening/investigation modes and rationales — never grouped.
+  const investigateMode = finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/i.go',
+    line: 4,
+    message: 'Same message.',
+    fixSummary: 'Same strategy.',
+  });
+  investigateMode.assessment = assessFinding(investigateMode);
+  const hardenMode = finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/h.go',
+    line: 5,
+    message: 'Same message.',
+    fixSummary: 'Same strategy.',
+    assessment: {
+      disposition: 'hardening',
+      mode: 'harden',
+      confidence: 'medium',
+      artifactRole: 'production',
+      rationale: 'Optional defense-in-depth rationale.',
+      confirmation: 'observation',
+      evidence: { origin: 'pattern-match', proposition: 'pattern-matched', trustBoundary: 'unknown', limitations: [] },
+    },
+  });
+  for (const findings of [[investigateMode, hardenMode], [hardenMode, investigateMode]]) {
+    const audit = renderMarkdown(reportWith(findings));
+    assert.ok(audit.includes('src/i.go') && audit.includes('src/h.go'), 'both locations present');
+    assert.ok(!audit.includes('(2)'), 'different modes/rationales never share a group');
+  }
+
+  // 2. Same authority but different displayed severity, fix strategy or
+  //    corroboration — never grouped.
+  const highVariant = finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/s.go',
+    line: 6,
+    severity: 'high',
+    message: 'Same message.',
+    fixSummary: 'Same strategy.',
+  });
+  highVariant.assessment = assessFinding(highVariant);
+  const criticalVariant = finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/c2.go',
+    line: 7,
+    message: 'Same message.',
+    fixSummary: 'Same strategy.',
+  });
+  criticalVariant.assessment = assessFinding(criticalVariant);
+  assert.ok(!renderMarkdown(reportWith([highVariant, criticalVariant])).includes('(2)'), 'different severity never shares a group');
+
+  const differentStrategy = finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/f.go',
+    line: 8,
+    message: 'Same message.',
+    fixSummary: 'Different strategy.',
+  });
+  differentStrategy.assessment = assessFinding(differentStrategy);
+  assert.ok(!renderMarkdown(reportWith([unresolved, differentStrategy])).includes('(2)'), 'different strategy never shares a group');
+
+  const corroborated = finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/k.go',
+    line: 9,
+    message: 'Same message.',
+    fixSummary: 'Same strategy.',
+    corroboratedBy: ['gitleaks'],
+  });
+  corroborated.assessment = assessFinding(corroborated);
+  const corroborationAudit = renderMarkdown(reportWith([unresolved, corroborated]));
+  assert.ok(!corroborationAudit.includes('(2)'), 'different corroboration never shares a group');
+  assert.ok(corroborationAudit.includes('🤝 Confirmed by gitleaks'), 'corroboration attributed to its own location');
+
+  // 3. Genuinely compatible findings remain compactly grouped (already
+  //    asserted above with `(2)` — both permutations render both locations).
+  for (const findings of [[unresolved, twin], [twin, unresolved]]) {
+    assert.ok(renderMarkdown(reportWith(findings)).includes('(2)'), 'compatible findings stay grouped in both permutations');
+  }
 });
 
 test('T15 (S1B-F08): the audit explains that the score can include unresolved observations', () => {
@@ -957,4 +1047,179 @@ test('T15 (S1B-F08): the audit explains that the score can include unresolved ob
     /not a count or measurement of confirmed defects/,
     'score-interpretation note present',
   );
+});
+
+test('T16 (S1B-MC01): the production scoring selection excludes established non-defect authority without policy markers', () => {
+  // selectScoredCodeFindings IS the production eligibility filter run.mjs
+  // consumes — not a reconstructed filter.
+  const nonDefect = finding({
+    severity: 'critical',
+    // No advisory flag, no policy-exclusion disposition — the only signal is
+    // the qualifying application-level non-defect evidence.
+    assessment: {
+      disposition: 'informational',
+      mode: 'none',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Direct source evidence establishes non-credential material (injected).',
+      evidence: {
+        origin: 'application-evidence',
+        proposition: 'non-credential-constant',
+        trustBoundary: 'inferred',
+        limitations: ['Injected contract evidence.'],
+      },
+      confirmation: 'observation',
+    },
+  });
+  assert.equal(authorityOf(nonDefect), 'non-defect');
+  const selected = selectScoredCodeFindings([nonDefect]);
+  assert.deepEqual(selected, [], 'non-defect contributes no risk points');
+  assert.equal(computeScores(selected).total, 0);
+
+  // Contrast: an otherwise comparable unresolved observation keeps its
+  // existing severity-based contribution.
+  const unresolved = finding({ severity: 'critical', file: 'src/u.go', line: 10 });
+  unresolved.assessment = assessFinding(unresolved);
+  const unresolvedSelected = selectScoredCodeFindings([unresolved]);
+  assert.equal(unresolvedSelected.length, 1, 'unresolved observation remains eligible');
+  assert.ok(computeScores(unresolvedSelected).total > 0);
+
+  // Valid defect, hardening and policy-exclusion controls.
+  const defect = finding({ severity: 'critical', assessment: defectAssessment() });
+  assert.equal(selectScoredCodeFindings([defect]).length, 1, 'valid defect remains eligible');
+  const hardening = finding({
+    severity: 'high',
+    file: 'src/hd.go',
+    line: 11,
+    assessment: {
+      disposition: 'hardening',
+      mode: 'harden',
+      confidence: 'medium',
+      artifactRole: 'production',
+      rationale: 'Optional.',
+      confirmation: 'observation',
+      evidence: { origin: 'pattern-match', proposition: 'pattern-matched', trustBoundary: 'unknown', limitations: [] },
+    },
+  });
+  assert.equal(selectScoredCodeFindings([hardening]).length, 1, 'hardening contribution preserved');
+  const advisory = finding({ severity: 'critical', advisory: true, file: 'src/adv.go', line: 12 });
+  advisory.assessment = assessFinding(advisory);
+  const unsupported = finding({
+    severity: 'critical',
+    file: 'src/uns.go',
+    line: 13,
+    assessment: { disposition: 'unsupported', mode: 'review', confidence: 'medium', artifactRole: 'production', rationale: 'x' },
+  });
+  const suppressed = finding({
+    severity: 'critical',
+    file: 'src/sup.go',
+    line: 14,
+    assessment: { disposition: 'suppressed', mode: 'none', confidence: 'medium', artifactRole: 'production', rationale: 'x' },
+  });
+  const inTests = finding({ severity: 'critical', inTests: true, file: 'src/t.go', line: 15 });
+  inTests.assessment = assessFinding(inTests);
+  const dep = /** @type {Finding} */ ({
+    ...finding({ kind: 'dependency', teardownId: null, title: 'left-pad CVE' }),
+    dependency: { package: 'left-pad', version: '1.0.0', ecosystem: 'npm', cveIds: ['CVE-2020-0001'] },
+  });
+  assert.deepEqual(
+    selectScoredCodeFindings([advisory, unsupported, suppressed, inTests, dep]),
+    [],
+    'policy exclusions preserved',
+  );
+});
+
+test('T17 (S1B-MC03): finalized JSON, AUDIT and FIX-PROMPTS agree on authorized action', () => {
+  // Unreconciled defect LABEL (incompatible evidence) rendered directly —
+  // the derived authority gate must refuse correction everywhere.
+  const rawLabel = finding({
+    fixSummary: 'Rotate immediately.',
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Label only.',
+      confirmation: 'defect',
+      evidence: {
+        origin: 'pattern-match',
+        proposition: 'pattern-matched',
+        trustBoundary: 'unknown',
+        limitations: [],
+      },
+    },
+  });
+  assert.equal(authorityOf(rawLabel), 'unresolved');
+  const rawAudit = renderMarkdown(reportWith([rawLabel]));
+  assert.ok(!rawAudit.includes('🔧 Fix:'), 'AUDIT never authorizes correction from a bare label');
+  const rawPrompts = renderFixPrompts(reportWith([rawLabel])).markdown;
+  assert.match(rawPrompts, /\*\*Investigate:\*\*/);
+  assert.ok(!rawPrompts.includes('**Fix:**'), 'FIX-PROMPTS never authorizes correction from a bare label');
+
+  // Established non-defect evidence carrying a contradictory recorded action
+  // is finalized to no-action — no correction, no investigation obligation.
+  const contradictory = finding({
+    severity: 'critical',
+    assessment: {
+      disposition: 'informational',
+      mode: 'fix', // contradictory recorded action
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Non-defect evidence.',
+      confirmation: 'observation',
+      evidence: {
+        origin: 'application-evidence',
+        proposition: 'non-credential-constant',
+        trustBoundary: 'inferred',
+        limitations: ['Injected contract evidence.'],
+      },
+    },
+  });
+  assessFindings([contradictory]);
+  const ca = /** @type {NonNullable<Finding['assessment']>} */ (contradictory.assessment);
+  assert.equal(ca.mode, 'none', 'finalized JSON: contradictory action normalized to no-action');
+  assert.match(ca.rationale, /normalized to no-action/);
+  const cPrompts = renderFixPrompts(reportWith([contradictory])).markdown;
+  assert.match(cPrompts, /\*\*No action:\*\*/);
+  assert.ok(!cPrompts.includes('**Fix:**') && !cPrompts.includes('**Investigate:**'), 'no correction or investigation obligation');
+  const cAudit = renderMarkdown(reportWith([contradictory]));
+  assert.ok(!cAudit.includes('🔧 Fix:'), 'AUDIT agrees');
+
+  // The same record rendered WITHOUT reconciliation (e.g. an old persisted
+  // report) must still refuse correction and investigation — the effective
+  // action derives from authority, never from the contradictory label.
+  const rawContradictory = finding({
+    severity: 'critical',
+    assessment: {
+      disposition: 'informational',
+      mode: 'fix', // contradictory recorded action, not yet reconciled
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Non-defect evidence.',
+      confirmation: 'observation',
+      evidence: {
+        origin: 'application-evidence',
+        proposition: 'non-credential-constant',
+        trustBoundary: 'inferred',
+        limitations: ['Injected contract evidence.'],
+      },
+    },
+  });
+  const rawContradictoryPrompts = renderFixPrompts(reportWith([rawContradictory])).markdown;
+  assert.match(rawContradictoryPrompts, /\*\*No action:\*\*/);
+  assert.ok(
+    !rawContradictoryPrompts.includes('**Fix:**') && !rawContradictoryPrompts.includes('**Investigate:**'),
+    'unreconciled contradictory action never creates an obligation',
+  );
+
+  // Valid dependency advisory remediation preserved (upgrade exception).
+  const dep = /** @type {Finding} */ ({
+    ...finding({ kind: 'dependency', teardownId: null, title: 'left-pad CVE' }),
+    dependency: { package: 'left-pad', version: '1.0.0', ecosystem: 'npm', cveIds: ['CVE-2020-0001'] },
+  });
+  dep.assessment = assessFinding(dep);
+  assessFindings([dep]);
+  assert.equal(dep.assessment?.mode, 'fix');
+  const depGroups = groupRemediationFindings([dep]);
+  assert.equal(depGroups[0].mode, 'fix', 'dependency advisory upgrade exception preserved');
 });

@@ -44,7 +44,7 @@ import { renderFixPrompts } from './fix-prompts.mjs';
 import { parseFixClaims, verifyFixClaims } from './claim-check.mjs';
 import { corroborateFindings, dedupeFindings, sortFindings } from './findings.mjs';
 import { assignFindingIdentities, assignObservationIdentities, verifyDistinctObservationIdentities } from './identity.mjs';
-import { assessFindings, applyDockerContext, applySourceContext } from './assessment.mjs';
+import { assessFindings, applyDockerContext, applySourceContext, authorityOf } from './assessment.mjs';
 import { computeScores, MAX_TOTAL_SCORE, summarizeDependencies } from './scoring.mjs';
 import { computeCalibration } from './calibration.mjs';
 import { computeReadiness, countCodeReadiness } from './readiness.mjs';
@@ -102,6 +102,33 @@ const REPORT_SCHEMA_PATH = REPORT_SCHEMA_V2_PATH;
  */
 function hasCiAdvisory(findings, ruleId) {
   return findings.some((f) => f.source.provider === 'ci' && f.source.ruleId === ruleId);
+}
+
+/**
+ * S1B-MC01 — the PRODUCTION scoring eligibility selection: the single filter
+ * deciding which findings contribute risk points. Excluded: dependency
+ * findings (separate accounting), test-file findings, advisory findings,
+ * unsupported/suppressed dispositions, and established NON-DEFECT authority
+ * (qualifying application-level non-defect evidence — excluded even without
+ * an advisory flag or policy marker). Unresolved observations and legitimate
+ * hardening contributions keep their existing severity-based eligibility.
+ * Scoring weights, pillar caps, grouping semantics and the critical-tier
+ * floor are untouched. Readiness and calibration consume this same
+ * population (readiness applies its own authority/severity policy on top via
+ * countCodeReadiness).
+ * @param {import('./types.mjs').Finding[]} findings — assessed, sorted findings.
+ * @returns {import('./types.mjs').Finding[]} the scored code-finding population.
+ */
+export function selectScoredCodeFindings(findings) {
+  return findings.filter(
+    (finding) =>
+      finding.kind !== 'dependency' &&
+      !finding.inTests &&
+      !finding.advisory &&
+      finding.assessment?.disposition !== 'unsupported' &&
+      finding.assessment?.disposition !== 'suppressed' &&
+      authorityOf(finding) !== 'non-defect',
+  );
 }
 
 /**
@@ -276,15 +303,13 @@ export async function run(configPath, options) {
   // Advisory findings (e.g. a secret in a conventional config file) are flagged
   // but not scored — the team's config-placement choice is not a code defect.
   // Unsupported/suppressed dispositions are reported but never scored: the
-  // engine must not count what it could not establish.
-  const codeFindings = sorted.filter(
-    (finding) =>
-      finding.kind !== 'dependency' &&
-      !finding.inTests &&
-      !finding.advisory &&
-      finding.assessment?.disposition !== 'unsupported' &&
-      finding.assessment?.disposition !== 'suppressed',
-  );
+  // engine must not count what it could not establish. S1B-MC01: established
+  // non-defect authority (qualifying application-level non-defect evidence)
+  // is likewise excluded from the score — it must not contribute risk points
+  // merely because the finding lacks an advisory flag or another policy
+  // marker. Unresolved observations and legitimate hardening contributions
+  // keep their existing eligibility.
+  const codeFindings = selectScoredCodeFindings(sorted);
   const scores = computeScores(codeFindings);
   const dependencies = summarizeDependencies(sorted);
 

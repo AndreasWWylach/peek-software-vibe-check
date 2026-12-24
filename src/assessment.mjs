@@ -585,6 +585,22 @@ function reconcileAssessmentAuthority(finding) {
       return;
     }
   }
+  // S1B-MC03: established non-defect evidence cannot authorize correction
+  // and must not create an investigation obligation — a contradictory
+  // recorded mode (fix/investigate/harden) is normalized to no-action
+  // (recorded for awareness). Checked before the fix-mode rule so a
+  // non-defect record with a contradictory fix label never becomes an
+  // investigation.
+  if (
+    assessment.evidence?.origin === 'application-evidence' &&
+    assessment.evidence.proposition !== null &&
+    NON_DEFECT_PROPOSITIONS.has(assessment.evidence.proposition) &&
+    assessment.mode !== 'none'
+  ) {
+    assessment.mode = 'none';
+    assessment.rationale = `${assessment.rationale} Established non-defect evidence cannot authorize correction or investigation — the recorded action is normalized to no-action.`;
+    return;
+  }
   if (assessment.mode === 'fix' && assessment.confirmation !== 'defect' && finding.kind !== 'dependency') {
     assessment.mode = 'investigate';
     assessment.rationale = `${assessment.rationale} Fix mode requires evidence-supported defect confirmation — treated conservatively as an unresolved observation.`;
