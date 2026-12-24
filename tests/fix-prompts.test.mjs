@@ -107,6 +107,8 @@ test('renderFixPrompts includes evidence, fix, teardown link and verification', 
           artifactRole: 'production',
           rationale: 'Direct application evidence demonstrates the injection.',
           confirmation: 'defect',
+          // S1B-F03: defect confirmation requires qualifying application evidence.
+          evidence: { origin: 'application-evidence', proposition: 'defect-demonstrated', trustBoundary: 'inferred', limitations: [] },
         },
       }),
     ],
@@ -214,6 +216,7 @@ test('B-03/REG-018: confirmed and unsupported members never share a group', () =
       artifactRole: 'production',
       rationale: 'Direct application evidence.',
       confirmation: 'defect',
+      evidence: { origin: 'application-evidence', proposition: 'defect-demonstrated', trustBoundary: 'inferred', limitations: [] },
     },
   });
   const unsupported = finding({
@@ -452,8 +455,9 @@ test('C1 punch list: identical rule/title/strategy with DIFFERENT modes never sh
   const confirmedFix = finding({
     kind: 'teardown', teardownId: 'TD-008', title: 'Query without tenant scope',
     file: 'a.go', line: 1, severity: 'critical', fixSummary: 'Scope the query.',
-    // Stage 1B: mode 'fix' is authoritative only WITH defect confirmation.
-    assessment: { disposition: 'confirmed', mode: 'fix', confidence: 'high', artifactRole: 'production', rationale: 'x', confirmation: 'defect' },
+    // Stage 1B: mode 'fix' is authoritative only WITH defect confirmation
+    // AND qualifying application evidence (S1B-F03).
+    assessment: { disposition: 'confirmed', mode: 'fix', confidence: 'high', artifactRole: 'production', rationale: 'x', confirmation: 'defect', evidence: { origin: 'application-evidence', proposition: 'defect-demonstrated', trustBoundary: 'inferred', limitations: [] } },
   });
   const confirmedReview = finding({
     kind: 'teardown', teardownId: 'TD-008', title: 'Query without tenant scope',

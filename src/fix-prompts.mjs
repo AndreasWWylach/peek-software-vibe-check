@@ -30,8 +30,7 @@ import { authorityOf } from './assessment.mjs';
  * @property {string | null} fixSummary — shared fix (the group's strategy evidence).
  * @property {string | null} rationale — the members' assessed rationale (why this mode was chosen).
  * @property {RemediationMode} mode — fix / investigate / harden / review / none (REG-008, B-03).
- * @property {RemediationMode | null} assessmentMode — the members' assessed mode (authoritative; null when findings carry no assessment).
- * @property {boolean} defectConfirmed — the members' assessment carries evidence-supported defect confirmation — the ONLY class that authorizes mandatory correction (Stage 1B).
+ * @property {RemediationMode | null} assessmentMode — the members' effective authorized action (S1B-F04; null when findings carry no assessment).
  * @property {boolean} unsupported — members carry an unsupported-abstraction disposition.
  * @property {string} key — the complete grouping identity (kind, id, title, disposition, mode, strategy) used as the deterministic sort tie-breaker.
  * @property {Array<{ file: string; line: number | null; note: string }>} locations
@@ -145,53 +144,70 @@ function betterText(current, incoming) {
 }
 
 /**
- * Derive the group's remediation mode (C1: the assessment is authoritative).
+ * Stage 1B closure (S1B-F04) — the EFFECTIVE authorized per-finding action,
+ * computed BEFORE grouping from the authoritative assessment (which
+ * assessFindings has already reconciled):
  *
- * When findings carry an assessment, its `mode` decides — the catalog's
- * fixSummary is SUBORDINATE to the assessment (a suspected credential with
- * catalog fix text is still investigated, never mandatorily fixed).
- * Unassessed findings (e.g. old persisted JSON) fall back to the evidence
- * heuristics: dependency → fix, advisory → review, unsupported → review,
- * otherwise investigate (B-03 safe fallback). Stage 1B §4.4: an assessed
- * mode 'fix' WITHOUT defect confirmation is an incomplete assessment and
- * must not authorize mandatory correction — it falls through to the same
- * unresolved handling (authorityOf-consistent).
+ * - dependency findings → `fix` (universal upgrade strategy).
+ * - defect authority → the assessment's fix mode.
+ * - any recorded mode `fix` without defect authority → `investigate`
+ *   (a fix label never authorizes correction by itself).
+ * - other assessed modes (`investigate`/`harden`/`review`/`none`) pass
+ *   through unchanged.
+ * - unassessed findings: advisory → `review`, unsupported → `review`,
+ *   otherwise `investigate` (B-03 safe fallback).
+ *
+ * The grouping identity uses this effective action, so members with
+ * different ACTUAL authority never share a prompt regardless of their
+ * recorded labels — no first-member/majority/all-members authority policy.
+ * @param {Finding} finding
+ * @returns {RemediationMode}
+ */
+function effectiveActionOf(finding) {
+  if (finding.kind === 'dependency') return 'fix';
+  const assessment = finding.assessment;
+  if (assessment) {
+    if (assessment.mode === 'fix') {
+      return authorityOf(finding) === 'defect' ? 'fix' : 'investigate';
+    }
+    return assessment.mode;
+  }
+  if (finding.advisory === true) return 'review';
+  return 'investigate';
+}
+
+/**
+ * Derive the group's remediation mode from its members' effective action
+ * (S1B-F04): every member of a group carries the SAME effective authorized
+ * action (the grouping key enforces it), so the group mode IS the members'
+ * action — no group-level authority judgment exists. The defensive
+ * investigate default is unreachable for engine-built groups (the effective
+ * action is always computed) and exists only for future callers.
  * @param {RemediationGroup} group
  * @returns {RemediationMode}
  */
 function deriveMode(group) {
   if (group.kind === 'dependency') return 'fix'; // universal upgrade strategy
-  // Stage 1B §4.4: an assessed fix mode is authoritative ONLY when the
-  // assessment carries defect confirmation — otherwise it is an incomplete
-  // assessment (unresolved, like a missing assessment).
-  if (group.assessmentMode && (group.assessmentMode !== 'fix' || group.defectConfirmed)) {
-    return group.assessmentMode;
-  }
-  if (group.advisory) return 'review'; // informational — act only if intended
-  if (group.unsupported) return 'review'; // REG-009: could not be established
-  // Stage 1B §4.4: missing or incomplete assessment is unresolved — strategy
-  // text alone (a catalog fixSummary) never authorizes mandatory correction.
-  return 'investigate';
+  return group.assessmentMode ?? 'investigate';
 }
 
 /**
  * A stable, dedup-safe key for one remediation group — includes the strategy
  * text so incompatible strategies can never share a group (REG-018), AND the
- * assessment disposition AND mode so findings with different permitted
- * actions can never share a prompt (C1 punch list: the key must not depend on
- * an undocumented assumption that disposition determines mode).
+ * EFFECTIVE authorized per-finding action (S1B-F04) so findings with
+ * different actual authority can never share a prompt, regardless of their
+ * recorded disposition/mode labels (no group-level authority judgment).
  * @param {Finding} finding
  * @returns {string}
  */
 function remediationKey(finding) {
   if (finding.kind === 'dependency') return 'dep:all';
   const strategy = finding.fixSummary?.trim() ?? '';
-  const disposition = finding.assessment?.disposition ?? 'confirmed';
-  const mode = finding.assessment?.mode ?? '';
+  const action = effectiveActionOf(finding);
   if (finding.kind === 'teardown') {
-    return `td:${finding.teardownId ?? '?'}:${finding.title}:${disposition}:${mode}:${strategy}`;
+    return `td:${finding.teardownId ?? '?'}:${finding.title}:${action}:${strategy}`;
   }
-  return `hy:${finding.source?.ruleId ?? '?'}:${finding.title}:${disposition}:${mode}:${strategy}`;
+  return `hy:${finding.source?.ruleId ?? '?'}:${finding.title}:${action}:${strategy}`;
 }
 
 /**
@@ -213,8 +229,7 @@ function emptyGroup(finding, key) {
     fixSummary: isDependency ? null : finding.fixSummary,
     rationale: finding.assessment?.rationale ?? null,
     mode: isDependency ? 'fix' : 'investigate', // re-derived after the loop
-    assessmentMode: finding.assessment?.mode ?? null,
-    defectConfirmed: authorityOf(finding) === 'defect',
+    assessmentMode: isDependency ? 'fix' : effectiveActionOf(finding),
     unsupported: finding.assessment?.disposition === 'unsupported',
     key,
     locations: [],

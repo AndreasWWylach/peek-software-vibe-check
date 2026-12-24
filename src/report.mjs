@@ -6,6 +6,7 @@
  * @fileoverview Report renderer — Markdown (human) + JSON (machine) for the audit.
  */
 import { getRiskTier, MAX_TOTAL_SCORE, PILLAR_LABELS, SEVERITY_RANK } from './scoring.mjs';
+import { authorityOf } from './assessment.mjs';
 
 /** @typedef {import('./types.mjs').Report} Report */
 /** @typedef {import('./types.mjs').Finding} Finding */
@@ -94,6 +95,10 @@ export function renderMarkdown(report) {
   }
   lines.push('## Overall Risk');
   lines.push(`- **Your code:** ${riskScore.total} / ${riskScore.max} — ${TIER_EMOJI[riskScore.tier]} ${TIER_LABEL[riskScore.tier]}`);
+  // S1B-F08: the numerical risk score reflects assessed architectural risk
+  // and can include unresolved observations — it is not a measurement of
+  // confirmed defects (see the readiness verdict for demonstrated defects).
+  lines.push('- The numerical score reflects assessed architectural risk and can include unresolved observations — it is not a count or measurement of confirmed defects.');
   if (dependencies && dependencies.total > 0) {
     // REG-002: affected components, canonical vulnerabilities and advisory
     // identifiers are DIFFERENT quantities — report all three, never one
@@ -745,7 +750,12 @@ function groupFindings(findings) {
     // Group only when the explanation is identical too — findings sharing an id
     // but with different messages (e.g. checkov per-resource detail) stay as
     // their own entries rather than collapsing the detail away.
-    const mapKey = `${pillar}\u0000${key}\u0000${finding.title}\u0000${finding.message ?? ''}`;
+    // S1B-F05: the grouping identity also carries the derived assessment
+    // authority — one location's confirmation/rationale/fix strategy must
+    // never be presented as applying to another location with different
+    // evidence or authorized action.
+    const authority = authorityOf(finding);
+    const mapKey = `${pillar}\u0000${key}\u0000${finding.title}\u0000${finding.message ?? ''}\u0000${authority}`;
     const group = groups.get(mapKey);
     if (group) group.findings.push(finding);
     else groups.set(mapKey, { pillar, key, findings: [finding] });

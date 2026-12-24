@@ -3,25 +3,31 @@
 
 // @ts-check
 /**
- * @fileoverview Stage 1B acceptance tests (T01–T10) — assessment authority.
+ * @fileoverview Stage 1B acceptance tests (T01–T15) — assessment authority,
+ * updated for the Stage 1B bounded correctness closure (S1B-F01–F08).
  *
- * "GO — Stage 1B: Authoritative Assessment and Downstream Decision Consistency"
- * (principal-qualified implementation increment). These tests exercise the
- * REAL production path — assessFinding/resolveDisposition/applySourceContext,
- * authorityOf, computeScores, computeReadiness, groupRemediationFindings/
- * renderFixPrompts, renderMarkdown — and pin the corrected authority contract:
+ * These tests exercise the REAL production path — assessFinding/
+ * resolveDisposition/applySourceContext, authorityOf, computeScores,
+ * computeReadiness/countCodeReadiness, groupRemediationFindings/
+ * renderFixPrompts, renderMarkdown — and pin the corrected contract:
  *
  *   - pattern matches are transitional risk observations (investigate, never
  *     mandatory correction);
- *   - only `confirmation === 'defect'` authorizes defect-language treatment
- *     (fix mode, fix strategy presentation, resolve-conditions in readiness);
- *   - missing or incomplete assessments are unresolved;
- *   - bounded source-context evidence can establish non-defect, while
- *     non-qualifying credential-like values stay unresolved and scored.
+ *   - defect authority requires `confirmation === 'defect'` AND qualifying
+ *     application evidence (`canConfirmDefect`) — the label alone never
+ *     authorizes correction (S1B-F03);
+ *   - lexical shape never establishes non-defect (S1B-F01); policy
+ *     exclusions (advisory/informational/unsupported/suppressed) are
+ *     `excluded`, not non-defect (S1B-F02);
+ *   - missing or incomplete assessments are unresolved and reconciled to
+ *     investigate before persistence (S1B-F06);
+ *   - grouping identities use the effective authorized per-finding action
+ *     (S1B-F04/F05) — no cross-member authority transfer.
  *
- * Where a test injects an assessment labeled `confirmation: 'defect'`, the
- * injection verifies the DOWNSTREAM contract only — it is explicitly NOT a
- * claim that the engine can detect such a defect end-to-end.
+ * Where a test injects an assessment labeled `confirmation: 'defect'` or a
+ * non-defect proposition, the injection verifies the DOWNSTREAM contract
+ * only — it is explicitly NOT a claim that the engine can detect such a
+ * defect or non-defect end-to-end (no production evidence producer exists).
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -37,7 +43,7 @@ import {
   resolveDisposition,
 } from '../src/assessment.mjs';
 import { computeScores } from '../src/scoring.mjs';
-import { computeReadiness } from '../src/readiness.mjs';
+import { computeReadiness, countCodeReadiness } from '../src/readiness.mjs';
 import { groupRemediationFindings, renderFixPrompts } from '../src/fix-prompts.mjs';
 import { renderMarkdown } from '../src/report.mjs';
 import { lookupTeardown } from '../src/catalog.mjs';
@@ -88,29 +94,43 @@ function reportWith(findings) {
 }
 
 /**
- * Mirror the production counting in run.mjs (authority × severity) so the
- * readiness assertions exercise the same classification the CLI uses.
- * @param {Finding[]} findings
+ * A VALID evidence-supported defect assessment (S1B-F03): the defect
+ * confirmation is backed by application-level evidence with the asserted
+ * defect proposition. Downstream-contract injection only.
+ * @param {string} [rationale]
+ * @returns {NonNullable<Finding['assessment']>}
+ */
+function defectAssessment(rationale = 'Direct application evidence (injected).') {
+  return {
+    disposition: 'confirmed',
+    mode: 'fix',
+    confidence: 'high',
+    artifactRole: 'production',
+    rationale,
+    confirmation: 'defect',
+    evidence: {
+      origin: 'application-evidence',
+      proposition: 'defect-demonstrated',
+      trustBoundary: 'inferred',
+      limitations: [],
+    },
+  };
+}
+
+/**
+ * The PRODUCTION readiness population selection (readiness.mjs
+ * countCodeReadiness — the same function run.mjs consumes) plus the pure
+ * verdict. Findings must already be the scored code population (the caller
+ * removes dependency/in-test/policy-excluded findings, mirroring run.mjs).
+ * @param {Finding[]} codeFindings
+ * @param {{ deps?: { critical: number; high: number }; ci?: { noPipeline: boolean; noTests: boolean; noCoverage: boolean } }} [overrides]
  * @returns {import('../src/types.mjs').Readiness}
  */
-function readinessFrom(findings) {
-  /**
-   * @param {'defect' | 'unresolved'} authority
-   * @param {import('../src/types.mjs').Severity} severity
-   */
-  const count = (authority, severity) =>
-    findings.filter(
-      (f) => f.kind !== 'dependency' && f.severity === severity && authorityOf(f) === authority,
-    ).length;
+function readinessFrom(codeFindings, overrides = {}) {
   return computeReadiness({
-    deps: { critical: 0, high: 0 },
-    code: {
-      criticalDefects: count('defect', 'critical'),
-      highDefects: count('defect', 'high'),
-      criticalUnresolved: count('unresolved', 'critical'),
-      highUnresolved: count('unresolved', 'high'),
-    },
-    ci: { noPipeline: false, noTests: false, noCoverage: false },
+    deps: overrides.deps ?? { critical: 0, high: 0 },
+    code: countCodeReadiness(codeFindings),
+    ci: overrides.ci ?? CLEAN_CI,
     appCheckOff: null,
     disabledCount: 0,
   });
@@ -173,115 +193,137 @@ test('T01: a transitional credential observation investigates — consistent acr
   );
 });
 
-test('T02: bounded source-context evidence establishes non-defect — the observation is reported, not scored, and never corrected', () => {
-  // Vergo/PlatformKit class: `const ctxAPIKeyAuth = "api_key_auth"` matched by
-  // gosec G101. The real matched line is read from the scanned file and only
-  // the narrowest reliable identifier shape qualifies.
-  const root = mkdtempSync(join(tmpdir(), 'vibe-s1b-t02-'));
-  try {
-    mkdirSync(join(root, 'src'), { recursive: true });
-    writeFileSync(join(root, 'src', 'ctx.go'), 'const ctxAPIKeyAuth = "api_key_auth"\n', 'utf8');
-    const f = finding({
-      teardownId: 'TD-016',
-      file: 'src/ctx.go',
-      line: 1,
-      source: { provider: 'gosec', ruleId: 'G101' },
-    });
+test('T02 (S1B-F01): lexical shape never establishes non-defect — identifier-shaped, credential-shaped and digit/case G101 values all stay unresolved', () => {
+  // The rejected Stage 1B lexical classifier (principal S1B-F01) is REMOVED:
+  // a quoted lowercase letters/underscores value is not evidence-supported
+  // non-credential material — a genuinely weak hardcoded credential can have
+  // exactly the same lexical shape. All three controls must stay unresolved
+  // risk observations through the corrected transitional path.
+  const controls = [
+    // Identifier-shaped context-key constant (Vergo class).
+    { name: 'identifier-shaped', file: 'src/ctx.go', line: 'const ctxAPIKeyAuth = "api_key_auth"\n', title: 'identifier-shaped context-key constant' },
+    // Inert credential-shaped constant with the SAME lowercase word-list shape.
+    { name: 'credential-shaped', file: 'src/inert.go', line: 'const apiSecretKey = "keep_this_secret_private"\n', title: 'credential-shaped lowercase constant' },
+    // Existing digit/case-bearing control.
+    { name: 'digit-case control', file: 'src/real.go', line: 'const apiKey = "AKIA1A2B3C4D5E6F7G8H"\n', title: 'digit/case-bearing control' },
+  ];
+  for (const control of controls) {
+    const root = mkdtempSync(join(tmpdir(), 'vibe-s1b-f01-'));
+    try {
+      mkdirSync(join(root, 'src'), { recursive: true });
+      writeFileSync(join(root, control.file), control.line, 'utf8');
+      const f = finding({
+        teardownId: 'TD-016',
+        file: control.file,
+        line: 1,
+        source: { provider: 'gosec', ruleId: 'G101' },
+      });
 
-    applySourceContext(f, root);
-    assert.equal(f.advisory, true, 'reported as advisory');
-    assert.ok(f.assessment, 'assessment attached by source context');
-    assert.equal(f.assessment?.disposition, 'informational');
-    assert.equal(f.assessment?.mode, 'none');
-    assert.equal(f.assessment?.confirmation, 'observation');
-    assert.equal(f.assessment?.artifactRole, 'production');
-    assert.equal(f.assessment?.evidence?.proposition, 'non-credential-constant');
+      // The lexical classifier no longer exists: source context never refines.
+      applySourceContext(f, root);
+      assert.ok(f.advisory === undefined, `${control.name}: never advisory from lexical shape`);
+      assert.ok(f.assessment === undefined, `${control.name}: no source-context refinement`);
 
-    // The shared assessment pass must not overwrite the refined assessment.
-    assessFindings([f]);
-    assert.equal(f.assessment?.disposition, 'informational');
+      // The standard transitional assessment path preserves the observation:
+      // original evidence/severity, unresolved authority, investigation mode.
+      assessFindings([f]);
+      const a = /** @type {NonNullable<Finding['assessment']>} */ (
+        /** @type {unknown} */ (f.assessment)
+      );
+      assert.equal(a.disposition, 'confirmed', `${control.name}: confirmed (legacy disposition)`);
+      assert.equal(a.mode, 'investigate', `${control.name}: investigation, never mandatory correction`);
+      assert.equal(a.confirmation, 'transitional', `${control.name}: transitional`);
+      assert.equal(f.severity, 'critical', `${control.name}: original severity preserved`);
+      assert.equal(authorityOf(f), 'unresolved', `${control.name}: unresolved authority`);
 
-    // Authority classification: non-defect — no blocker, no correction.
-    assert.equal(authorityOf(f), 'non-defect');
-    const readiness = readinessFrom([f]);
-    assert.equal(readiness.status, 'go', 'non-defect contributes no blocker');
+      // No mandatory rotation instruction anywhere downstream.
+      const prompts = renderFixPrompts(reportWith([f])).markdown;
+      assert.match(prompts, /\*\*Investigate:\*\*/, `${control.name}: investigate directive`);
+      assert.ok(!prompts.includes('**Fix:**'), `${control.name}: no fix block`);
 
-    // FIX-PROMPTS: informational — recorded for awareness only; never fix,
-    // never investigate.
-    const prompts = renderFixPrompts(reportWith([f])).markdown;
-    assert.match(prompts, /\*\*No action:\*\*/);
-    assert.ok(!prompts.includes('**Fix:**'));
-    assert.ok(!prompts.includes('**Investigate:**'));
-
-    // Scoring eligibility: advisory findings are excluded from the score.
-    const scored = computeScores(
-      [f].filter((x) => x.kind !== 'dependency' && !x.inTests && !x.advisory),
-    );
-    assert.equal(scored.total, 0, 'non-defect contributes nothing to the score');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
+      // Existing eligible score contribution retained.
+      const eligible = [f].filter(
+        (x) => x.kind !== 'dependency' && !x.inTests && !x.advisory &&
+          x.assessment?.disposition !== 'unsupported' && x.assessment?.disposition !== 'suppressed',
+      );
+      assert.equal(eligible.length, 1, `${control.name}: remains score-eligible`);
+      assert.ok(computeScores(eligible).total > 0, `${control.name}: keeps its score contribution`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
-test('T03: a credential-like value OUTSIDE the narrow shape stays unresolved and scored — no blanket suppression', () => {
-  // Control for T02: digits/case variation disqualify the value from the
-  // bounded refinement. Such values remain unresolved risk observations —
-  // reported, scored, and investigated — never silently suppressed.
-  const root = mkdtempSync(join(tmpdir(), 'vibe-s1b-t03-'));
-  try {
-    mkdirSync(join(root, 'src'), { recursive: true });
-    writeFileSync(join(root, 'src', 'real.go'), 'const apiKey = "AKIA1A2B3C4D5E6F7G8H"\n', 'utf8');
-    const f = finding({
-      teardownId: 'TD-016',
-      file: 'src/real.go',
-      line: 1,
-      source: { provider: 'gosec', ruleId: 'G101' },
-    });
+test('T03 (S1B-F02): genuinely sufficient non-defect evidence receives the appropriate downstream treatment (contract test — no production producer)', () => {
+  // S1B-F02: established non-defect is a distinct authority class, exercised
+  // here through an INJECTED assessment whose application-level evidence
+  // carries an explicit non-defect proposition. No production evidence
+  // producer emits this today — this pins the downstream contract only.
+  const f = finding({
+    severity: 'critical',
+    advisory: true, // reported, not scored — the scoring eligibility filter
+    assessment: {
+      disposition: 'informational',
+      mode: 'none',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Direct source evidence establishes the value is not credential material (injected).',
+      evidence: {
+        origin: 'application-evidence',
+        proposition: 'non-credential-constant',
+        trustBoundary: 'inferred',
+        limitations: ['Injected contract evidence — no production producer emits this.'],
+      },
+      confirmation: 'observation',
+    },
+  });
 
-    applySourceContext(f, root);
-    assert.ok(f.advisory === undefined, 'not advisory — the value does not qualify');
-    assert.ok(f.assessment === undefined, 'no refinement — stays an unresolved observation');
+  assert.equal(authorityOf(f), 'non-defect', 'evidence explicitly establishes non-defect');
 
-    assessFindings([f]);
-    const a = /** @type {NonNullable<Finding['assessment']>} */ (
-      /** @type {unknown} */ (f.assessment)
-    );
-    assert.equal(a.disposition, 'confirmed');
-    assert.equal(a.mode, 'investigate');
-    assert.equal(a.confirmation, 'transitional');
-    assert.equal(authorityOf(f), 'unresolved');
+  // No blocker, no score, no correction — reported for awareness.
+  assert.equal(readinessFrom([f]).status, 'go', 'non-defect contributes no blocker');
+  const scored = computeScores(
+    [f].filter((x) => x.kind !== 'dependency' && !x.inTests && !x.advisory),
+  );
+  assert.equal(scored.total, 0, 'advisory/informational non-defect is not scored');
 
-    const readiness = readinessFrom([f]);
-    assert.equal(readiness.status, 'no-go', 'unresolved critical observation blocks launch');
+  const prompts = renderFixPrompts(reportWith([f])).markdown;
+  assert.match(prompts, /\*\*No action:\*\*/);
+  assert.ok(!prompts.includes('**Fix:**'));
+  assert.ok(!prompts.includes('**Investigate:**'));
 
-    // Still scored: the observation remains eligible (not advisory, not test).
-    const eligible = [f].filter(
-      (x) => x.kind !== 'dependency' && !x.inTests && !x.advisory &&
-        x.assessment?.disposition !== 'unsupported' && x.assessment?.disposition !== 'suppressed',
-    );
-    assert.equal(eligible.length, 1);
-    assert.ok(computeScores(eligible).total > 0, 'unresolved observation keeps its score contribution');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  // S1B-F02 control: the SAME shape WITHOUT the non-defect proposition is a
+  // policy exclusion (excluded), never evidence-established non-defect.
+  const policyOnly = finding({
+    severity: 'critical',
+    assessment: {
+      disposition: 'informational',
+      mode: 'none',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Policy-based informational classification.',
+      evidence: {
+        origin: 'pattern-match',
+        proposition: 'pattern-matched',
+        trustBoundary: 'unknown',
+        limitations: [],
+      },
+      confirmation: 'observation',
+    },
+  });
+  assert.equal(authorityOf(policyOnly), 'excluded');
 });
 
-test('T04: an injected DEFECT confirmation exercises the authorized downstream contract (downstream verification only)', () => {
-  // The injection verifies that a defect-confirmed assessment flows through
-  // fix mode, fix presentation and resolve-conditions — NOT that the engine
-  // can produce such a confirmation end-to-end (production-path positive
-  // control remains separately authorized).
+test('T04: an injected DEFECT confirmation with qualifying evidence exercises the authorized downstream contract (downstream verification only)', () => {
+  // The injection verifies that an evidence-supported defect-confirmed
+  // assessment flows through fix mode, fix presentation and resolve-
+  // conditions — NOT that the engine can produce such a confirmation
+  // end-to-end (production-path positive control remains separately
+  // authorized).
   const f = finding({
     severity: 'critical',
     fixSummary: 'Use parameterized queries.',
-    assessment: {
-      disposition: 'confirmed',
-      mode: 'fix',
-      confidence: 'high',
-      artifactRole: 'production',
-      rationale: 'Direct application evidence demonstrates the defect (injected).',
-      confirmation: 'defect',
-    },
+    assessment: defectAssessment(),
   });
 
   assert.equal(authorityOf(f), 'defect');
@@ -305,14 +347,7 @@ test('T05: mixed remediation population — defect and unresolved members of one
     file: 'src/a.go',
     line: 1,
     fixSummary: 'Move the secret to the environment and rotate it.',
-    assessment: {
-      disposition: 'confirmed',
-      mode: 'fix',
-      confidence: 'high',
-      artifactRole: 'production',
-      rationale: 'Direct application evidence (injected).',
-      confirmation: 'defect',
-    },
+    assessment: defectAssessment(),
   });
   const unresolved = finding({
     teardownId: 'TD-016',
@@ -365,20 +400,34 @@ test('T06: missing or incomplete assessment is unresolved — never defect, neve
   assert.match(prompts, /\*\*Investigate:\*\*/);
   assert.ok(!prompts.includes('**Fix:**'));
 
-  // Control: the same shape WITH defect confirmation stays fix (T04).
+  // Control: the same shape WITH defect confirmation AND qualifying evidence
+  // stays fix (T04/T11).
   const complete = finding({
+    fixSummary: 'Use parameterized queries.',
+    assessment: defectAssessment(),
+  });
+  assert.equal(authorityOf(complete), 'defect');
+  assert.equal(groupRemediationFindings([complete])[0].mode, 'fix');
+
+  // S1B-F06: assessFindings reconciles a defect label WITHOUT evidence — the
+  // persisted assessment and the downstream action must agree.
+  const labeled = finding({
     fixSummary: 'Use parameterized queries.',
     assessment: {
       disposition: 'confirmed',
       mode: 'fix',
       confidence: 'high',
       artifactRole: 'production',
-      rationale: 'Direct application evidence (injected).',
+      rationale: 'Label only, no evidence.',
       confirmation: 'defect',
     },
   });
-  assert.equal(authorityOf(complete), 'defect');
-  assert.equal(groupRemediationFindings([complete])[0].mode, 'fix');
+  assessFindings([labeled]);
+  const la = /** @type {NonNullable<Finding['assessment']>} */ (labeled.assessment);
+  assert.equal(la.confirmation, 'transitional', 'defect label without evidence reconciled');
+  assert.equal(la.mode, 'investigate', 'no mandatory correction from a bare label');
+  assert.match(la.rationale, /not supported/i, 'limitation disclosed in the rationale');
+  assert.equal(authorityOf(labeled), 'unresolved');
 });
 
 test('T07: readiness decision matrix — defects, unresolved observations, dependencies and CI', () => {
@@ -422,8 +471,9 @@ test('T07: readiness decision matrix — defects, unresolved observations, depen
   assert.equal(ciGap.status, 'conditional');
   assert.ok(ciGap.conditions.some((c) => c.includes('coverage')));
 
-  // Non-defect classes contribute no blockers: the run.mjs counting classifies
-  // them outside defect/unresolved, so their counts stay zero.
+  // S1B-F02: policy exclusions (unsupported/suppressed) are 'excluded', not
+  // non-defect — unscored/unsupported does not establish non-defect; they
+  // contribute no blockers either way.
   const unsupported = finding({
     severity: 'critical',
     assessment: {
@@ -444,8 +494,8 @@ test('T07: readiness decision matrix — defects, unresolved observations, depen
       rationale: 'Suppressed.',
     },
   });
-  assert.equal(authorityOf(unsupported), 'non-defect');
-  assert.equal(authorityOf(suppressed), 'non-defect');
+  assert.equal(authorityOf(unsupported), 'excluded');
+  assert.equal(authorityOf(suppressed), 'excluded');
   assert.equal(readinessFrom([unsupported, suppressed]).status, 'go');
 });
 
@@ -492,7 +542,7 @@ test('T09: accepted semantic controls preserved — unsupported-abstraction revi
     applySourceContext(td008, root);
     assert.equal(td008.assessment?.disposition, 'unsupported');
     assert.equal(td008.assessment?.mode, 'review');
-    assert.equal(authorityOf(td008), 'non-defect');
+    assert.equal(authorityOf(td008), 'excluded', 'unsupported is a policy exclusion, not non-defect');
     const groups = groupRemediationFindings([td008]);
     assert.equal(groups[0].mode, 'review');
     assert.equal(groups[0].unsupported, true);
@@ -511,7 +561,7 @@ test('T09: accepted semantic controls preserved — unsupported-abstraction revi
   assert.equal(a.mode, 'none');
   assert.equal(a.confirmation, 'observation');
   advisory.assessment = a;
-  assert.equal(authorityOf(advisory), 'non-defect');
+  assert.equal(authorityOf(advisory), 'excluded', 'advisory is a policy exclusion, not non-defect');
   const advisoryGroups = groupRemediationFindings([advisory]);
   assert.equal(advisoryGroups[0].mode, 'none', 'informational advisories record no action');
   const advisoryPrompts = renderFixPrompts(reportWith([advisory])).markdown;
@@ -534,14 +584,7 @@ test('T10: score integrity — assessment authority never reweights contribution
   // class — authority governs ACTION and READINESS, not score weights.
   const defect = finding({
     severity: 'critical',
-    assessment: {
-      disposition: 'confirmed',
-      mode: 'fix',
-      confidence: 'high',
-      artifactRole: 'production',
-      rationale: 'Injected.',
-      confirmation: 'defect',
-    },
+    assessment: defectAssessment('Injected.'),
   });
   const transitional = finding({
     teardownId: 'TD-008',
@@ -603,4 +646,315 @@ test('T10: score integrity — assessment authority never reweights contribution
   );
   assert.equal(patternDecision.confirmation, 'transitional');
   assert.equal(patternDecision.mode, 'investigate');
+});
+
+test('T11 (S1B-F03/F06): the evidence contract governs defect authority — discriminating matrix', () => {
+  // Valid defect confirmation with qualifying application evidence.
+  const valid = finding({ assessment: defectAssessment() });
+  assert.equal(authorityOf(valid), 'defect');
+  assessFindings([valid]);
+  assert.equal(valid.assessment?.confirmation, 'defect', 'valid evidence never rewritten');
+  assert.equal(valid.assessment?.mode, 'fix');
+
+  // Defect label with MISSING evidence → reconciled, unresolved.
+  const missingEvidence = finding({
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Label only.',
+      confirmation: 'defect',
+    },
+  });
+  assert.equal(authorityOf(missingEvidence), 'unresolved');
+  assessFindings([missingEvidence]);
+  assert.equal(missingEvidence.assessment?.confirmation, 'transitional');
+  assert.equal(missingEvidence.assessment?.mode, 'investigate');
+  assert.equal(authorityOf(missingEvidence), 'unresolved');
+
+  // Defect label with INCOMPATIBLE evidence origin/proposition → reconciled.
+  const incompatible = finding({
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Pattern match.',
+      confirmation: 'defect',
+      evidence: {
+        origin: 'pattern-match',
+        proposition: 'pattern-matched',
+        trustBoundary: 'unknown',
+        limitations: [],
+      },
+    },
+  });
+  assert.equal(authorityOf(incompatible), 'unresolved');
+  assessFindings([incompatible]);
+  assert.equal(incompatible.assessment?.confirmation, 'transitional');
+  assert.equal(incompatible.assessment?.mode, 'investigate');
+  assert.match(incompatible.assessment?.rationale ?? '', /does not qualify as defect confirmation/);
+
+  // Fix mode with missing confirmation → investigate (already covered in T06;
+  // here the assessFindings reconciliation path).
+  const fixNoConfirmation = finding({
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Persisted legacy shape.',
+    },
+  });
+  assessFindings([fixNoConfirmation]);
+  assert.equal(fixNoConfirmation.assessment?.mode, 'investigate');
+  assert.equal(authorityOf(fixNoConfirmation), 'unresolved');
+
+  // Transitional confirmation with an incompatible fix mode → investigate.
+  const transitionalFix = finding({
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Pattern match.',
+      confirmation: 'transitional',
+      evidence: {
+        origin: 'pattern-match',
+        proposition: 'pattern-matched',
+        trustBoundary: 'unknown',
+        limitations: [],
+      },
+    },
+  });
+  assessFindings([transitionalFix]);
+  assert.equal(transitionalFix.assessment?.mode, 'investigate');
+
+  // Valid dependency advisory-database fix mode is preserved.
+  const dep = /** @type {Finding} */ ({
+    ...finding({ kind: 'dependency', teardownId: null, title: 'left-pad CVE' }),
+    dependency: { package: 'left-pad', version: '1.0.0', ecosystem: 'npm', cveIds: ['CVE-2020-0001'] },
+  });
+  const d = assessFinding(dep);
+  assert.equal(d.mode, 'fix');
+  assert.equal(d.confirmation, 'transitional');
+  dep.assessment = d;
+  assessFindings([dep]);
+  assert.equal(dep.assessment?.mode, 'fix', 'dependency advisory fix authority preserved');
+
+  // Valid existing provider-attached assessment is preserved untouched
+  // (REG-004 unsupported class).
+  const providerAttached = finding({
+    teardownId: 'TD-008',
+    title: 'Missing tenant isolation',
+    assessment: {
+      disposition: 'unsupported',
+      mode: 'review',
+      confidence: 'medium',
+      artifactRole: 'production',
+      rationale: 'Unsupported transaction abstraction.',
+      evidence: {
+        origin: 'pattern-match',
+        proposition: 'pattern-matched',
+        trustBoundary: 'unknown',
+        limitations: ['Unsupported abstraction.'],
+      },
+      confirmation: 'transitional',
+    },
+  });
+  const before = JSON.stringify(providerAttached.assessment);
+  assessFindings([providerAttached]);
+  assert.equal(JSON.stringify(providerAttached.assessment), before, 'valid provider assessment byte-identical');
+});
+
+test('T12 (S1B-F07): readiness eligibility — the production population selection restricts unresolved observations to security signals', () => {
+  // countCodeReadiness IS the production function run.mjs consumes.
+  const eligibleCritical = finding({ severity: 'critical' }); // teardown security, unassessed → unresolved
+  const eligibleHigh = finding({ severity: 'high', file: 'src/b.go', line: 4 });
+  const counts = countCodeReadiness([eligibleCritical, eligibleHigh]);
+  assert.deepEqual(counts, { criticalDefects: 0, highDefects: 0, criticalUnresolved: 1, highUnresolved: 1 });
+  assert.equal(readinessFrom([eligibleCritical]).status, 'no-go');
+  assert.equal(readinessFrom([eligibleHigh]).status, 'conditional');
+
+  // Optional hardening observations (high/critical) acquire no restriction.
+  const hardeningAssessment = /** @type {NonNullable<Finding['assessment']>} */ ({
+    disposition: 'hardening',
+    mode: 'harden',
+    confidence: 'medium',
+    artifactRole: 'production',
+    rationale: 'Optional defense-in-depth.',
+    confirmation: 'observation',
+    evidence: { origin: 'pattern-match', proposition: 'pattern-matched', trustBoundary: 'unknown', limitations: [] },
+  });
+  const hardeningCritical = finding({
+    severity: 'critical',
+    file: 'src/h.go',
+    line: 5,
+    assessment: hardeningAssessment,
+  });
+  const hardeningHigh = finding({
+    severity: 'high',
+    file: 'src/h2.go',
+    line: 6,
+    assessment: hardeningAssessment,
+  });
+  assert.deepEqual(countCodeReadiness([hardeningCritical, hardeningHigh]), {
+    criticalDefects: 0, highDefects: 0, criticalUnresolved: 0, highUnresolved: 0,
+  });
+  assert.equal(readinessFrom([hardeningCritical, hardeningHigh]).status, 'go');
+
+  // Unresolved NON-security observations (other pillars) acquire no restriction.
+  const nonSecurityCritical = finding({
+    severity: 'critical',
+    pillar: 'runtime',
+    teardownId: 'TD-002',
+    title: 'LLM call without a token cap',
+    file: 'src/llm.go',
+    line: 7,
+  });
+  const nonSecurityHigh = finding({
+    severity: 'high',
+    pillar: 'architecture',
+    teardownId: 'TD-019',
+    title: 'Monolithic file',
+    file: 'src/big.go',
+    line: 8,
+  });
+  assert.deepEqual(countCodeReadiness([nonSecurityCritical, nonSecurityHigh]), {
+    criticalDefects: 0, highDefects: 0, criticalUnresolved: 0, highUnresolved: 0,
+  });
+
+  // Missing assessment within an otherwise eligible population is unresolved.
+  const missingAssessment = finding({ severity: 'critical', file: 'src/m.go', line: 9 });
+  assert.equal(authorityOf(missingAssessment), 'unresolved');
+  assert.equal(countCodeReadiness([missingAssessment]).criticalUnresolved, 1);
+
+  // Existing legitimate confirmed-defect control (any pillar) — preserved.
+  const defect = finding({
+    severity: 'critical',
+    pillar: 'runtime',
+    assessment: defectAssessment(),
+  });
+  assert.equal(countCodeReadiness([defect]).criticalDefects, 1);
+  assert.equal(readinessFrom([defect]).status, 'no-go');
+
+  // Combined dependency and CI conditions — strongest outcome wins.
+  const combined = readinessFrom([], {
+    deps: { critical: 1, high: 0 },
+    ci: { noPipeline: false, noTests: false, noCoverage: true },
+  });
+  assert.equal(combined.status, 'no-go');
+  assert.ok(combined.conditions.some((c) => c.includes('critical affected package')));
+  assert.ok(combined.conditions.some((c) => c.includes('coverage')));
+});
+
+test('T13 (S1B-F04): per-finding effective action drives grouping — no cross-member authority transfer in either permutation', () => {
+  // Identical rule, title, strategy and RECORDED fix mode; one member carries
+  // a valid defect confirmation, the other an incomplete confirmation (fix
+  // label without defect confirmation). The effective authorized action must
+  // split them into distinct groups regardless of input order.
+  const makeDefect = () => finding({
+    teardownId: 'TD-008',
+    title: 'Query without tenant scope',
+    file: 'a.go',
+    line: 1,
+    fixSummary: 'Scope the query.',
+    assessment: defectAssessment(),
+  });
+  const makeIncomplete = () => finding({
+    teardownId: 'TD-008',
+    title: 'Query without tenant scope',
+    file: 'b.go',
+    line: 2,
+    fixSummary: 'Scope the query.',
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Recorded fix label without defect confirmation.',
+      // confirmation omitted — incomplete.
+    },
+  });
+
+  const forward = groupRemediationFindings([makeDefect(), makeIncomplete()]);
+  const reverse = groupRemediationFindings([makeIncomplete(), makeDefect()]);
+  assert.equal(forward.length, 2, 'distinct authorized-action groups');
+  assert.equal(reverse.length, 2);
+  assert.deepEqual(forward.map((g) => g.mode).sort(), ['fix', 'investigate']);
+  assert.deepEqual(reverse.map((g) => g.mode).sort(), ['fix', 'investigate']);
+
+  // Identical deterministic output under permutation — no first-member policy.
+  assert.equal(
+    renderFixPrompts(reportWith([makeDefect(), makeIncomplete()])).markdown,
+    renderFixPrompts(reportWith([makeIncomplete(), makeDefect()])).markdown,
+  );
+
+  // No cross-member authority transfer: exactly one fix directive, and the
+  // unresolved member never inherits the defect member's strategy as a mandate.
+  const prompts = renderFixPrompts(reportWith([makeDefect(), makeIncomplete()])).markdown;
+  assert.equal((prompts.match(/^\*\*Fix:\*\*/gm) ?? []).length, 1);
+  assert.equal((prompts.match(/^\*\*Investigate:\*\*/gm) ?? []).length, 1);
+});
+
+test('T14 (S1B-F05): AUDIT grouping distinguishes assessment authority — no location inherits another location\'s assessment', () => {
+  // Identical pillar, teardown, title and message; different actual authority.
+  const defect = finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/a.go',
+    line: 1,
+    message: 'A credential-like value matched.',
+    fixSummary: 'Rotate and move to a secret store.',
+    assessment: defectAssessment(),
+  });
+  const unresolved = finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/b.go',
+    line: 2,
+    message: 'A credential-like value matched.',
+    fixSummary: 'Rotate and move to a secret store.',
+  });
+  unresolved.assessment = assessFinding(unresolved);
+
+  for (const findings of [[defect, unresolved], [unresolved, defect]]) {
+    const audit = renderMarkdown(reportWith(findings));
+    assert.ok(audit.includes('src/a.go'), 'defect location present');
+    assert.ok(audit.includes('src/b.go'), 'unresolved location present');
+    // The defect keeps its corrective guidance…
+    assert.ok(audit.includes('🔧 Fix: Rotate and move to a secret store.'));
+    // …and the unresolved location is attributable to the transitional note,
+    // never presented as carrying the defect's fix strategy.
+    assert.match(audit, /Transitional confirmation/);
+    // Exactly one fix directive — the unresolved location never inherits one.
+    assert.equal(
+      (audit.match(/🔧 Fix: Rotate and move to a secret store\./g) ?? []).length,
+      1,
+      'exactly one fix strategy rendered (the defect member only)',
+    );
+  }
+
+  // Compact grouping is preserved for genuinely compatible findings.
+  const twin = finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/c.go',
+    line: 3,
+    message: 'A credential-like value matched.',
+    fixSummary: 'Rotate and move to a secret store.',
+  });
+  twin.assessment = assessFinding(twin);
+  const grouped = renderMarkdown(reportWith([unresolved, twin]));
+  assert.ok(grouped.includes('(2)'), 'compatible unresolved findings stay grouped');
+});
+
+test('T15 (S1B-F08): the audit explains that the score can include unresolved observations', () => {
+  const audit = renderMarkdown(reportWith([]));
+  assert.match(
+    audit,
+    /not a count or measurement of confirmed defects/,
+    'score-interpretation note present',
+  );
 });

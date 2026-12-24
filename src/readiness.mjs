@@ -15,6 +15,58 @@
  */
 
 /** @typedef {import('./types.mjs').Readiness} Readiness */
+/** @typedef {import('./types.mjs').Finding} Finding */
+/** @typedef {import('./types.mjs').Severity} Severity */
+import { authorityOf } from './assessment.mjs';
+
+/**
+ * Stage 1B closure (S1B-F07) — the production readiness population selection,
+ * consumed by run.mjs. Scoring eligibility is NOT readiness eligibility:
+ *
+ * - `defect` authority: counted for any pillar — the legitimate existing
+ *   confirmed-defect readiness semantics (REG-013) are preserved.
+ * - `unresolved` authority: counted ONLY for eligible code-SECURITY
+ *   observations — pillar `security` and NOT an optional hardening
+ *   disposition. Optional hardening, informational, unsupported, suppressed
+ *   and unrelated non-security observations acquire no launch restriction
+ *   through the unresolved-observation policy.
+ * - `non-defect` / `excluded`: never counted (reported, not scored).
+ *
+ * Missing assessment is unresolved (assessment.mjs `authorityOf`).
+ * @param {Finding[]} codeFindings — the scored code-finding population
+ *   (dependency findings, test-file findings and policy-excluded findings
+ *   already removed by the caller).
+ * @returns {{ criticalDefects: number; highDefects: number; criticalUnresolved: number; highUnresolved: number }}
+ */
+export function countCodeReadiness(codeFindings) {
+  /** @type {Record<Severity, { defect: number; unresolved: number }>} */
+  const counts = {
+    critical: { defect: 0, unresolved: 0 },
+    high: { defect: 0, unresolved: 0 },
+    medium: { defect: 0, unresolved: 0 },
+    low: { defect: 0, unresolved: 0 },
+  };
+  for (const finding of codeFindings) {
+    const authority = authorityOf(finding);
+    if (authority === 'defect') {
+      counts[finding.severity].defect += 1;
+      continue;
+    }
+    if (authority !== 'unresolved') continue; // non-defect / excluded — no restriction
+    // S1B-F07: unresolved observations are readiness-eligible only when they
+    // are code-security observations (security pillar) and not optional
+    // hardening (harden mode is an evaluate-don't-fix disposition).
+    if (finding.pillar !== 'security') continue;
+    if (finding.assessment?.disposition === 'hardening') continue;
+    counts[finding.severity].unresolved += 1;
+  }
+  return {
+    criticalDefects: counts.critical.defect,
+    highDefects: counts.high.defect,
+    criticalUnresolved: counts.critical.unresolved,
+    highUnresolved: counts.high.unresolved,
+  };
+}
 
 /**
  * Compute the go-live readiness verdict.

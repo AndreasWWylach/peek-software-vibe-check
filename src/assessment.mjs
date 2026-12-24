@@ -148,6 +148,16 @@ export function canConfirmDefect(evidence) {
 }
 
 /**
+ * S1B-F02: application-evidence propositions that explicitly establish
+ * NON-defect (the asserted concern is demonstrated not to hold). No
+ * production evidence producer currently emits these — the downstream
+ * contract test exercises the class; policy exclusions (advisory,
+ * informational, unsupported, suppressed) are NOT in this set.
+ * @type {ReadonlySet<string>}
+ */
+export const NON_DEFECT_PROPOSITIONS = Object.freeze(new Set(['non-credential-constant']));
+
+/**
  * WP0-F04 OBSERVATION-level confirmation: the bounded observation proposition
  * the evidence actually establishes. A confirmed pattern occurrence is NOT an
  * evidence-supported defect confirmation.
@@ -177,37 +187,69 @@ export function canConfirm(evidence) {
 }
 
 /**
- * Stage 1B — the single derived authority classification for downstream
- * consumers (NOT persisted; derived from the existing assessment contract
- * fields — no parallel representation). Three classes cover every finding:
+ * Stage 1B closure (S1B-F02/F03) — the single derived authority
+ * classification for downstream consumers (NOT persisted; derived from the
+ * existing assessment contract fields — no parallel representation). Four
+ * classes with distinct semantics:
  *
- * - `defect`: `confirmation === 'defect'` — evidence-supported defect
- *   confirmation. Only this class authorizes defect-language treatment
+ * - `defect`: `confirmation === 'defect'` AND the attached evidence actually
+ *   qualifies under the existing evidence contract (`canConfirmDefect`).
+ *   The confirmation label alone never authorizes defect treatment
+ *   (S1B-F03): a defect label with missing or incompatible evidence is
+ *   unresolved. Only this class authorizes defect-language treatment
  *   (readiness resolve-conditions, fix-mode remediation, fix-strategy
  *   presentation).
  * - `unresolved`: everything else that remains a code-security risk signal —
  *   transitional/observation/unknown confirmations, suspected/hardening
- *   dispositions, and MISSING assessment (missing assessment is unresolved,
- *   never defect — Stage 1B §4.4/§6).
- * - `non-defect`: advisory/informational observations whose evidence does not
- *   support the claimed defect (reported, not scored — existing contract).
- *   NOTE: unscored does NOT establish safety — informational advisories stay
- *   visible with their rationale and limitations.
+ *   dispositions, MISSING assessment, and defect labels whose evidence does
+ *   not qualify (missing assessment or unqualifying evidence is unresolved,
+ *   never defect).
+ * - `non-defect`: the assessment evidence actually ESTABLISHES non-defect —
+ *   application-level evidence with an explicit non-defect proposition
+ *   (S1B-F02: unscored does not by itself establish non-defect; no
+ *   production producer currently emits these propositions — this class is
+ *   exercised by the downstream contract test only).
+ * - `excluded`: policy-based exclusion from scoring/readiness — advisory,
+ *   informational, unsupported and suppressed treatment (reported, not
+ *   scored, review/no-action — existing contract). Exclusion is a policy
+ *   decision about scoring and launch restrictions, NOT evidence that the
+ *   observation is safe (S1B-F02).
  *
- * Disposition alone cannot express this: the transitional contract keeps
- * disposition `confirmed` for compatibility, so consumers must read
- * `confirmation`. A single shared predicate prevents duplicated
- * confirmation logic with divergent semantics in each consumer.
+ * Disposition alone cannot express any of this: the transitional contract
+ * keeps disposition `confirmed` for compatibility, so consumers must read
+ * `confirmation` and the evidence record. A single shared predicate
+ * prevents duplicated authority logic with divergent semantics in each
+ * consumer.
  * @param {Finding} finding
- * @returns {'defect' | 'unresolved' | 'non-defect'}
+ * @returns {'defect' | 'unresolved' | 'non-defect' | 'excluded'}
  */
 export function authorityOf(finding) {
   const assessment = finding.assessment;
   if (!assessment) return 'unresolved'; // missing assessment never defect
-  if (assessment.confirmation === 'defect') return 'defect';
-  if (finding.advisory === true) return 'non-defect';
-  if (assessment.disposition === 'unsupported' || assessment.disposition === 'suppressed') {
-    return 'non-defect'; // reported, never scored — existing contract treatment
+  if (assessment.confirmation === 'defect') {
+    // S1B-F03: the confirmation label is not authority — the attached
+    // evidence must qualify under the existing evidence contract. A defect
+    // label with missing or incompatible evidence is unresolved.
+    return assessment.evidence && canConfirmDefect(assessment.evidence)
+      ? 'defect'
+      : 'unresolved';
+  }
+  if (
+    assessment.evidence?.origin === 'application-evidence' &&
+    assessment.evidence.proposition !== null &&
+    NON_DEFECT_PROPOSITIONS.has(assessment.evidence.proposition)
+  ) {
+    return 'non-defect'; // evidence explicitly establishes non-defect
+  }
+  if (
+    finding.advisory === true ||
+    assessment.disposition === 'informational' ||
+    assessment.disposition === 'unsupported' ||
+    assessment.disposition === 'suppressed'
+  ) {
+    // Policy-based exclusion from scoring/readiness — reported, not scored
+    // (S1B-F02: exclusion never establishes non-defect).
+    return 'excluded';
   }
   return 'unresolved';
 }
@@ -488,17 +530,65 @@ export function evidenceFor(finding, artifactRole) {
 
 /**
  * Attach an assessment to every finding (mutates a fresh copy — callers pass
- * the sorted array before it is embedded in the report).
+ * the sorted array before it is embedded in the report). S1B-F03/F06: the
+ * authoritative assessment and effective action are established BEFORE
+ * scoring, readiness, grouping and persistence — pre-attached assessments
+ * are validated for authority consistency and conservatively reconciled
+ * where the label is not supported by the attached evidence:
+ *
+ * - `confirmation === 'defect'` without qualifying evidence
+ *   (`canConfirmDefect`) → confirmation `transitional`, mode `investigate`
+ *   (a defect label never authorizes correction by itself; no supporting
+ *   evidence is invented).
+ * - recorded mode `fix` without defect confirmation (non-dependency) →
+ *   mode `investigate` (dependency advisory-database fix authority is
+ *   preserved).
+ *
+ * Valid provider-attached assessments (REG-004, DEF-CHECKOV-01, unsupported
+ * TD-008, …) are preserved untouched. The persisted assessment mode and the
+ * downstream action therefore agree by construction.
  * @param {Finding[]} findings
- * @returns {Finding[]} the same array (assessments attached in place).
+ * @returns {Finding[]} the same array (assessments attached/reconciled in place).
  */
 export function assessFindings(findings) {
   for (const finding of findings) {
     if (!finding.assessment) {
       finding.assessment = assessFinding(finding);
+      continue;
     }
+    reconcileAssessmentAuthority(finding);
   }
   return findings;
+}
+
+/**
+ * S1B-F03/F06 conservative reconciliation of a pre-attached assessment:
+ * the recorded authority must agree with the attached evidence — a
+ * contradictory record is treated as an unresolved observation and the
+ * limitation is disclosed in the recorded rationale. Valid assessments are
+ * never rewritten.
+ * @param {Finding} finding
+ */
+function reconcileAssessmentAuthority(finding) {
+  const assessment = finding.assessment;
+  if (!assessment) return;
+  if (assessment.confirmation === 'defect') {
+    const qualifies = assessment.evidence !== undefined && canConfirmDefect(assessment.evidence);
+    if (!qualifies) {
+      const reason =
+        assessment.evidence === undefined
+          ? 'no evidence record is attached'
+          : `the attached evidence (origin ${assessment.evidence.origin}, proposition ${assessment.evidence.proposition}) does not qualify as defect confirmation`;
+      assessment.confirmation = 'transitional';
+      assessment.mode = 'investigate';
+      assessment.rationale = `${assessment.rationale} Recorded defect confirmation is not supported: ${reason} — treated conservatively as an unresolved observation (no supporting evidence is invented).`;
+      return;
+    }
+  }
+  if (assessment.mode === 'fix' && assessment.confirmation !== 'defect' && finding.kind !== 'dependency') {
+    assessment.mode = 'investigate';
+    assessment.rationale = `${assessment.rationale} Fix mode requires evidence-supported defect confirmation — treated conservatively as an unresolved observation.`;
+  }
 }
 
 /**
@@ -518,55 +608,13 @@ export function assessFindings(findings) {
  * @returns {Finding} the same finding, assessment refined in place.
  */
 export function applySourceContext(finding, repoRoot) {
-  // Stage 1B §4.3 — bounded evidence-supported non-defect refinement for the
-  // demonstrated gosec G101 false-positive class. This is a SOURCE-CONTEXT
-  // determination, not a hardcoded exception: the actual matched line is read
-  // from the scanned file, and only the narrowest reliable shape qualifies.
-  if (
-    finding.teardownId === 'TD-016' &&
-    finding.source?.provider === 'gosec' &&
-    finding.source?.ruleId === 'G101' &&
-    finding.line != null &&
-    !finding.assessment
-  ) {
-    const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
-    const lineText = readLine(abs, finding.line);
-    if (lineText) {
-      // A single assignment of ONE quoted literal to a named constant/variable.
-      const assignment = /^\s*(?:const\s+)?[A-Za-z_]\w*\s*(?:[\w.*\[\]]+\s+)?=\s*"([^"]+)"\s*$/.exec(lineText);
-      if (assignment) {
-        const value = assignment[1];
-        // Pure lowercase word-list values (letters/underscores, length 3-48) are
-        // definitionally identifier material, not credential material of any
-        // reasonable strength. Values containing digits, case variation or
-        // symbols do NOT qualify — they stay unresolved risk observations.
-        if (/^[a-z][a-z_]{2,47}$/.test(value)) {
-          finding.advisory = true;
-          finding.assessment = {
-            disposition: 'informational',
-            mode: 'none',
-            confidence: 'high',
-            artifactRole: finding.inTests ? 'test' : 'production',
-            rationale: `Direct source evidence establishes that the matched value is an identifier-shaped named constant (${value.length} lowercase letters/underscores), not credential material — the G101 pattern match does not support the claimed hardcoded-credential defect.`,
-            evidence: {
-              origin: 'application-evidence',
-              proposition: 'non-credential-constant',
-              trustBoundary: 'inferred',
-              limitations: [
-                'This refinement recognizes only the narrowest reliable shape: a single quoted lowercase word-list value assigned to a named constant. Dotted, path-like, mixed-case or digit-bearing values are NOT classified here and remain unresolved risk observations.',
-                'A deliberately weak lowercase-only secret in the same shape would be misclassified — such values are still reported (informational), never treated as safe.',
-              ],
-            },
-            confirmation: 'observation',
-          };
-          return finding;
-        }
-      }
-    }
-    // Not reliably distinguishable — the observation stays unresolved and is
-    // disclosed through the standard transitional assessment path.
-    return finding;
-  }
+  // S1B-F01: the Stage 1B lexical G101 non-defect classifier has been REMOVED
+  // (principal rejection): a quoted lowercase letters/underscores value is not
+  // evidence-supported non-credential material — a genuinely weak hardcoded
+  // credential can have exactly the same lexical shape. G101 observations now
+  // flow through the standard transitional assessment path (reported, scored,
+  // investigate — never mandatory correction, never non-defect). Contextual
+  // G101 classification (Vergo/PlatformKit) remains an unresolved obligation.
   if (finding.teardownId !== 'TD-008' || finding.line == null || finding.assessment) return finding;
   const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
   const lineText = readLine(abs, finding.line);

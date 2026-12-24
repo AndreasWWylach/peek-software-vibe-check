@@ -44,10 +44,10 @@ import { renderFixPrompts } from './fix-prompts.mjs';
 import { parseFixClaims, verifyFixClaims } from './claim-check.mjs';
 import { corroborateFindings, dedupeFindings, sortFindings } from './findings.mjs';
 import { assignFindingIdentities, assignObservationIdentities, verifyDistinctObservationIdentities } from './identity.mjs';
-import { assessFindings, applyDockerContext, applySourceContext, authorityOf } from './assessment.mjs';
+import { assessFindings, applyDockerContext, applySourceContext } from './assessment.mjs';
 import { computeScores, MAX_TOTAL_SCORE, summarizeDependencies } from './scoring.mjs';
 import { computeCalibration } from './calibration.mjs';
-import { computeReadiness } from './readiness.mjs';
+import { computeReadiness, countCodeReadiness } from './readiness.mjs';
 import { listTeardowns } from './catalog.mjs';
 import { renderMarkdown } from './report.mjs';
 import { REPORT_SCHEMA_V2_PATH } from './report-reader.mjs';
@@ -300,28 +300,15 @@ export async function run(configPath, options) {
 
   // Go-live readiness: dependency CVE severity + CI maturity + App Check +
   // disabled checks — the signals the headline score deliberately excludes.
-  // Stage 1B §6: the code-security population is split by the derived
-  // authority classification (assessment.mjs authorityOf): demonstrated
-  // defects require resolution; unresolved observations require
-  // investigation. Missing assessment is unresolved, never defect.
-  /**
-   * @param {'defect' | 'unresolved'} authority
-   * @param {import('./types.mjs').Severity} severity
-   */
-  const codeByAuthority = (authority, severity) =>
-    codeFindings.filter(
-      (finding) =>
-        finding.severity === severity &&
-        authorityOf(finding) === authority,
-    ).length;
+  // Stage 1B closure (S1B-F07): the code-security population is split by the
+  // derived authority classification through the production population
+  // selection (readiness.mjs countCodeReadiness — scoring eligibility is NOT
+  // readiness eligibility): demonstrated defects require resolution; eligible
+  // unresolved security observations require investigation. Missing
+  // assessment is unresolved, never defect.
   const readiness = computeReadiness({
     deps: { critical: dependencies.critical, high: dependencies.high },
-    code: {
-      criticalDefects: codeByAuthority('defect', 'critical'),
-      highDefects: codeByAuthority('defect', 'high'),
-      criticalUnresolved: codeByAuthority('unresolved', 'critical'),
-      highUnresolved: codeByAuthority('unresolved', 'high'),
-    },
+    code: countCodeReadiness(codeFindings),
     ci: {
       noPipeline: hasCiAdvisory(sorted, 'no-pipeline'),
       noTests: hasCiAdvisory(sorted, 'no-tests'),

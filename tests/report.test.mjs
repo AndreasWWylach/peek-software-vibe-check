@@ -113,6 +113,7 @@ test('renderMarkdown explains each finding with its message and fix', () => {
           artifactRole: 'production',
           rationale: 'Direct application evidence demonstrates the defect.',
           confirmation: 'defect',
+          evidence: { origin: 'application-evidence', proposition: 'defect-demonstrated', trustBoundary: 'inferred', limitations: [] },
         },
       },
     ],
