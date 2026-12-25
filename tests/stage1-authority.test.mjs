@@ -1038,6 +1038,113 @@ test('T14 (S1B-F05): AUDIT grouping distinguishes assessment authority — no lo
   for (const findings of [[unresolved, twin], [twin, unresolved]]) {
     assert.ok(renderMarkdown(reportWith(findings)).includes('(2)'), 'compatible findings stay grouped in both permutations');
   }
+
+  // --- S1B-TC01 discriminating controls ---
+  // 1. Otherwise identical findings (same severity, confirmation, mode, fix
+  //    summary, rationale) with DIFFERENT derived authority: a valid defect
+  //    (qualifying evidence) vs a bare defect label (pattern evidence).
+  //    Rendered directly (no reconciliation) the grouping identity itself
+  //    must keep them apart in both permutations.
+  const makeQualifiedDefect = () => finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/qa.go',
+    line: 20,
+    message: 'Identical message.',
+    fixSummary: 'Identical strategy.',
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Identical rationale.',
+      confirmation: 'defect',
+      evidence: {
+        origin: 'application-evidence',
+        proposition: 'defect-demonstrated',
+        trustBoundary: 'inferred',
+        limitations: [],
+      },
+    },
+  });
+  const makeBareLabel = () => finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/ql.go',
+    line: 21,
+    message: 'Identical message.',
+    fixSummary: 'Identical strategy.',
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Identical rationale.',
+      confirmation: 'defect',
+      evidence: {
+        origin: 'pattern-match',
+        proposition: 'pattern-matched',
+        trustBoundary: 'unknown',
+        limitations: [],
+      },
+    },
+  });
+  assert.equal(authorityOf(makeQualifiedDefect()), 'defect');
+  assert.equal(authorityOf(makeBareLabel()), 'unresolved');
+  for (const findings of [[makeQualifiedDefect(), makeBareLabel()], [makeBareLabel(), makeQualifiedDefect()]]) {
+    const audit = renderMarkdown(reportWith(findings));
+    assert.ok(audit.includes('src/qa.go') && audit.includes('src/ql.go'), 'both locations present');
+    assert.ok(!audit.includes('(2)'), 'different derived authority never shares a group');
+    assert.equal(
+      (audit.match(/🔧 Fix: Identical strategy\./g) ?? []).length,
+      1,
+      'exactly one fix directive (the qualifying defect member only)',
+    );
+    assert.match(audit, /Transitional confirmation/, 'the bare label renders its own transitional note');
+  }
+
+  // 2. Otherwise identical findings with DIFFERENT assessment dispositions
+  //    (confirmed-transitional vs suspected-transitional, same mode/rationale).
+  const makeConfirmed = () => finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/dc.go',
+    line: 22,
+    message: 'Identical message.',
+    fixSummary: 'Identical strategy.',
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'investigate',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Identical rationale.',
+      confirmation: 'transitional',
+      evidence: { origin: 'pattern-match', proposition: 'pattern-matched', trustBoundary: 'unknown', limitations: [] },
+    },
+  });
+  const makeSuspected = () => finding({
+    teardownId: 'TD-016',
+    title: 'Hardcoded credential',
+    file: 'src/ds.go',
+    line: 23,
+    message: 'Identical message.',
+    fixSummary: 'Identical strategy.',
+    assessment: {
+      disposition: 'suspected',
+      mode: 'investigate',
+      confidence: 'medium',
+      artifactRole: 'production',
+      rationale: 'Identical rationale.',
+      confirmation: 'transitional',
+      evidence: { origin: 'pattern-match', proposition: 'pattern-matched', trustBoundary: 'unknown', limitations: [] },
+    },
+  });
+  for (const findings of [[makeConfirmed(), makeSuspected()], [makeSuspected(), makeConfirmed()]]) {
+    const audit = renderMarkdown(reportWith(findings));
+    assert.ok(audit.includes('src/dc.go') && audit.includes('src/ds.go'), 'both locations present');
+    assert.ok(!audit.includes('(2)'), 'different disposition never shares a group');
+    assert.match(audit, /\*\*suspected\*\*/, 'the suspected disposition is attributed to its own location');
+  }
 });
 
 test('T15 (S1B-F08): the audit explains that the score can include unresolved observations', () => {
@@ -1210,6 +1317,43 @@ test('T17 (S1B-MC03): finalized JSON, AUDIT and FIX-PROMPTS agree on authorized 
   assert.ok(
     !rawContradictoryPrompts.includes('**Fix:**') && !rawContradictoryPrompts.includes('**Investigate:**'),
     'unreconciled contradictory action never creates an obligation',
+  );
+
+  // S1B-TC02 exact counterexample: recorded confirmation 'defect' + mode
+  // 'fix' + QUALIFYING application-level non-defect evidence. The invalid
+  // defect label must not survive, and the non-defect normalization must
+  // still complete — finalized action is no-action, never an investigation.
+  const labeledNonDefect = finding({
+    severity: 'critical',
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Recorded defect claim.',
+      confirmation: 'defect',
+      evidence: {
+        origin: 'application-evidence',
+        proposition: 'non-credential-constant',
+        trustBoundary: 'inferred',
+        limitations: ['Injected contract evidence.'],
+      },
+    },
+  });
+  assessFindings([labeledNonDefect]);
+  const la = /** @type {NonNullable<Finding['assessment']>} */ (labeledNonDefect.assessment);
+  assert.equal(la.confirmation, 'transitional', 'invalid defect label does not survive');
+  assert.equal(la.mode, 'none', 'finalized JSON: non-defect normalization completed — no-action');
+  assert.match(la.rationale, /normalized to no-action/);
+  assert.equal(authorityOf(labeledNonDefect), 'non-defect');
+  assert.deepEqual(selectScoredCodeFindings([labeledNonDefect]), [], 'scoring eligibility: non-defect contributes no risk points');
+  const laAudit = renderMarkdown(reportWith([labeledNonDefect]));
+  assert.ok(!laAudit.includes('🔧 Fix:'), 'AUDIT: no correction');
+  const laPrompts = renderFixPrompts(reportWith([labeledNonDefect])).markdown;
+  assert.match(laPrompts, /\*\*No action:\*\*/);
+  assert.ok(
+    !laPrompts.includes('**Fix:**') && !laPrompts.includes('**Investigate:**'),
+    'FIX-PROMPTS: no correction or investigation obligation',
   );
 
   // Valid dependency advisory remediation preserved (upgrade exception).

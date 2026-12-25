@@ -749,11 +749,13 @@ function groupFindings(findings) {
     // Group only when the explanation is identical too — findings sharing an id
     // but with different messages (e.g. checkov per-resource detail) stay as
     // their own entries rather than collapsing the detail away.
-    // S1B-F05 + S1B-MC02: the grouping identity also carries every DISPLAYED
-    // assessment property the renderer inherits from the first member
-    // (severity, advisory marker, confirmation, mode, fix summary, rationale,
-    // corroboration) — equal authority alone does not establish compatibility
-    // of the properties a location would otherwise inherit from another.
+    // S1B-F05 + S1B-MC02 + S1B-TC01: the grouping identity carries every
+    // property the renderer inherits from the first member — the DISPLAYED
+    // assessment semantics (severity, advisory marker, confirmation, mode,
+    // disposition, fix summary, rationale, corroboration) AND the derived
+    // authority (authorityOf) AND the teardown attribution. Equal displayed
+    // fields alone do not establish compatible authority; equal authority
+    // alone does not establish compatible displayed properties.
     const assessment = finding.assessment;
     const mapKey = [
       pillar,
@@ -764,9 +766,12 @@ function groupFindings(findings) {
       finding.advisory === true ? 'advisory' : 'scored',
       assessment?.confirmation ?? '',
       assessment?.mode ?? '',
+      assessment?.disposition ?? '',
       finding.fixSummary ?? '',
       assessment?.rationale ?? '',
       (finding.corroboratedBy ?? []).join(','),
+      authorityOf(finding),
+      finding.teardownId ?? '',
     ].join('\u0000');
     const group = groups.get(mapKey);
     if (group) group.findings.push(finding);

@@ -582,7 +582,10 @@ function reconcileAssessmentAuthority(finding) {
       assessment.confirmation = 'transitional';
       assessment.mode = 'investigate';
       assessment.rationale = `${assessment.rationale} Recorded defect confirmation is not supported: ${reason} — treated conservatively as an unresolved observation (no supporting evidence is invented).`;
-      return;
+      // S1B-TC02: NO early return here — the non-defect normalization below
+      // must still apply when the attached evidence actually establishes a
+      // non-defect: an invalid defect label with qualifying non-defect
+      // evidence ends as no-action, never as an investigation obligation.
     }
   }
   // S1B-MC03: established non-defect evidence cannot authorize correction
