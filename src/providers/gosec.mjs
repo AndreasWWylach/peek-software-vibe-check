@@ -20,6 +20,18 @@
  * literal to a secret-named field (`clientSecret = "…"`), otherwise advisory.
  * gitleaks/trivy remain the real secret hunters (TD-016 corroboration).
  *
+ * Stage 1D (D01-D03): G402 (`TLS InsecureSkipVerify set true`) is the first
+ * gosec rule whose observation can become an evidence-supported DEFECT:
+ * gosec 2.30.0 reports the flag for a literal `true` AND for non-literal
+ * values, but stays silent on a literal `false` (Stage 1D empirical probe,
+ * archived with the delivery). Only the literal `true` establishes the
+ * configuration property — `applyTlsVerificationContext` (assessment.mjs)
+ * confirms the defect proposition from the application source itself.
+ * G402 findings are therefore NOT advisory hygiene: they score (severity
+ * high) and carry a Go-authored remediation. Non-literal G402 observations
+ * (variable values) remain scored but keep their conservative
+ * transitional/investigate assessment — the property is unestablished.
+ *
  * WP1-C5-B1 execution-integrity adoption (empirical contract, gosec 2.30.0,
  * captures gosec-01/02/03/04 + gosec-d01-*):
  * - Invocation: `gosec -fmt json ./...` (NON-quiet, B1-D01 decision) — log
@@ -105,6 +117,16 @@ const GOSEC_FIX_SUMMARIES = Object.freeze({
   'TD-042': 'Use an argument array — no shell, no metacharacter interpretation — and validate inputs against an allowlist.',
   'TD-016': 'Move the secret to a server-side environment variable or secret store and rotate it.',
 });
+
+/**
+ * Stage 1D (D06) — the G402 remediation is authored for Go and grounded in
+ * the observed application context: re-enable verification; private-CA
+ * setups add the CA to the trust store instead of disabling verification;
+ * the verification step is an observable negative test. Never generic
+ * credential/Stripe/SQL/framework guidance.
+ */
+const GOSEC_G402_FIX_SUMMARY =
+  'Set InsecureSkipVerify to false (or remove the field) so TLS certificate verification stays enabled. If a private certificate authority is required, add its CA certificate to the client trust store instead of disabling verification. Verify: after the change, the client must reject a server presenting an untrusted certificate (TLS handshake failure).';
 
 /**
  * A quoted literal assigned to a secret-named field on the same line — the
@@ -626,6 +648,11 @@ function toFinding(item, repoRoot) {
       ? null
       : (GOSEC_TD_MAP[ruleId] ?? (ruleId === 'G101' ? g101TeardownFromAbs(item.absFile, item.line ?? 0) : null));
   const kind = teardownId ? 'teardown' : 'hygiene';
+  // Stage 1D: G402 carries a precise defect proposition established from the
+  // application source itself (assessment.mjs applyTlsVerificationContext) —
+  // it scores and is remediation-eligible; every other unmapped rule stays
+  // advisory hygiene.
+  const g402 = ruleId === 'G402';
   const rawMessage = `${title} (confidence: ${item.confidenceText})`;
   const message = teardownId
     ? null
@@ -644,10 +671,10 @@ function toFinding(item, repoRoot) {
     teardownId,
     title,
     message,
-    fixSummary: teardownId ? (GOSEC_FIX_SUMMARIES[teardownId] ?? null) : null,
+    fixSummary: teardownId ? (GOSEC_FIX_SUMMARIES[teardownId] ?? null) : g402 ? GOSEC_G402_FIX_SUMMARY : null,
     source: { provider: 'gosec', ruleId },
     dependency: null,
-    advisory: !teardownId,
+    advisory: !teardownId && !g402,
   };
 }
 

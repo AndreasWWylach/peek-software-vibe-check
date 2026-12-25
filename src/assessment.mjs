@@ -128,11 +128,16 @@ export const UNKNOWN_EVIDENCE = Object.freeze({
 
 /**
  * Defect-level propositions: propositions whose confirmation asserts an
- * application defect beyond mere occurrence. Minimal typed set — extensions
- * are the owning packages' (WP3) work, not ad hoc.
+ * application defect based on direct application-level evidence.
+ *
+ * - `defect-demonstrated`: generic injected-contract proposition (downstream
+ *   contract tests; no production producer).
+ * - `tls-verification-disabled` (Stage 1D): the application source literally
+ *   sets `InsecureSkipVerify: true` on a TLS client configuration — the
+ *   configuration property is established by the source expression itself.
  * @type {ReadonlySet<string>}
  */
-export const DEFECT_PROPOSITIONS = Object.freeze(new Set(['defect-demonstrated']));
+export const DEFECT_PROPOSITIONS = Object.freeze(new Set(['defect-demonstrated', 'tls-verification-disabled']));
 
 /**
  * WP0-F04 DEFECT-level confirmation: the asserted defect proposition is
@@ -653,6 +658,65 @@ export function applySourceContext(finding, repoRoot) {
       ],
     },
     confirmation: 'transitional',
+  };
+  return finding;
+}
+
+/**
+ * Stage 1D (D01-D03) — genuine production-path defect confirmation, part of
+ * the A3 source-context refinement. The gosec G402 observation becomes an
+ * evidence-supported DEFECT only when the application source itself
+ * establishes the configuration property.
+ *
+ * Empirical contract (gosec 2.30.0, captured in the Stage 1D probe, archived
+ * with the delivery): G402 reports `InsecureSkipVerify` on a `tls.Config` for
+ * a literal `true` AND for non-literal values (variables/fields), but is
+ * SILENT on a literal `false`. Only the literal `true` directly establishes
+ * "certificate verification is disabled for this configuration". A
+ * non-literal value leaves the property unestablished — the observation keeps
+ * its conservative transitional/investigate assessment. Test files
+ * (`inTests`) are not production application code — never confirmed here.
+ * Unreadable source (`readLine` → '') never confirms.
+ *
+ * No analyzer label, severity, confidence or rule id authorizes this by
+ * itself: confirmation rests on the engine's own bounded read of the
+ * application source line, using the existing assessment representation and
+ * the Stage 1B authority mechanism (`assessFindings` reconciles and preserves
+ * only defect labels whose evidence satisfies `canConfirmDefect`).
+ * @param {Finding} finding
+ * @param {string} repoRoot
+ * @returns {Finding} the same finding, assessment attached in place when the
+ *   literal-true configuration property is established.
+ */
+export function applyTlsVerificationContext(finding, repoRoot) {
+  if (
+    finding.source.provider !== 'gosec' ||
+    finding.source.ruleId !== 'G402' ||
+    finding.line == null ||
+    finding.assessment !== undefined ||
+    finding.inTests === true
+  ) {
+    return finding;
+  }
+  const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
+  const lineText = readLine(abs, finding.line);
+  if (!/\bInsecureSkipVerify\s*:\s*true\b/.test(lineText)) return finding;
+  finding.assessment = {
+    disposition: 'confirmed',
+    mode: 'fix',
+    confidence: 'high',
+    artifactRole: 'production',
+    rationale:
+      'Direct application-level evidence: this source line sets the TLS client configuration field `InsecureSkipVerify` to the literal `true` — certificate verification is disabled for this configuration, so any presented server certificate would be accepted. Whether this configuration is actually used for a connection, and to which host, is not established by this evidence.',
+    evidence: {
+      origin: 'application-evidence',
+      proposition: 'tls-verification-disabled',
+      trustBoundary: 'unknown',
+      limitations: [
+        'The literal field value establishes the configuration property (verification disabled) — not that the configuration is used, nor which hosts or certificates it would accept.',
+      ],
+    },
+    confirmation: 'defect',
   };
   return finding;
 }
