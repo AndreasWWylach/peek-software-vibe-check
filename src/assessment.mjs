@@ -668,15 +668,20 @@ export function applySourceContext(finding, repoRoot) {
  * evidence-supported DEFECT only when the application source itself
  * establishes the configuration property.
  *
- * Empirical contract (gosec 2.30.0, captured in the Stage 1D probe, archived
- * with the delivery): G402 reports `InsecureSkipVerify` on a `tls.Config` for
- * a literal `true` AND for non-literal values (variables/fields), but is
- * SILENT on a literal `false`. Only the literal `true` directly establishes
- * "certificate verification is disabled for this configuration". A
- * non-literal value leaves the property unestablished — the observation keeps
- * its conservative transitional/investigate assessment. Test files
- * (`inTests`) are not production application code — never confirmed here.
- * Unreadable source (`readLine` → '') never confirms.
+ * Empirical contract (gosec 2.30.0, captured in the Stage 1D probes,
+ * archived with the delivery): G402 reports `InsecureSkipVerify` on a
+ * `tls.Config` for a literal `true` ("set to true"), for non-literal values
+ * (variables/fields) and for compound Boolean expressions ("may be set to
+ * true"), but is SILENT on a literal `false` and on string content. Only the
+ * literal `true` directly establishes "certificate verification is disabled
+ * for this configuration" — the confirmation predicate (S1D-F01-B closure)
+ * therefore requires the deliberately restricted supported shape: exactly
+ * ONE flag key on the physical line, evaluated on executable text only
+ * (strings and comments removed), whose value token is exactly `true`
+ * terminated by `,` or `}`. Compound expressions, comment/string content,
+ * ambiguous same-line keys, unreadable source and test files
+ * (`inTests`) never confirm — they keep the conservative
+ * transitional/investigate assessment.
  *
  * No analyzer label, severity, confidence or rule id authorizes this by
  * itself: confirmation rests on the engine's own bounded read of the
@@ -686,7 +691,8 @@ export function applySourceContext(finding, repoRoot) {
  * @param {Finding} finding
  * @param {string} repoRoot
  * @returns {Finding} the same finding, assessment attached in place when the
- *   literal-true configuration property is established.
+ *   literal-true configuration property is established within the supported
+ *   shape.
  */
 export function applyTlsVerificationContext(finding, repoRoot) {
   if (
@@ -700,25 +706,58 @@ export function applyTlsVerificationContext(finding, repoRoot) {
   }
   const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
   const lineText = readLine(abs, finding.line);
-  if (!/\bInsecureSkipVerify\s*:\s*true\b/.test(lineText)) return finding;
+  // S1D-F01-B: confirmation is evaluated ONLY on executable field-expression
+  // text — Go string literals (quoted + raw) and `//` comments are removed
+  // first, so comment or string content containing the flag sequence can
+  // never authorize confirmation.
+  const executable = stripGoStringsAndComments(lineText);
+  const keyCount = (executable.match(/\bInsecureSkipVerify\b/g) ?? []).length;
+  // The deliberately restricted supported source shape: exactly ONE flag key
+  // on the physical line whose value token is exactly the literal `true`,
+  // terminated by a comma or a closing brace. Everything else is OUTSIDE the
+  // supported shape and stays unresolved:
+  //   - compound Boolean expressions (`InsecureSkipVerify: true && enabled`)
+  //     — the value is not the literal `true` token alone;
+  //   - multiple same-line flag keys — line-level attribution is ambiguous;
+  //   - unreadable source — no evidence is fabricated.
+  const literalTrueField =
+    keyCount === 1 && /InsecureSkipVerify\s*:\s*true(?=\s*[,}])/.test(executable);
+  if (!literalTrueField) return finding;
   finding.assessment = {
     disposition: 'confirmed',
     mode: 'fix',
     confidence: 'high',
     artifactRole: 'production',
     rationale:
-      'Direct application-level evidence: this source line sets the TLS client configuration field `InsecureSkipVerify` to the literal `true` — certificate verification is disabled for this configuration, so any presented server certificate would be accepted. Whether this configuration is actually used for a connection, and to which host, is not established by this evidence.',
+      'Direct application-level evidence: this source line sets the TLS client configuration field `InsecureSkipVerify` to the literal `true` — normal TLS server-certificate verification is disabled for this configuration. Whether this configuration is actually used for a connection, to which host it connects, and whether any other verification mechanism applies, is not established by this evidence.',
     evidence: {
       origin: 'application-evidence',
       proposition: 'tls-verification-disabled',
       trustBoundary: 'unknown',
       limitations: [
-        'The literal field value establishes the configuration property (verification disabled) — not that the configuration is used, nor which hosts or certificates it would accept.',
+        'The literal field value establishes the configuration property (verification disabled) — not that the configuration is used, nor which hosts it connects to, nor that every presented certificate would necessarily be accepted.',
       ],
     },
     confirmation: 'defect',
   };
   return finding;
+}
+
+/**
+ * Bounded pre-pass for S1D-F01-B: removes Go string literals (double-quoted
+ * with backslash escapes, plus raw backtick strings) and `//` line comments
+ * from one physical source line, so confirmation evidence is evaluated only
+ * on executable field-expression text. This is a textual sanitizer, NOT a Go
+ * lexer or parser — no syntax recognition is claimed beyond these three
+ * removals.
+ * @param {string} line
+ * @returns {string}
+ */
+function stripGoStringsAndComments(line) {
+  return line
+    .replace(/(^|[^\\])"(?:[^"\\]|\\.)*"/g, '$1""')
+    .replace(/`[^`]*`/g, '``')
+    .replace(/\/\/.*$/, '');
 }
 
 /**

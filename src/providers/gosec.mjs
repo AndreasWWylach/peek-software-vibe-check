@@ -639,8 +639,19 @@ function toFinding(item, repoRoot) {
   const upper = item.severityText.toUpperCase();
   const mappedSeverity = /** @type {Severity | undefined} */ (GOSEC_SEVERITY[upper]);
   const severity = mappedSeverity ?? 'low';
-  const title =
-    item.details.length > REPRESENTATION_BOUNDS.title
+  // Stage 1D: G402 carries a precise defect proposition established from the
+  // application source itself (assessment.mjs applyTlsVerificationContext) —
+  // it scores and is remediation-eligible; every other unmapped rule stays
+  // advisory hygiene.
+  const g402 = ruleId === 'G402';
+  // S1D-F03 (Stage 1D closure): the normalized G402 title/message never
+  // assert an unestablished Boolean value — the analyzer's own wording
+  // ("set to true") would misrepresent non-literal observations. The
+  // authoritative assessment records what the application evidence
+  // establishes; attribution (provider/rule id) is unchanged.
+  const title = g402
+    ? 'TLS certificate verification potentially disabled (InsecureSkipVerify)'
+    : item.details.length > REPRESENTATION_BOUNDS.title
       ? item.details.slice(0, REPRESENTATION_BOUNDS.title)
       : item.details;
   const teardownId =
@@ -648,12 +659,9 @@ function toFinding(item, repoRoot) {
       ? null
       : (GOSEC_TD_MAP[ruleId] ?? (ruleId === 'G101' ? g101TeardownFromAbs(item.absFile, item.line ?? 0) : null));
   const kind = teardownId ? 'teardown' : 'hygiene';
-  // Stage 1D: G402 carries a precise defect proposition established from the
-  // application source itself (assessment.mjs applyTlsVerificationContext) —
-  // it scores and is remediation-eligible; every other unmapped rule stays
-  // advisory hygiene.
-  const g402 = ruleId === 'G402';
-  const rawMessage = `${title} (confidence: ${item.confidenceText})`;
+  const rawMessage = g402
+    ? 'The analyzer observed an InsecureSkipVerify field on a TLS client configuration. Whether certificate verification is disabled is not established from the observation alone — the assessment records what the application evidence establishes.'
+    : `${title} (confidence: ${item.confidenceText})`;
   const message = teardownId
     ? null
     : rawMessage.length > REPRESENTATION_BOUNDS.message
