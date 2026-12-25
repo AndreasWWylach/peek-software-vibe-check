@@ -88,10 +88,11 @@ export function countCodeReadiness(codeFindings) {
  *   ci: { noPipeline: boolean; noTests: boolean; noCoverage: boolean };
  *   appCheckOff: boolean | null; // true = Firebase App Check off, false = on, null = n/a
  *   disabledCount: number;
+ *   coverageConditions?: string[]; // Stage 1C: outstanding coverage-verification conditions (never blockers on their own)
  * }} input
  * @returns {Readiness}
  */
-export function computeReadiness({ deps, code, ci, appCheckOff, disabledCount }) {
+export function computeReadiness({ deps, code, ci, appCheckOff, disabledCount, coverageConditions }) {
   /** @type {string[]} */
   const conditions = [];
 
@@ -135,6 +136,15 @@ export function computeReadiness({ deps, code, ci, appCheckOff, disabledCount })
   // Firebase App Check verifies callers are the real client (not a forged SDK).
   if (appCheckOff === true) {
     conditions.push('App Check enforcement is off — callables do not verify the client.');
+  }
+
+  // Stage 1C (C03): materially unavailable or incomplete applicable analysis
+  // becomes an outstanding VERIFICATION condition. It never establishes a
+  // defect and never escalates to no-go on its own — the no-go precedence
+  // below is computed from the existing blockers only. Positive
+  // non-applicability and disabled checks produce no conditions here.
+  for (const condition of coverageConditions ?? []) {
+    conditions.push(condition);
   }
 
   // Opt-in checks left disabled are a COVERAGE note, never an incompleteness

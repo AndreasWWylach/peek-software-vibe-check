@@ -49,7 +49,7 @@ import { computeScores, MAX_TOTAL_SCORE, summarizeDependencies } from './scoring
 import { computeCalibration } from './calibration.mjs';
 import { computeReadiness, countCodeReadiness } from './readiness.mjs';
 import { listTeardowns } from './catalog.mjs';
-import { renderMarkdown } from './report.mjs';
+import { renderMarkdown, coverageSummary, coverageConditions } from './report.mjs';
 import { REPORT_SCHEMA_V2_PATH } from './report-reader.mjs';
 import { createValidator, loadSchema, validate } from './schema-loader.mjs';
 import { ENGINE_NAME, ENGINE_VERSION, readCommit } from './version.mjs';
@@ -331,6 +331,11 @@ export async function run(configPath, options) {
   // readiness eligibility): demonstrated defects require resolution; eligible
   // unresolved security observations require investigation. Missing
   // assessment is unresolved, never defect.
+  // Stage 1C (C03): the shared coverage interpretation from report.mjs is
+  // consumed here too — material unavailable/incomplete applicable analysis
+  // becomes an outstanding verification condition, so the persisted JSON
+  // readiness and the AUDIT presentation agree automatically.
+  const coverage = coverageSummary(executions, skipped, disabled);
   const readiness = computeReadiness({
     deps: { critical: dependencies.critical, high: dependencies.high },
     code: countCodeReadiness(codeFindings),
@@ -341,6 +346,7 @@ export async function run(configPath, options) {
     },
     appCheckOff: detectAppCheckOff(options.repoRoot, stack),
     disabledCount: disabled.length,
+    coverageConditions: coverageConditions(coverage),
   });
 
   const report = /** @type {Report} */ ({

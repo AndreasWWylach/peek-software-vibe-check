@@ -58,6 +58,142 @@ export function fixPath(teardownIds) {
 }
 
 /**
+ * Stage 1C (C01) — coverage interpretation built EXCLUSIVELY from the existing
+ * WP1 provider-execution evidence. No new coverage framework, no numerical
+ * percentage, nothing persisted — the summary is derived per report render.
+ *
+ * Distinctions honored:
+ * - completed-with-findings / completed-without-findings = successful
+ *   applicable analysis (genuine zero-match results are successes).
+ * - partially-completed / failed / missing-prerequisite / unsupported =
+ *   materially incomplete applicable analysis (a known coverage limitation).
+ * - not-applicable / excluded-by-scope = POSITIVE non-applicability — never a
+ *   limitation, never a failure.
+ * - skippedProviders are consulted ONLY for providers WITHOUT an execution
+ *   record (the registry emits both for the same provider — double counting
+ *   the same unavailable analysis is excluded).
+ * - Intentionally disabled checks are reported separately (`disabled` ids) and
+ *   NEVER contribute to `hasMaterialGap` — disabling analysis does not
+ *   establish its subject risk as absent, but it is not unsuccessful
+ *   execution either.
+ * - No execution AND no skip records = coverage UNESTABLISHED (unknown, never
+ *   silently assumed complete).
+ * @param {import('./assessment.mjs').ProviderExecution[] | undefined} providerExecution
+ * @param {import('./types.mjs').SkipRecord[]} skippedProviders
+ * @param {import('./types.mjs').DisabledCheck[] | undefined} disabledChecks
+ * @returns {{
+ *   materialIncomplete: Array<{ provider: string; state: string }>;
+ *   coverageUnestablished: boolean;
+ *   disabled: string[];
+ *   notApplicableCount: number;
+ *   successful: string[];
+ *   hasMaterialGap: boolean;
+ * }}
+ */
+export function coverageSummary(providerExecution, skippedProviders, disabledChecks) {
+  const executions = providerExecution ?? [];
+  /** @type {Set<string>} */
+  const hasExecution = new Set(executions.map((record) => record.provider));
+  /** @type {Array<{ provider: string; state: string }>} */
+  const materialIncomplete = [];
+  /** @type {string[]} */
+  const successful = [];
+  let notApplicableCount = 0;
+
+  for (const run of executions) {
+    switch (run.status) {
+      case 'completed-with-findings':
+      case 'completed-without-findings':
+        successful.push(run.provider);
+        break;
+      case 'partially-completed':
+        materialIncomplete.push({ provider: run.provider, state: 'completed partially' });
+        break;
+      case 'failed':
+        materialIncomplete.push({ provider: run.provider, state: 'failed' });
+        break;
+      case 'missing-prerequisite':
+        materialIncomplete.push({ provider: run.provider, state: 'missing prerequisite' });
+        break;
+      case 'unsupported':
+        materialIncomplete.push({ provider: run.provider, state: 'unsupported' });
+        break;
+      case 'not-applicable':
+      case 'excluded-by-scope':
+        notApplicableCount += 1;
+        break;
+    }
+  }
+
+  for (const skip of skippedProviders) {
+    if (hasExecution.has(skip.id)) continue; // never count the same gap twice
+    switch (skip.reason) {
+      case 'not-installed':
+        materialIncomplete.push({ provider: skip.id, state: 'not installed' });
+        break;
+      case 'missing-prerequisite':
+        materialIncomplete.push({ provider: skip.id, state: 'missing prerequisite' });
+        break;
+      case 'error':
+        materialIncomplete.push({ provider: skip.id, state: 'could not execute' });
+        break;
+      case 'unsupported':
+        materialIncomplete.push({ provider: skip.id, state: 'unsupported' });
+        break;
+      case 'not-applicable':
+        notApplicableCount += 1;
+        break;
+    }
+  }
+
+  const coverageUnestablished = executions.length === 0 && skippedProviders.length === 0;
+  return {
+    materialIncomplete,
+    coverageUnestablished,
+    disabled: (disabledChecks ?? []).map((check) => check.id),
+    notApplicableCount,
+    successful,
+    hasMaterialGap: materialIncomplete.length > 0 || coverageUnestablished,
+  };
+}
+
+/**
+ * Stage 1C (C03) — readiness conditions derived from the coverage summary.
+ * Material unavailable/incomplete applicable analysis becomes an outstanding
+ * VERIFICATION condition — never a confirmed defect and never an automatic
+ * no-go. Positive non-applicability and disabled checks produce no conditions.
+ * @param {ReturnType<typeof coverageSummary>} summary
+ * @returns {string[]}
+ */
+export function coverageConditions(summary) {
+  /** @type {string[]} */
+  const conditions = [];
+  for (const entry of summary.materialIncomplete) {
+    conditions.push(`${entry.provider} ${entry.state} — verify this analysis separately before launch.`);
+  }
+  if (summary.coverageUnestablished) {
+    conditions.push('Analysis coverage is unestablished — verify that the intended checks actually ran before launch.');
+  }
+  return conditions;
+}
+
+/**
+ * One bounded sentence describing the material coverage gap (or the
+ * unestablished coverage state) for the conclusion sections — concise, never
+ * reproducing the full provider limitation list (that stays in the detailed
+ * Provider Execution / Provider Limitations sections).
+ * @param {ReturnType<typeof coverageSummary>} summary
+ * @returns {string}
+ */
+function coverageLimitationText(summary) {
+  if (summary.coverageUnestablished) {
+    return 'analysis coverage is unestablished — no provider execution records are available for this scan';
+  }
+  const parts = summary.materialIncomplete.map((entry) => `${entry.provider} ${entry.state}`).join('; ');
+  return `relevant analysis was unavailable or incomplete (${parts})`;
+}
+
+/**
  * Render the human-readable Markdown report (`AUDIT-REPORT.md`).
  * @param {Report} report
  * @returns {string}
@@ -85,20 +221,34 @@ export function renderMarkdown(report) {
   /** @type {string[]} */
   const lines = [];
 
+  // Stage 1C (C01/C02): one shared coverage interpretation derived from the
+  // persisted execution evidence — every conclusion path below consumes the
+  // SAME summary (no independent status lists, no duplicated predicates).
+  const coverage = coverageSummary(providerExecution, skippedProviders, disabledChecks);
+
   lines.push('# Local Deep Code Audit Report');
   lines.push(`**Date:** ${generatedAt.slice(0, 10)}`);
   lines.push(`**Engine:** ${engine.name} ${engine.version} (public, commit ${engine.commit ?? 'n/a'})`);
   lines.push('');
-  lines.push(...renderVerdict(riskScore, codeFindings, dependencies, dependencyFindings));
+  lines.push(...renderVerdict(riskScore, codeFindings, dependencies, dependencyFindings, coverage));
   if (report.readiness) {
     lines.push(...renderReadiness(report.readiness));
   }
   lines.push('## Overall Risk');
-  lines.push(`- **Your code:** ${riskScore.total} / ${riskScore.max} — ${TIER_EMOJI[riskScore.tier]} ${TIER_LABEL[riskScore.tier]}`);
+  lines.push(
+    `- **Your code:** ${riskScore.total} / ${riskScore.max} — ${TIER_EMOJI[riskScore.tier]} ${TIER_LABEL[riskScore.tier]}` +
+      (coverage.hasMaterialGap ? ' (observed within the available analysis)' : ''),
+  );
   // S1B-F08: the numerical risk score reflects assessed architectural risk
   // and can include unresolved observations — it is not a measurement of
   // confirmed defects (see the readiness verdict for demonstrated defects).
   lines.push('- The numerical score reflects assessed architectural risk and can include unresolved observations — it is not a count or measurement of confirmed defects.');
+  // Stage 1C (C02): a material coverage limitation or unestablished coverage
+  // is communicated NEXT TO the conclusion — never only in the detailed
+  // provider table. The numerical score and tier stay exactly as computed.
+  if (coverage.hasMaterialGap) {
+    lines.push(`- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — the score reflects the available analysis only, not a comprehensive assessment.`);
+  }
   if (dependencies && dependencies.total > 0) {
     // REG-002: affected components, canonical vulnerabilities and advisory
     // identifiers are DIFFERENT quantities — report all three, never one
@@ -160,7 +310,7 @@ export function renderMarkdown(report) {
   lines.push('');
 
   if (report.calibration) {
-    lines.push(...renderCalibration(report.calibration));
+    lines.push(...renderCalibration(report.calibration, coverage));
   }
 
   if (dependencyFindings.length > 0) {
@@ -393,21 +543,29 @@ function renderClaimCrossCheck(crossCheck) {
 /**
  * The one-glance, plain-language verdict at the top of the report: the code
  * score in words, the single most common code issue, and the worst dependency.
+ * Stage 1C (C02): when analysis is materially incomplete or its coverage is
+ * unestablished, the verdict is explicitly bounded to the available analysis
+ * — no unqualified reassuring language — and names the affected providers.
  * @param {{ total: number; max: number; tier: import('./types.mjs').Tier }} riskScore
  * @param {Finding[]} codeFindings
  * @param {import('./types.mjs').DependencySummary | undefined} dependencies
  * @param {Finding[]} dependencyFindings
+ * @param {ReturnType<typeof coverageSummary>} coverage
  * @returns {string[]}
  */
-function renderVerdict(riskScore, codeFindings, dependencies, dependencyFindings) {
+function renderVerdict(riskScore, codeFindings, dependencies, dependencyFindings, coverage) {
   /** @type {string[]} */
   const lines = ['## Verdict'];
 
   const top = topCodeIssue(codeFindings);
+  const scope = coverage.hasMaterialGap ? ' within the available analysis' : '';
   lines.push(
-    `Your code scores **${riskScore.total}/${riskScore.max}** — ${TIER_LABEL[riskScore.tier]}` +
+    `Your code scores **${riskScore.total}/${riskScore.max}** — ${TIER_LABEL[riskScore.tier]}${scope}` +
       (top ? `; the top issue is **${top.title}** (${top.count} ${top.severity}).` : '.'),
   );
+  if (coverage.hasMaterialGap) {
+    lines.push(`- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — this is NOT a comprehensive assessment.`);
+  }
 
   if (dependencies && dependencies.total > 0) {
     const worst = [...dependencyFindings].sort(
@@ -606,10 +764,14 @@ function formatDependency(finding) {
 
 /**
  * Render the self-report vs. scan calibration overlay (docs §3 level 2).
+ * Stage 1C (C02): the tier comparison is qualified when analysis coverage is
+ * materially incomplete or unestablished — the comparison reflects the
+ * available analysis only.
  * @param {Calibration} calibration
+ * @param {ReturnType<typeof coverageSummary>} coverage
  * @returns {string[]}
  */
-function renderCalibration(calibration) {
+function renderCalibration(calibration, coverage) {
   /** @type {string[]} */
   const lines = [];
   const selfTier = getRiskTier(Math.round((calibration.selfReport / MAX_TOTAL_SCORE) * 100));
@@ -618,6 +780,9 @@ function renderCalibration(calibration) {
   lines.push('## Self-Report vs. Scan');
   lines.push(`- Self-reported: ${calibration.selfReport} / ${MAX_TOTAL_SCORE} — ${TIER_EMOJI[selfTier]} ${TIER_LABEL[selfTier]}`);
   lines.push(`- Scan: ${calibration.scan} / ${MAX_TOTAL_SCORE} — ${TIER_EMOJI[scanTier]} ${TIER_LABEL[scanTier]}`);
+  if (coverage.hasMaterialGap) {
+    lines.push(`- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — the comparison reflects the available analysis only.`);
+  }
   lines.push('');
   lines.push('| Pillar | Self-report | Scan |');
   lines.push('| --- | ---: | ---: |');

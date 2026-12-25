@@ -95,3 +95,56 @@ test('detectAppCheckOff: null off-app, off when unwired, on when enforceAppCheck
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Stage 1C — readiness consistency (GO §8 T-C07).
+// ---------------------------------------------------------------------------
+
+test('S1C T-C07: coverage conditions make a favorable verdict conditional, never no-go', () => {
+  const r = readiness({ coverageConditions: ['gosec failed — verify this analysis separately before launch.'] });
+  assert.equal(r.status, 'conditional');
+  assert.ok(r.conditions.includes('gosec failed — verify this analysis separately before launch.'));
+});
+
+test('S1C T-C07: coverage conditions cannot erase or weaken existing gates', () => {
+  // no-go precedence preserved — coverage conditions ride along, never win.
+  const noGo = readiness({
+    deps: { critical: 1, high: 0 },
+    coverageConditions: ['checkov failed — verify this analysis separately before launch.'],
+  });
+  assert.equal(noGo.status, 'no-go');
+  assert.ok(noGo.conditions.some((c) => c.includes('1 critical')), 'critical CVE gate preserved');
+  assert.ok(noGo.conditions.some((c) => c.includes('checkov failed')), 'coverage condition still present');
+
+  // existing conditional stays conditional and keeps its conditions.
+  const conditional = readiness({
+    ci: { ...CLEAN_CI, noPipeline: true },
+    coverageConditions: ['gosec missing prerequisite — verify this analysis separately before launch.'],
+  });
+  assert.equal(conditional.status, 'conditional');
+  assert.ok(conditional.conditions.some((c) => c.includes('No CI pipeline')), 'CI gate preserved');
+  assert.ok(conditional.conditions.some((c) => c.includes('gosec missing prerequisite')));
+
+  // no-go with complete coverage → no coverage conditions at all.
+  const complete = readiness({ deps: { critical: 1, high: 0 } });
+  assert.equal(complete.status, 'no-go');
+  assert.ok(!complete.conditions.some((c) => c.includes('verify this analysis separately')));
+
+  // positive non-applicability (no conditions) without other blockers → go.
+  const clean = readiness({});
+  assert.equal(clean.status, 'go');
+  assert.deepEqual(clean.conditions, []);
+});
+
+test('S1C T-C07: unestablished coverage → conditional, disabled checks stay notes', () => {
+  const unestablished = readiness({
+    coverageConditions: ['Analysis coverage is unestablished — verify that the intended checks actually ran before launch.'],
+  });
+  assert.equal(unestablished.status, 'conditional');
+  assert.ok(unestablished.conditions.includes('Analysis coverage is unestablished — verify that the intended checks actually ran before launch.'));
+
+  // Disabled checks remain a note (never a condition) — T-C05 semantics.
+  const disabled = readiness({ disabledCount: 1 });
+  assert.equal(disabled.status, 'go');
+  assert.ok((disabled.notes ?? []).some((n) => n.includes('1 opt-in check')));
+});

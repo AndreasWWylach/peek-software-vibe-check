@@ -7,7 +7,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fixPath, renderMarkdown } from '../src/report.mjs';
+import { coverageConditions, coverageSummary, fixPath, renderMarkdown } from '../src/report.mjs';
 
 test('fixPath builds a finding-ID deep-link (no code, no secrets)', () => {
   assert.equal(fixPath(['TD-008', 'TD-016']), 'https://peek.software/fix?findings=TD-008,TD-016');
@@ -430,4 +430,264 @@ test('F02 single-observation control renders no spurious multiplicity disclosure
   const markdown = renderMarkdown(/** @type {any} */ (report));
   assert.doesNotMatch(markdown, /Provider Limitations/);
   assert.doesNotMatch(markdown, /indistinguishable line-level coordinates/);
+});
+
+// ---------------------------------------------------------------------------
+// Stage 1C — coverage-aware product verdicts (GO §8 T-C01…T-C09).
+// ---------------------------------------------------------------------------
+
+/** @param {Record<string, any>} [overrides] */
+function s1cReport(overrides = {}) {
+  return {
+    engine: { name: 'vibe-check', version: '0.1.0', commit: 'abc1234' },
+    generatedAt: '2026-12-24T00:00:00.000Z',
+    riskScore: { total: 5, max: 350, tier: 'green', riskPercentage: 1 },
+    pillars: [],
+    findings: [],
+    dependencies: { total: 0, critical: 0, high: 0, medium: 0, low: 0 },
+    skippedProviders: [],
+    providerExecution: [],
+    disabledChecks: [],
+    notStaticallyVerifiable: [],
+    ...overrides,
+  };
+}
+
+/** @param {Record<string, any>} [overrides] */
+function s1cFinding(overrides = {}) {
+  return {
+    id: 'f1',
+    kind: 'teardown',
+    teardownId: 'TD-008',
+    pillar: 'security',
+    severity: 'medium',
+    file: 'src/app.go',
+    line: 1,
+    column: null,
+    title: 'lookup by id',
+    message: 'lookup by id',
+    fixSummary: 'scope the query',
+    source: { provider: 'semgrep', ruleId: 'r1' },
+    dependency: null,
+    advisory: false,
+    inTests: false,
+    ...overrides,
+  };
+}
+
+test('S1C coverageSummary: classification matrix over execution statuses', () => {
+  const summary = coverageSummary(
+    /** @type {any} */ ([
+      { provider: 'a', status: 'completed-with-findings' },
+      { provider: 'b', status: 'completed-without-findings' },
+      { provider: 'c', status: 'partially-completed' },
+      { provider: 'd', status: 'failed' },
+      { provider: 'e', status: 'missing-prerequisite' },
+      { provider: 'f', status: 'unsupported' },
+      { provider: 'g', status: 'not-applicable' },
+      { provider: 'h', status: 'excluded-by-scope' },
+    ]),
+    [],
+    [],
+  );
+  assert.deepEqual(summary.successful, ['a', 'b']);
+  assert.deepEqual(summary.materialIncomplete, [
+    { provider: 'c', state: 'completed partially' },
+    { provider: 'd', state: 'failed' },
+    { provider: 'e', state: 'missing prerequisite' },
+    { provider: 'f', state: 'unsupported' },
+  ]);
+  assert.equal(summary.notApplicableCount, 2);
+  assert.equal(summary.coverageUnestablished, false);
+  assert.equal(summary.hasMaterialGap, true);
+});
+
+test('S1C coverageSummary: skip + execution double-emission is counted once (T-C09)', () => {
+  const summary = coverageSummary(
+    /** @type {any} */ ([{ provider: 'gitleaks', status: 'missing-prerequisite' }]),
+    [
+      { id: 'gitleaks', reason: 'not-installed', detail: null },
+      { id: 'trivy', reason: 'error', detail: 'spawn failed' },
+      { id: 'eslint', reason: 'not-applicable', detail: null },
+      { id: 'phpstan', reason: 'not-installed', detail: null },
+    ],
+    [],
+  );
+  assert.deepEqual(summary.materialIncomplete, [
+    { provider: 'gitleaks', state: 'missing prerequisite' }, // execution record wins
+    { provider: 'trivy', state: 'could not execute' },
+    { provider: 'phpstan', state: 'not installed' },
+  ]);
+  assert.equal(summary.notApplicableCount, 1);
+  assert.equal(summary.materialIncomplete.filter((entry) => entry.provider === 'gitleaks').length, 1);
+});
+
+test('S1C coverageSummary: disabled checks are reported but never a gap (T-C05)', () => {
+  const summary = coverageSummary(
+    /** @type {any} */ ([{ provider: 'gosec', status: 'completed-without-findings' }]),
+    [],
+    [{ id: 'scc:TD-019', detail: 'opt-in monolithic-file check' }],
+  );
+  assert.deepEqual(summary.disabled, ['scc:TD-019']);
+  assert.deepEqual(summary.successful, ['gosec']);
+  assert.equal(summary.hasMaterialGap, false);
+  assert.equal(summary.materialIncomplete.length, 0);
+});
+
+test('S1C coverageSummary: no records at all → coverage unestablished (T-C06)', () => {
+  const summary = coverageSummary(undefined, [], undefined);
+  assert.equal(summary.coverageUnestablished, true);
+  assert.equal(summary.hasMaterialGap, true);
+  assert.deepEqual(coverageConditions(summary), [
+    'Analysis coverage is unestablished — verify that the intended checks actually ran before launch.',
+  ]);
+});
+
+test('S1C T-C01: complete applicable analysis keeps the bounded favorable verdict', () => {
+  const report = s1cReport({
+    findings: [s1cFinding()],
+    providerExecution: [
+      { provider: 'gosec', status: 'completed-without-findings', matches: 0 },
+      { provider: 'gitleaks', status: 'completed-with-findings', matches: 2 },
+    ],
+  });
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.doesNotMatch(markdown, /Coverage limitation/);
+  assert.doesNotMatch(markdown, /observed within the available analysis/);
+  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 Looks Solid'), markdown);
+  assert.ok(markdown.includes('Your code scores **5/350** — Looks Solid;'), markdown);
+  // Bounded favorable language — never a comprehensive-assurance claim.
+  assert.doesNotMatch(markdown, /comprehensive security|production safety|absence of defects/);
+});
+
+test('S1C T-C02: failed + missing-prerequisite analysis qualifies the conclusions, score unchanged', () => {
+  const report = s1cReport({
+    riskScore: { total: 0, max: 350, tier: 'green', riskPercentage: 0 },
+    providerExecution: [
+      { provider: 'gosec', status: 'failed', matches: 0 },
+      { provider: 'trivy', status: 'missing-prerequisite', matches: 0 },
+    ],
+    readiness: {
+      status: 'conditional',
+      conditions: ['gosec failed — verify this analysis separately before launch.'],
+      notes: [],
+    },
+  });
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.ok(markdown.includes('- **Your code:** 0 / 350 — 🟢 Looks Solid (observed within the available analysis)'), markdown);
+  assert.ok(markdown.includes('Your code scores **0/350** — Looks Solid within the available analysis.'), markdown);
+  assert.ok(
+    markdown.includes('- ⚠️ **Coverage limitation:** relevant analysis was unavailable or incomplete (gosec failed; trivy missing prerequisite)'),
+    markdown,
+  );
+  assert.ok(markdown.includes('this is NOT a comprehensive assessment.'), markdown);
+  // Persisted readiness conditions render verbatim — JSON and AUDIT agree.
+  assert.ok(markdown.includes('gosec failed — verify this analysis separately before launch.'), markdown);
+});
+
+test('S1C T-C03: partial analysis with usable findings preserves findings and score', () => {
+  const report = s1cReport({
+    findings: [s1cFinding()],
+    providerExecution: [{ provider: 'bandit', status: 'partially-completed', matches: 3 }],
+  });
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.ok(markdown.includes('lookup by id'), markdown); // findings intact
+  assert.ok(markdown.includes('- **Your code:** 5 / 350'), markdown); // score unchanged
+  assert.ok(markdown.includes('(bandit completed partially)'), markdown);
+  assert.ok(markdown.includes('**TD-008**'), markdown); // finding block still rendered
+});
+
+test('S1C T-C04: positive non-applicability is never a limitation or a failure', () => {
+  const report = s1cReport({
+    providerExecution: [
+      { provider: 'gosec', status: 'completed-without-findings', matches: 0 },
+      { provider: 'eslint', status: 'not-applicable', matches: 0 },
+      { provider: 'semgrep', status: 'excluded-by-scope', matches: 0 },
+    ],
+  });
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.doesNotMatch(markdown, /Coverage limitation/);
+  assert.doesNotMatch(markdown, /observed within the available analysis/);
+  assert.ok(markdown.includes('## Provider Execution'), markdown);
+});
+
+test('S1C T-C05: disabled checks stay distinguishable from unsuccessful execution', () => {
+  const report = s1cReport({
+    disabledChecks: [{ id: 'scc:TD-019', detail: 'opt-in monolithic-file check — enable via enabledRules' }],
+    providerExecution: [{ provider: 'gosec', status: 'completed-without-findings', matches: 0 }],
+  });
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.doesNotMatch(markdown, /Coverage limitation/);
+  assert.ok(markdown.includes('## Disabled Checks'), markdown);
+  assert.ok(markdown.includes('**scc:TD-019**'), markdown);
+});
+
+test('S1C T-C06: missing execution evidence never reads as complete coverage', () => {
+  const report = s1cReport();
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.ok(
+    markdown.includes('- ⚠️ **Coverage limitation:** analysis coverage is unestablished — no provider execution records are available for this scan'),
+    markdown,
+  );
+  assert.ok(markdown.includes('(observed within the available analysis)'), markdown);
+  assert.ok(markdown.includes('Your code scores **5/350** — Looks Solid within the available analysis.'), markdown);
+  // No fabricated provider failure is named.
+  assert.doesNotMatch(markdown, /gosec failed|trivy missing prerequisite/);
+});
+
+test('S1C T-C08: Self-Report vs. Scan is qualified under a gap, silent without one', () => {
+  const calibration = {
+    selfReport: 10,
+    scan: 20,
+    pillars: [{ pillar: 'security', selfReport: 5, scan: 15 }],
+    moments: [],
+  };
+  const withGap = s1cReport({
+    calibration,
+    providerExecution: [{ provider: 'checkov', status: 'failed', matches: 0 }],
+  });
+  const gapMarkdown = renderMarkdown(/** @type {any} */ (withGap));
+  assert.ok(
+    gapMarkdown.includes('- ⚠️ **Coverage limitation:** relevant analysis was unavailable or incomplete (checkov failed) — the comparison reflects the available analysis only.'),
+    gapMarkdown,
+  );
+
+  const withoutGap = s1cReport({
+    calibration,
+    providerExecution: [{ provider: 'checkov', status: 'completed-without-findings', matches: 0 }],
+  });
+  const cleanMarkdown = renderMarkdown(/** @type {any} */ (withoutGap));
+  assert.doesNotMatch(cleanMarkdown, /Coverage limitation/);
+});
+
+test('S1C T-C09: unchanged accounting — dependency section and finding records intact under a gap', () => {
+  const report = s1cReport({
+    findings: [
+      s1cFinding(),
+      {
+        id: 'f2',
+        kind: 'dependency',
+        severity: 'critical',
+        pillar: 'security',
+        file: 'go.mod',
+        line: null,
+        column: null,
+        title: 'affected package',
+        fixSummary: 'upgrade',
+        source: { provider: 'osv', ruleId: 'CVE-2026-0001' },
+        dependency: { package: 'pkg', version: '1.0.0', ecosystem: 'gomod', cveIds: ['CVE-2026-0001'] },
+        advisory: true,
+        inTests: false,
+      },
+    ],
+    dependencies: { total: 1, critical: 1, high: 0, medium: 0, low: 0, components: 1, vulnerabilities: 1, identifiers: 1 },
+    providerExecution: [{ provider: 'gosec', status: 'failed', matches: 0 }],
+  });
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.ok(markdown.includes('- **Dependencies:** 1 affected package(s), 1 canonical vulnerability'), markdown);
+  assert.ok(markdown.includes('CVE-2026-0001'), markdown);
+  assert.ok(markdown.includes('- **Your code:** 5 / 350'), markdown); // score unchanged
+  assert.ok(markdown.includes('(gosec failed)'), markdown); // gap visible exactly via the summary
+  // The same gap is not repeated through Skipped Checks (skip record absent).
+  assert.equal(markdown.match(/gosec failed/g)?.length ?? 0, 2, 'gap named once in Overall Risk + once in Verdict, never duplicated per record');
 });
