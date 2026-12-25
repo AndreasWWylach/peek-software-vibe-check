@@ -93,19 +93,24 @@ export function fixPath(teardownIds) {
  *   NEVER contribute to `hasMaterialGap` — disabling analysis does not
  *   establish its subject risk as absent, but it is not unsuccessful
  *   execution either.
- * - Coverage sufficiency (S1C-F01-B): record PRESENCE never establishes that
- *   applicable analysis occurred. `coverageUnestablished` is true whenever NO
- *   successful and NO materially-incomplete analysis exists — including when
- *   the only records are non-applicable and/or scope-excluded. The cause is
- *   classified so the presentation can distinguish a known failure from
- *   missing evidence, positive non-applicability, and scope exclusion.
+ * - Coverage sufficiency (S1C-F01-B + MC01): record PRESENCE never establishes
+ *   that usable analysis evidence exists. An observation basis exists ONLY
+ *   when applicable analysis actually produced usable evidence — successful
+ *   completion (including genuine zero-match results) or partial completion
+ *   with usable evidence (the WP1 partially-completed contract). Failed,
+ *   missing-prerequisite and unsupported execution, scope exclusions and
+ *   positive non-applicability establish NO observation basis.
+ *   `coverageUnestablished` is true whenever no observation basis exists; the
+ *   cause is classified so the presentation can distinguish known execution
+ *   failure from missing evidence, positive non-applicability, and scope
+ *   exclusion.
  * @param {import('./assessment.mjs').ProviderExecution[] | undefined} providerExecution
  * @param {import('./types.mjs').SkipRecord[]} skippedProviders
  * @param {import('./types.mjs').DisabledCheck[] | undefined} disabledChecks
  * @returns {{
  *   materialIncomplete: Array<{ provider: string; state: string }>;
  *   coverageUnestablished: boolean;
- *   unestablishedCause: 'no-records' | 'scope-excluded' | 'non-applicable' | 'mixed';
+ *   unestablishedCause: 'no-records' | 'scope-excluded' | 'non-applicable' | 'mixed' | 'known-failure';
  *   disabled: string[];
  *   notApplicableCount: number;
  *   scopeExcludedCount: number;
@@ -174,14 +179,24 @@ export function coverageSummary(providerExecution, skippedProviders, disabledChe
     }
   }
 
-  // S1C-F01-B: record presence alone never establishes that applicable
-  // analysis occurred — coverage is unestablished whenever nothing actually
-  // completed or materially failed.
-  const coverageUnestablished = successful.length === 0 && materialIncomplete.length === 0;
-  /** @type {'no-records' | 'scope-excluded' | 'non-applicable' | 'mixed'} */
+  // MC01 (S1C-F01-B residual): an observation basis exists ONLY when
+  // applicable analysis actually produced usable evidence — successful
+  // completion (including genuine zero-match results) or partial completion
+  // with usable evidence (the WP1 partially-completed contract). Failed,
+  // missing-prerequisite and unsupported execution, scope exclusions and
+  // positive non-applicability establish NO observation basis. Usable
+  // evidence is never inferred from finding counts alone.
+  const partialExecutions = executions.filter((record) => record.status === 'partially-completed').length;
+  const observationBasis = successful.length > 0 || partialExecutions > 0;
+  const coverageUnestablished = !observationBasis;
+  /** @type {'no-records' | 'scope-excluded' | 'non-applicable' | 'mixed' | 'known-failure'} */
   let unestablishedCause;
   if (!coverageUnestablished) {
     unestablishedCause = 'no-records'; // unused; only meaningful when unestablished
+  } else if (materialIncomplete.length > 0) {
+    // Known execution limitations — actual failures/unavailability, never
+    // described as missing execution records.
+    unestablishedCause = 'known-failure';
   } else if (executions.length === 0 && skippedProviders.length === 0) {
     unestablishedCause = 'no-records';
   } else if (notApplicableCount === 0 && scopeExcludedCount > 0) {
@@ -221,13 +236,21 @@ export function coverageConditions(summary) {
   for (const entry of summary.materialIncomplete) {
     conditions.push(`${entry.provider} ${entry.state} — verify this analysis separately before launch.`);
   }
-  if (summary.coverageUnestablished && summary.unestablishedCause !== 'non-applicable') {
+  if (
+    summary.coverageUnestablished &&
+    (summary.unestablishedCause === 'no-records' ||
+      summary.unestablishedCause === 'scope-excluded' ||
+      summary.unestablishedCause === 'mixed')
+  ) {
     conditions.push(
       summary.unestablishedCause === 'no-records'
         ? 'Analysis coverage is unestablished — verify that the intended checks actually ran before launch.'
         : 'No applicable analysis completed within the configured scan scope — verify the scan configuration covers the intended code before launch.',
     );
   }
+  // MC01: cause 'known-failure' adds NO generic condition — the per-provider
+  // verification conditions above are the actual limitation; cause
+  // 'non-applicable' adds none (positive distinction).
   return conditions;
 }
 
@@ -270,6 +293,36 @@ function observedTierLabel(tier, coverage) {
   return coverage.materialIncomplete.length > 0
     ? `${TIER_LABEL[tier]} within the available analysis`
     : TIER_LABEL[tier];
+}
+
+/**
+ * The single conclusion qualifier line for a section — the SAME branch logic
+ * in every scanner-generated conclusion path (MC01). Known failures are
+ * never described as missing execution records; exclusively positively
+ * non-applicable analysis keeps its ℹ️ distinction.
+ * @param {ReturnType<typeof coverageSummary>} coverage
+ * @param {{
+ *   limitation: string;
+ *   unestablished: string;
+ *   nonApplicable: string;
+ *   knownFailure: string;
+ * }} tails
+ * @returns {string | null}
+ */
+function coverageConclusionBullet(coverage, tails) {
+  if (coverage.coverageUnestablished) {
+    if (coverage.unestablishedCause === 'non-applicable') {
+      return `- ℹ️ **No applicable analysis:** ${coverageLimitationText(coverage)} — ${tails.nonApplicable}`;
+    }
+    if (coverage.unestablishedCause === 'known-failure') {
+      return `- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — ${tails.knownFailure}`;
+    }
+    return `- ⚠️ **Coverage unestablished:** ${coverageLimitationText(coverage)} — ${tails.unestablished}`;
+  }
+  if (coverage.materialIncomplete.length > 0) {
+    return `- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — ${tails.limitation}`;
+  }
+  return null;
 }
 
 /**
@@ -324,15 +377,13 @@ export function renderMarkdown(report) {
   // Stage 1C (C02): a material coverage limitation or unestablished coverage
   // is communicated NEXT TO the conclusion — never only in the detailed
   // provider table. The numerical score and tier stay exactly as computed.
-  if (coverage.materialIncomplete.length > 0) {
-    lines.push(`- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — the score reflects the available analysis only, not a comprehensive assessment.`);
-  } else if (coverage.coverageUnestablished) {
-    if (coverage.unestablishedCause === 'non-applicable') {
-      lines.push(`- ℹ️ **No applicable analysis:** ${coverageLimitationText(coverage)} — the score does not reflect any executed checks.`);
-    } else {
-      lines.push(`- ⚠️ **Coverage unestablished:** ${coverageLimitationText(coverage)} — the score does not establish observed risk.`);
-    }
-  }
+  const overallCoverageBullet = coverageConclusionBullet(coverage, {
+    limitation: 'the score reflects the available analysis only, not a comprehensive assessment.',
+    unestablished: 'the score does not establish observed risk.',
+    nonApplicable: 'the score does not reflect any executed checks.',
+    knownFailure: 'the score does not establish observed risk.',
+  });
+  if (overallCoverageBullet) lines.push(overallCoverageBullet);
   if (dependencies && dependencies.total > 0) {
     // REG-002: affected components, canonical vulnerabilities and advisory
     // identifiers are DIFFERENT quantities — report all three, never one
@@ -647,15 +698,13 @@ function renderVerdict(riskScore, codeFindings, dependencies, dependencyFindings
     `Your code scores **${riskScore.total}/${riskScore.max}** — ${observedTierLabel(riskScore.tier, coverage)}` +
       (top ? `; the top issue is **${top.title}** (${top.count} ${top.severity}).` : '.'),
   );
-  if (coverage.materialIncomplete.length > 0) {
-    lines.push(`- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — this is NOT a comprehensive assessment.`);
-  } else if (coverage.coverageUnestablished) {
-    if (coverage.unestablishedCause === 'non-applicable') {
-      lines.push(`- ℹ️ **No applicable analysis:** ${coverageLimitationText(coverage)} — the score does not reflect any executed checks.`);
-    } else {
-      lines.push(`- ⚠️ **Coverage unestablished:** ${coverageLimitationText(coverage)} — this is NOT an observed-risk conclusion.`);
-    }
-  }
+  const verdictCoverageBullet = coverageConclusionBullet(coverage, {
+    limitation: 'this is NOT a comprehensive assessment.',
+    unestablished: 'this is NOT an observed-risk conclusion.',
+    nonApplicable: 'the score does not reflect any executed checks.',
+    knownFailure: 'this is NOT an observed-risk conclusion.',
+  });
+  if (verdictCoverageBullet) lines.push(verdictCoverageBullet);
 
   if (dependencies && dependencies.total > 0) {
     const worst = [...dependencyFindings].sort(
@@ -871,15 +920,13 @@ function renderCalibration(calibration, coverage) {
   lines.push('## Self-Report vs. Scan');
   lines.push(`- Self-reported: ${calibration.selfReport} / ${MAX_TOTAL_SCORE} — ${TIER_EMOJI[selfTier]} ${SELF_TIER_LABEL[selfTier]}`);
   lines.push(`- Scan: ${calibration.scan} / ${MAX_TOTAL_SCORE} — ${TIER_EMOJI[scanTier]} ${observedTierLabel(scanTier, coverage)}`);
-  if (coverage.materialIncomplete.length > 0) {
-    lines.push(`- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — the comparison reflects the available analysis only.`);
-  } else if (coverage.coverageUnestablished) {
-    if (coverage.unestablishedCause === 'non-applicable') {
-      lines.push(`- ℹ️ **No applicable analysis:** ${coverageLimitationText(coverage)} — the comparison does not reflect any executed checks.`);
-    } else {
-      lines.push(`- ⚠️ **Coverage unestablished:** ${coverageLimitationText(coverage)} — the comparison does not establish observed risk.`);
-    }
-  }
+  const calibrationCoverageBullet = coverageConclusionBullet(coverage, {
+    limitation: 'the comparison reflects the available analysis only.',
+    unestablished: 'the comparison does not establish observed risk.',
+    nonApplicable: 'the comparison does not reflect any executed checks.',
+    knownFailure: 'the comparison does not establish observed risk.',
+  });
+  if (calibrationCoverageBullet) lines.push(calibrationCoverageBullet);
   lines.push('');
   lines.push('| Pillar | Self-report | Scan |');
   lines.push('| --- | ---: | ---: |');

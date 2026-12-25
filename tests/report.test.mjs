@@ -562,12 +562,33 @@ test('S1C T-C01: complete applicable analysis keeps the bounded observed-risk ve
   assert.doesNotMatch(markdown, /Looks Solid|Needs Hardening|comprehensive security|production safety|absence of defects/);
 });
 
-test('S1C T-C02: failed + missing-prerequisite analysis qualifies the conclusions, score unchanged', () => {
+test('S1C T-C02 (MC01): failed + missing-prerequisite + unsupported, no usable analysis → observed risk not established', () => {
+  const summary = coverageSummary(
+    /** @type {any} */ ([
+      { provider: 'gosec', status: 'failed' },
+      { provider: 'trivy', status: 'missing-prerequisite' },
+      { provider: 'phpstan', status: 'unsupported' },
+    ]),
+    [],
+    [],
+  );
+  assert.equal(summary.coverageUnestablished, true);
+  assert.equal(summary.unestablishedCause, 'known-failure');
+  assert.deepEqual(summary.materialIncomplete.map((e) => e.provider), ['gosec', 'trivy', 'phpstan']);
+  // Actual known limitations keep their per-provider conditions; no redundant
+  // generic condition for the same failures.
+  assert.deepEqual(coverageConditions(summary), [
+    'gosec failed — verify this analysis separately before launch.',
+    'trivy missing prerequisite — verify this analysis separately before launch.',
+    'phpstan unsupported — verify this analysis separately before launch.',
+  ]);
+
   const report = s1cReport({
     riskScore: { total: 0, max: 350, tier: 'green', riskPercentage: 0 },
     providerExecution: [
       { provider: 'gosec', status: 'failed', matches: 0 },
       { provider: 'trivy', status: 'missing-prerequisite', matches: 0 },
+      { provider: 'phpstan', status: 'unsupported', matches: 0 },
     ],
     readiness: {
       status: 'conditional',
@@ -576,18 +597,35 @@ test('S1C T-C02: failed + missing-prerequisite analysis qualifies the conclusion
     },
   });
   const markdown = renderMarkdown(/** @type {any} */ (report));
-  assert.ok(markdown.includes('- **Your code:** 0 / 350 — 🟢 Low observed risk within the available analysis'), markdown);
-  assert.ok(markdown.includes('Your code scores **0/350** — Low observed risk within the available analysis.'), markdown);
+  assert.ok(markdown.includes('- **Your code:** 0 / 350 — 🟢 observed risk not established'), markdown);
+  assert.ok(markdown.includes('Your code scores **0/350** — observed risk not established.'), markdown);
   assert.ok(
-    markdown.includes('- ⚠️ **Coverage limitation:** relevant analysis was unavailable or incomplete (gosec failed; trivy missing prerequisite)'),
+    markdown.includes('- ⚠️ **Coverage limitation:** relevant analysis was unavailable or incomplete (gosec failed; trivy missing prerequisite; phpstan unsupported) — the score does not establish observed risk.'),
     markdown,
   );
-  assert.ok(markdown.includes('this is NOT a comprehensive assessment.'), markdown);
+  // Known failures are never described as missing execution records.
+  assert.doesNotMatch(markdown, /no provider execution records/);
   // Persisted readiness conditions render verbatim — JSON and AUDIT agree.
   assert.ok(markdown.includes('gosec failed — verify this analysis separately before launch.'), markdown);
+  // Numerical accounting unchanged.
+  assert.ok(markdown.includes('- **Your code:** 0 / 350'), markdown);
 });
 
-test('S1C T-C03: partial analysis with usable findings preserves findings and score', () => {
+test('S1C MC01 control 2: successful zero-match alongside failed execution → observed within the available analysis', () => {
+  const report = s1cReport({
+    providerExecution: [
+      { provider: 'gosec', status: 'completed-without-findings', matches: 0 },
+      { provider: 'checkov', status: 'failed', matches: 0 },
+    ],
+  });
+  const markdown = renderMarkdown(/** @type {any} */ (report));
+  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 Low observed risk within the available analysis'), markdown);
+  assert.ok(markdown.includes('Your code scores **5/350** — Low observed risk within the available analysis.'), markdown);
+  assert.ok(markdown.includes('(checkov failed)'), markdown);
+  assert.doesNotMatch(markdown, /observed risk not established/);
+});
+
+test('S1C T-C03 (MC01): partial analysis with usable evidence → qualified observed-risk conclusion', () => {
   const report = s1cReport({
     findings: [s1cFinding()],
     providerExecution: [{ provider: 'bandit', status: 'partially-completed', matches: 3 }],
@@ -597,6 +635,11 @@ test('S1C T-C03: partial analysis with usable findings preserves findings and sc
   assert.ok(markdown.includes('- **Your code:** 5 / 350'), markdown); // score unchanged
   assert.ok(markdown.includes('(bandit completed partially)'), markdown);
   assert.ok(markdown.includes('**TD-008**'), markdown); // finding block still rendered
+  // MC01: partial completion with usable evidence = a LIMITED observation
+  // basis — qualified observed-risk conclusion, never 'not established'.
+  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 Low observed risk within the available analysis'), markdown);
+  assert.ok(markdown.includes('Your code scores **5/350** — Low observed risk within the available analysis;'), markdown);
+  assert.doesNotMatch(markdown, /observed risk not established/);
 });
 
 test('S1C T-C04: positive non-applicability and scope exclusions alongside success are never limitations', () => {
@@ -649,12 +692,14 @@ test('S1C T-C08: Self-Report vs. Scan is qualified under a gap, silent without o
     providerExecution: [{ provider: 'checkov', status: 'failed', matches: 0 }],
   });
   const gapMarkdown = renderMarkdown(/** @type {any} */ (withGap));
+  // MC01: failed execution alone establishes no observation basis — the scan
+  // tier is 'observed risk not established' in the calibration overlay too.
   assert.ok(
-    gapMarkdown.includes('- ⚠️ **Coverage limitation:** relevant analysis was unavailable or incomplete (checkov failed) — the comparison reflects the available analysis only.'),
+    gapMarkdown.includes('- ⚠️ **Coverage limitation:** relevant analysis was unavailable or incomplete (checkov failed) — the comparison does not establish observed risk.'),
     gapMarkdown,
   );
   // S1C-F02: scan = observed-risk label; self-report = claimed, distinguishable.
-  assert.ok(gapMarkdown.includes('- Scan: 20 / 350 — 🟢 Low observed risk within the available analysis'), gapMarkdown);
+  assert.ok(gapMarkdown.includes('- Scan: 20 / 350 — 🟢 observed risk not established'), gapMarkdown);
   assert.ok(gapMarkdown.includes('- Self-reported: 10 / 350 — 🟢 Low self-reported risk'), gapMarkdown);
   assert.doesNotMatch(gapMarkdown, /Self-reported: 10 \/ 350 — 🟢 Low observed risk/);
 
