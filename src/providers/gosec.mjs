@@ -20,17 +20,19 @@
  * literal to a secret-named field (`clientSecret = "…"`), otherwise advisory.
  * gitleaks/trivy remain the real secret hunters (TD-016 corroboration).
  *
- * Stage 1D (D01-D03): G402 (`TLS InsecureSkipVerify set true`) is the first
- * gosec rule whose observation can become an evidence-supported DEFECT:
- * gosec 2.30.0 reports the flag for a literal `true` AND for non-literal
- * values, but stays silent on a literal `false` (Stage 1D empirical probe,
- * archived with the delivery). Only the literal `true` establishes the
- * configuration property — `applyTlsVerificationContext` (assessment.mjs)
- * confirms the defect proposition from the application source itself.
- * G402 findings are therefore NOT advisory hygiene: they score (severity
- * high) and carry a Go-authored remediation. Non-literal G402 observations
- * (variable values) remain scored but keep their conservative
- * transitional/investigate assessment — the property is unestablished.
+ * Stage 1D final bounded withdrawal (W01/W02): G402
+ * (`TLS InsecureSkipVerify`) observations remain UNRESOLVED — the G402
+ * production defect-confirmation mechanism was WITHDRAWN (Outcome
+ * C-withholding; the analyzer does not resolve the identity of the
+ * predeclared `true` identifier — evidence archived at
+ * `stage1-evidence/production-defect-evidence-contract.zip`). What remains
+ * is the accepted provider normalization: G402 findings are NOT advisory
+ * hygiene (they score at severity high as eligible unresolved-risk
+ * observations governed by Stage 1B), the normalized title/message never
+ * assert an unestablished Boolean value, and the conditional engineering
+ * guidance below is recorded — never rendered as an unconditional Fix
+ * instruction. The outstanding genuine production-path positive-confirmation
+ * obligation is S1D-POS-01 (Stage 3, mandatory before release acceptance).
  *
  * WP1-C5-B1 execution-integrity adoption (empirical contract, gosec 2.30.0,
  * captures gosec-01/02/03/04 + gosec-d01-*):
@@ -119,14 +121,17 @@ const GOSEC_FIX_SUMMARIES = Object.freeze({
 });
 
 /**
- * Stage 1D (D06) — the G402 remediation is authored for Go and grounded in
- * the observed application context: re-enable verification; private-CA
- * setups add the CA to the trust store instead of disabling verification;
- * the verification step is an observable negative test. Never generic
- * credential/Stripe/SQL/framework guidance.
+ * Stage 1D final bounded withdrawal (W02) — CONDITIONAL engineering guidance
+ * for G402, authored for Go. It establishes the condition first, recommends
+ * restoring verification only if the condition is established, covers the
+ * legitimate private-CA trust-store case, and ends in an observable negative
+ * verification. It never claims the configuration necessarily accepts every
+ * certificate and never authorizes an unconditional implementation change
+ * from the G402 observation alone (investigate-mode prompts carry the
+ * establish-first directive; this text is not rendered as a Fix instruction).
  */
 const GOSEC_G402_FIX_SUMMARY =
-  'Set InsecureSkipVerify to false (or remove the field) so TLS certificate verification stays enabled. If a private certificate authority is required, add its CA certificate to the client trust store instead of disabling verification. Verify: after the change, the client must reject a server presenting an untrusted certificate (TLS handshake failure).';
+  'Establish whether normal TLS server-certificate verification is disabled in this configuration. If it is: set InsecureSkipVerify to false (or remove the field) so verification stays enabled — if a private certificate authority is legitimately required, add its CA certificate to the client trust store instead of disabling verification. Verify: after the change, the client must reject a server presenting an untrusted certificate (TLS handshake failure).';
 
 /**
  * A quoted literal assigned to a secret-named field on the same line — the
@@ -639,10 +644,12 @@ function toFinding(item, repoRoot) {
   const upper = item.severityText.toUpperCase();
   const mappedSeverity = /** @type {Severity | undefined} */ (GOSEC_SEVERITY[upper]);
   const severity = mappedSeverity ?? 'low';
-  // Stage 1D: G402 carries a precise defect proposition established from the
-  // application source itself (assessment.mjs applyTlsVerificationContext) —
-  // it scores and is remediation-eligible; every other unmapped rule stays
-  // advisory hygiene.
+  // Stage 1D final bounded withdrawal (W01): G402 observations remain
+  // UNRESOLVED — no production confirmation producer exists. The accepted
+  // normalization stays: G402 is NOT advisory hygiene (scores as an
+  // eligible unresolved-risk observation, severity high) and carries the
+  // conditional engineering guidance below. Every other unmapped rule
+  // stays advisory hygiene.
   const g402 = ruleId === 'G402';
   // S1D-F03 (Stage 1D closure): the normalized G402 title/message never
   // assert an unestablished Boolean value — the analyzer's own wording

@@ -44,7 +44,7 @@ import { renderFixPrompts } from './fix-prompts.mjs';
 import { parseFixClaims, verifyFixClaims } from './claim-check.mjs';
 import { corroborateFindings, dedupeFindings, sortFindings } from './findings.mjs';
 import { assignFindingIdentities, assignObservationIdentities, verifyDistinctObservationIdentities } from './identity.mjs';
-import { assessFindings, applyDockerContext, applySourceContext, applyTlsVerificationContext, authorityOf } from './assessment.mjs';
+import { assessFindings, applyDockerContext, applySourceContext, authorityOf } from './assessment.mjs';
 import { computeScores, MAX_TOTAL_SCORE, summarizeDependencies } from './scoring.mjs';
 import { computeCalibration } from './calibration.mjs';
 import { computeReadiness, countCodeReadiness } from './readiness.mjs';
@@ -290,9 +290,6 @@ export async function run(configPath, options) {
   for (const finding of sorted) {
     applySourceContext(finding, options.repoRoot);
     applyDockerContext(finding, options.repoRoot);
-    // Stage 1D: genuine production-path defect confirmation — the G402
-    // literal-true configuration property (see assessment.mjs).
-    applyTlsVerificationContext(finding, options.repoRoot);
   }
 
   // A0 shared contract: every finding carries its assessment (disposition,

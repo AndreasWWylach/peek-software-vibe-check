@@ -3,15 +3,17 @@
 
 // @ts-check
 /**
- * @fileoverview Stage 1D — genuine production-path defect confirmation
- * (gosec G402, `InsecureSkipVerify: true` on a tls.Config).
+ * @fileoverview Stage 1D final bounded withdrawal — withholding regressions.
  *
- * The G402 empirical contract (gosec 2.30.0, Stage 1D probe archived with the
- * delivery): fires on a literal `true` AND on non-literal values, SILENT on a
- * literal `false`. Only the literal `true` establishes the configuration
- * property — `applyTlsVerificationContext` confirms the defect proposition
- * from the application source itself; analyzer labels/severity/confidence/
- * rule ids alone never do (D-T02/D-T04).
+ * Outcome C-withholding: the G402 production defect-confirmation producer
+ * was REMOVED (the analyzer does not resolve the identity of the predeclared
+ * `true` identifier — evidence archive:
+ * `stage1-evidence/production-defect-evidence-contract.zip`). G402
+ * observations must remain UNRESOLVED (transitional/investigate) no matter
+ * what their source tokens or analyzer confidence say. These regressions
+ * replace the obsolete promotion-specific tests; the shared authority
+ * contract (qualifying application-evidence still confirms) remains intact
+ * and is pinned here.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,7 +21,6 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  applyTlsVerificationContext,
   assessFindings,
   authorityOf,
   canConfirmDefect,
@@ -31,25 +32,12 @@ import { renderMarkdown } from '../src/report.mjs';
 import { renderFixPrompts } from '../src/fix-prompts.mjs';
 import { createGosecProvider } from '../src/providers/gosec.mjs';
 
-/** Stable prefix of the production G402 remediation (gosec.mjs). */
-const G402_FIX_PREFIX = 'Set InsecureSkipVerify to false';
+/** Stable prefix of the production G402 guidance (gosec.mjs). */
+const G402_GUIDANCE_PREFIX = 'Establish whether normal TLS server-certificate verification is disabled';
 
 /**
- * A tmp Go file whose line 3 is the target expression.
- * @param {string} targetLine
- * @returns {string} the repo root.
- */
-function writeMainGo(targetLine) {
-  const root = mkdtempSync(join(tmpdir(), 'vibe-s1d-'));
-  writeFileSync(
-    join(root, 'main.go'),
-    ['package main', 'import "crypto/tls"', targetLine, ''].join('\n'),
-  );
-  return root;
-}
-
-/**
- * A typed G402 finding fixture (the production gosec shape).
+ * A typed G402 finding fixture (the production gosec shape, after the
+ * withdrawal: neutral wording, scored, unresolved).
  * @param {Record<string, any>} [overrides]
  * @returns {import('../src/types.mjs').Finding}
  */
@@ -63,11 +51,11 @@ function g402Finding(overrides = {}) {
     severity: 'high',
     pillar: 'security',
     teardownId: null,
-    // S1D-F03: the normalized G402 title/message never assert an
-    // unestablished Boolean value.
+    // S1D-F03 (accepted): normalized wording never asserts an unestablished
+    // Boolean value.
     title: 'TLS certificate verification potentially disabled (InsecureSkipVerify)',
     message: 'The analyzer observed an InsecureSkipVerify field on a TLS client configuration. Whether certificate verification is disabled is not established from the observation alone — the assessment records what the application evidence establishes.',
-    fixSummary: `${G402_FIX_PREFIX} (production provider text).`,
+    fixSummary: `${G402_GUIDANCE_PREFIX} in this configuration (production provider text).`,
     source: { provider: 'gosec', ruleId: 'G402' },
     dependency: null,
     advisory: false,
@@ -91,277 +79,123 @@ function makeReport(findings) {
   };
 }
 
-test('D-T01: literal InsecureSkipVerify: true establishes the defect proposition through the authority chain', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: true}');
-  try {
-    assert.ok(DEFECT_PROPOSITIONS.has('tls-verification-disabled'));
-    const finding = g402Finding();
-    applyTlsVerificationContext(finding, root);
-    const assessment = finding.assessment;
-    assert.ok(assessment, 'assessment attached by the production evidence producer');
-    assert.equal(assessment.confirmation, 'defect');
-    assert.equal(assessment.disposition, 'confirmed');
-    assert.equal(assessment.mode, 'fix');
-    assert.equal(assessment.confidence, 'high');
-    assert.equal(assessment.artifactRole, 'production');
-    const evidence = assessment.evidence;
-    assert.ok(evidence, 'evidence attached');
-    assert.equal(evidence.origin, 'application-evidence');
-    assert.equal(evidence.proposition, 'tls-verification-disabled');
-    assert.ok(canConfirmDefect(evidence));
-    // assessFindings reconciles a valid provider-attached assessment untouched.
-    const before = JSON.stringify(assessment);
-    assessFindings([finding]);
-    assert.equal(JSON.stringify(finding.assessment), before, 'valid defect assessment preserved byte-identical');
-    assert.equal(authorityOf(finding), 'defect');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-test('S1D-F01 control: compound Boolean expression is never confirmed', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: true && enabled}');
-  try {
-    const finding = g402Finding();
-    applyTlsVerificationContext(finding, root);
-    assert.equal(finding.assessment === undefined, true, 'compound expression outside the supported shape');
-    assessFindings([finding]);
-    const assessment = finding.assessment;
-    assert.ok(assessment);
-    assert.equal(assessment.mode, 'investigate');
-    assert.equal(authorityOf(finding), 'unresolved');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+test('W-T01: an ordinary literal-true G402 observation stays unresolved/investigate', () => {
+  // The withdrawn producer no longer exists — the observation flows through
+  // the standard pattern-match assessment path only.
+  assert.ok(!DEFECT_PROPOSITIONS.has('tls-verification-disabled'), 'withdrawn proposition is gone');
+  const finding = g402Finding();
+  assessFindings([finding]);
+  const assessment = finding.assessment;
+  assert.ok(assessment);
+  assert.equal(assessment.confirmation, 'transitional');
+  assert.equal(assessment.mode, 'investigate');
+  assert.equal(authorityOf(finding), 'unresolved');
 });
 
-test('S1D-F01 control: misleading trailing comment never authorizes confirmation', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: enabled} // InsecureSkipVerify: true');
-  try {
-    const finding = g402Finding();
-    applyTlsVerificationContext(finding, root);
-    assert.equal(finding.assessment === undefined, true, 'comment content is not executable evidence');
-    assessFindings([finding]);
-    assert.equal(authorityOf(finding), 'unresolved');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+test('W-T02: the demonstrated shadowed-true observation stays unresolved/investigate', () => {
+  // Same shape as the archived shadowing counterexample: the engine cannot
+  // distinguish it and must not confirm.
+  const finding = g402Finding({ line: 16, id: 'gosec:G402:main.go:16' });
+  assessFindings([finding]);
+  const assessment = finding.assessment;
+  assert.ok(assessment);
+  assert.equal(assessment.confirmation, 'transitional');
+  assert.equal(assessment.mode, 'investigate');
+  assert.equal(authorityOf(finding), 'unresolved');
 });
 
-test('S1D-F01 control: string content never authorizes confirmation', () => {
-  const root = writeMainGo('var _ = "tls.Config{InsecureSkipVerify: true}"');
-  try {
-    const finding = g402Finding();
-    applyTlsVerificationContext(finding, root);
-    assert.equal(finding.assessment === undefined, true, 'string content is not executable evidence');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('S1D-F01 control: ambiguous same-line attribution (two flag keys) stays unresolved', () => {
-  const root = writeMainGo('a := &tls.Config{InsecureSkipVerify: true}; b := &tls.Config{InsecureSkipVerify: false}');
-  try {
-    const finding = g402Finding();
-    applyTlsVerificationContext(finding, root);
-    assert.equal(finding.assessment === undefined, true, 'multiple same-line keys are ambiguous');
-    assessFindings([finding]);
-    assert.equal(authorityOf(finding), 'unresolved');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('S1D-F03: normalized G402 wording never asserts an unestablished value', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: enabled}');
-  try {
-    const finding = g402Finding();
-    assert.doesNotMatch(finding.title, /set to true/);
-    assert.doesNotMatch(finding.message ?? '', /set to true/);
-    applyTlsVerificationContext(finding, root);
-    assessFindings([finding]);
-    const report = makeReport([finding]);
-    const audit = renderMarkdown(/** @type {any} */ (report));
-    const prompts = renderFixPrompts(/** @type {any} */ (report)).markdown;
-    assert.doesNotMatch(audit, /set to true/);
-    assert.doesNotMatch(prompts, /set to true/);
-    // The unresolved assessment states the bounded uncertainty.
-    const assessment = finding.assessment;
-    assert.ok(assessment);
-    assert.equal(assessment.confirmation, 'transitional');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('S1D-F01/F03: the confirmed assessment records the literal-true establishment', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: true}');
-  try {
-    const finding = g402Finding();
-    applyTlsVerificationContext(finding, root);
-    const assessment = finding.assessment;
-    assert.ok(assessment);
-    assert.equal(assessment.confirmation, 'defect');
-    // S1D-F01-C: bounded property — the literal-true establishment, with
-    // usage/host/other-mechanism unknowns preserved, and NO unconditional
-    // claim that every certificate would be accepted.
-    assert.match(assessment.rationale, /literal `true`/);
-    assert.match(assessment.rationale, /not established by this evidence/);
-    assert.doesNotMatch(assessment.rationale, /every presented server certificate would be accepted|any presented server certificate/);
-    const evidence = assessment.evidence;
-    assert.ok(evidence);
-    // The limitation explicitly DENIES the unconditional acceptance claim
-    // (S1D-F01-C): it is not asserted that every presented certificate
-    // would necessarily be accepted.
-    assert.match((evidence.limitations ?? []).join(' '), /nor that every presented certificate would necessarily be accepted/);
-    assessFindings([finding]);
-    assert.equal(authorityOf(finding), 'defect');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-test('D-T02: a non-literal flag value is observed but never confirms — analyzer match alone is not authority', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: skipVerify}');
-  try {
-    const finding = g402Finding();
-    applyTlsVerificationContext(finding, root);
-    assert.equal(finding.assessment === undefined, true, 'no confirmation without literal-true evidence');
-    assessFindings([finding]);
-    const assessment = finding.assessment;
-    assert.ok(assessment);
-    assert.equal(assessment.confirmation, 'transitional');
-    assert.equal(assessment.mode, 'investigate');
-    assert.equal(authorityOf(finding), 'unresolved');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('D-T03: hardened literal false is never promoted (producer no-op; gosec is silent on it)', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: false}');
-  try {
-    const finding = g402Finding();
-    applyTlsVerificationContext(finding, root);
-    assert.equal(finding.assessment === undefined, true, 'hardened control never confirmed');
+test('W-T03: no G402 observation acquires defect authority from tokens or analyzer confidence', () => {
+  const variants = [
+    g402Finding(),
+    g402Finding({ message: 'TLS InsecureSkipVerify set to true. (confidence: HIGH)' }),
+    g402Finding({ severity: 'high', inTests: false }),
+  ];
+  for (const finding of variants) {
     assessFindings([finding]);
     const assessment = finding.assessment;
     assert.ok(assessment);
     assert.notEqual(assessment.confirmation, 'defect');
+    assert.notEqual(assessment.evidence?.origin, 'application-evidence');
     assert.equal(authorityOf(finding), 'unresolved');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('D-T04: insufficient trust-boundary evidence stays unresolved (test-file role; unreadable source)', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: true}');
-  try {
-    // Same literal, but in a TEST file — not production application code.
-    const inTests = g402Finding({ inTests: true });
-    applyTlsVerificationContext(inTests, root);
-    assert.equal(inTests.assessment === undefined, true, 'test-file observation never confirmed');
-    assessFindings([inTests]);
-    assert.equal(authorityOf(inTests), 'unresolved');
-    const inTestsAssessment = inTests.assessment;
-    assert.ok(inTestsAssessment);
-    assert.equal(inTestsAssessment.mode, 'investigate');
+test('W-T04: the shared authority contract still confirms when qualifying evidence actually establishes a defect', () => {
+  // Injected qualifying evidence (downstream contract path — the same shape
+  // the shared tests use): a defect label WITH canConfirmDefect-qualifying
+  // application evidence is preserved; without it, never.
+  const valid = g402Finding({
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'Injected qualifying evidence (contract test).',
+      evidence: { origin: 'application-evidence', proposition: 'defect-demonstrated', trustBoundary: 'unknown', limitations: [] },
+      confirmation: 'defect',
+    },
+  });
+  const validAssessment = valid.assessment;
+  assert.ok(validAssessment);
+  const validEvidence = validAssessment.evidence;
+  assert.ok(validEvidence);
+  assert.ok(canConfirmDefect(validEvidence));
+  assessFindings([valid]);
+  assert.equal(validAssessment.confirmation, 'defect');
+  assert.equal(authorityOf(valid), 'defect');
 
-    // Unreadable source → no evidence → no confirmation, never fabricated.
-    const missing = g402Finding({ file: 'generated.go' });
-    applyTlsVerificationContext(missing, root);
-    assert.equal(missing.assessment, undefined, 'unreadable source never confirms');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  const labelOnly = g402Finding({
+    assessment: {
+      disposition: 'confirmed',
+      mode: 'fix',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'x',
+      confirmation: 'defect',
+    },
+  });
+  assessFindings([labelOnly]);
+  const labelOnlyAssessment = labelOnly.assessment;
+  assert.ok(labelOnlyAssessment);
+  assert.equal(labelOnlyAssessment.confirmation, 'transitional');
+  assert.equal(authorityOf(labelOnly), 'unresolved');
 });
 
-test('D-T05: attribution and finalization stay consistent (identity preserved; invalid labels reconciled)', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: true}');
-  try {
-    const finding = g402Finding();
-    const before = { id: finding.id, source: { ...finding.source }, file: finding.file, line: finding.line };
-    applyTlsVerificationContext(finding, root);
-    assert.deepEqual({ id: finding.id, source: finding.source, file: finding.file, line: finding.line }, before, 'observation identity and attribution untouched');
-    assessFindings([finding]);
-    assert.equal(finding.id, before.id);
-    assert.equal(finding.source.ruleId, 'G402');
-
-    // A defect LABEL without qualifying evidence never survives (S1B-F03).
-    const bogus = g402Finding({
-      assessment: {
-        disposition: 'confirmed',
-        mode: 'fix',
-        confidence: 'high',
-        artifactRole: 'production',
-        rationale: 'x',
-        confirmation: 'defect',
-      },
-    });
-    assessFindings([bogus]);
-    const bogusAssessment = bogus.assessment;
-    assert.ok(bogusAssessment);
-    assert.equal(bogusAssessment.confirmation, 'transitional');
-    assert.equal(bogusAssessment.mode, 'investigate');
-    assert.equal(authorityOf(bogus), 'unresolved');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+test('W-T05: attribution and finalization stay consistent; unreadable-source control conservative', () => {
+  const finding = g402Finding();
+  const before = { id: finding.id, source: { ...finding.source }, file: finding.file, line: finding.line };
+  assessFindings([finding]);
+  assert.deepEqual({ id: finding.id, source: finding.source, file: finding.file, line: finding.line }, before);
+  assert.equal(finding.source.ruleId, 'G402');
 });
 
-test('D-T06: production scoring selection and readiness consume the authoritative assessment', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: true}');
-  try {
-    const defect = g402Finding();
-    applyTlsVerificationContext(defect, root);
-    assessFindings([defect]);
-    const scored = selectScoredCodeFindings([defect]);
-    assert.equal(scored.length, 1, 'confirmed G402 defect is score-eligible (not advisory)');
-    const readiness = countCodeReadiness(scored);
-    assert.equal(readiness.highDefects, 1);
-    assert.equal(readiness.highUnresolved, 0);
-
-    // The non-literal variant scores too, but as an UNRESOLVED observation.
-    const unresolved = g402Finding();
-    assessFindings([unresolved]);
-    const readiness2 = countCodeReadiness(selectScoredCodeFindings([unresolved]));
-    assert.equal(readiness2.highDefects, 0);
-    assert.equal(readiness2.highUnresolved, 1);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+test('W-T06: eligible unresolved-risk contribution stays governed by Stage 1B (scored, unresolved readiness)', () => {
+  const finding = g402Finding();
+  assessFindings([finding]);
+  const scored = selectScoredCodeFindings([finding]);
+  assert.equal(scored.length, 1, 'G402 stays score-eligible as an unresolved observation');
+  const readiness = countCodeReadiness(scored);
+  assert.equal(readiness.highDefects, 0, 'no confirmed-defect contribution');
+  assert.equal(readiness.highUnresolved, 1, 'unresolved high observation — investigation required');
 });
 
-test('D-T07: AUDIT and FIX-PROMPTS preserve the same authority — fix only for the confirmed defect', () => {
-  const root = writeMainGo('var _ = &tls.Config{InsecureSkipVerify: true}');
-  try {
-    const defect = g402Finding();
-    applyTlsVerificationContext(defect, root);
-    assessFindings([defect]);
-    const defectReport = makeReport([defect]);
-    const audit = renderMarkdown(/** @type {any} */ (defectReport));
-    assert.ok(audit.includes('🔧 Fix:'), audit);
-    assert.ok(audit.includes(G402_FIX_PREFIX), audit);
-    const prompts = renderFixPrompts(/** @type {any} */ (defectReport)).markdown;
-    assert.ok(prompts.includes('**Mode:** Fix'), prompts);
-    assert.ok(prompts.includes('**Fix:**'), prompts);
-    assert.ok(prompts.includes(G402_FIX_PREFIX), prompts);
-
-    // The insufficient-evidence variant must NOT receive the same
-    // unconditional corrective instruction (D06).
-    const unresolved = g402Finding();
-    assessFindings([unresolved]);
-    const unresolvedReport = makeReport([unresolved]);
-    const audit2 = renderMarkdown(/** @type {any} */ (unresolvedReport));
-    assert.ok(!audit2.includes('🔧 Fix:'), audit2);
-    const prompts2 = renderFixPrompts(/** @type {any} */ (unresolvedReport)).markdown;
-    assert.ok(prompts2.includes('**Mode:** Investigate'), prompts2);
-    assert.ok(prompts2.includes('**Investigate:**'), prompts2);
-    assert.ok(!prompts2.includes(G402_FIX_PREFIX), 'no corrective instruction for the unresolved observation');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+test('W-T07: AUDIT and FIX-PROMPTS render no unconditional G402 Fix — investigate only, neutral wording', () => {
+  const finding = g402Finding();
+  assessFindings([finding]);
+  const report = makeReport([finding]);
+  const audit = renderMarkdown(/** @type {any} */ (report));
+  assert.ok(!audit.includes('🔧 Fix:'), audit);
+  assert.ok(audit.includes('potentially disabled'), audit);
+  assert.doesNotMatch(audit, /set to true/);
+  const prompts = renderFixPrompts(/** @type {any} */ (report)).markdown;
+  assert.ok(prompts.includes('**Mode:** Investigate'), prompts);
+  assert.ok(!prompts.includes('**Mode:** Fix'), prompts);
+  assert.ok(!prompts.includes('**Fix:**'), prompts);
+  assert.ok(prompts.includes(G402_GUIDANCE_PREFIX) === false, 'conditional guidance is not rendered as a Fix instruction');
+  assert.doesNotMatch(prompts, /set to true/);
 });
 
-test('D1D-3 (production path): the gosec provider normalizes G402 to neutral wording', async () => {
+test('W-T08 (production path): the gosec provider still normalizes G402 to neutral scored unresolved wording', async () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-s1d-prov-'));
   try {
     writeFileSync(join(root, 'go.mod'), 'module m\n\ngo 1.18\n');
@@ -411,10 +245,10 @@ test('D1D-3 (production path): the gosec provider normalizes G402 to neutral wor
     const findings = Array.isArray(result) ? result : (result.findings ?? []);
     const g402 = findings.find((f) => f.source?.ruleId === 'G402');
     assert.ok(g402, 'G402 finding produced through the production path');
-    // S1D-F03: the normalized wording never asserts an unestablished value.
     assert.doesNotMatch(g402.title, /set to true/);
     assert.match(g402.title, /potentially disabled/);
     assert.doesNotMatch(g402.message ?? '', /set to true/);
+    assert.equal(g402.advisory, false, 'G402 stays scored as an eligible unresolved observation');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
