@@ -497,7 +497,9 @@ test('S1C coverageSummary: classification matrix over execution statuses', () =>
     { provider: 'e', state: 'missing prerequisite' },
     { provider: 'f', state: 'unsupported' },
   ]);
-  assert.equal(summary.notApplicableCount, 2);
+  // S1C-F01-A: not-applicable and excluded-by-scope are DISTINCT populations.
+  assert.equal(summary.notApplicableCount, 1);
+  assert.equal(summary.scopeExcludedCount, 1);
   assert.equal(summary.coverageUnestablished, false);
   assert.equal(summary.hasMaterialGap, true);
 });
@@ -543,7 +545,7 @@ test('S1C coverageSummary: no records at all → coverage unestablished (T-C06)'
   ]);
 });
 
-test('S1C T-C01: complete applicable analysis keeps the bounded favorable verdict', () => {
+test('S1C T-C01: complete applicable analysis keeps the bounded observed-risk verdict', () => {
   const report = s1cReport({
     findings: [s1cFinding()],
     providerExecution: [
@@ -553,11 +555,11 @@ test('S1C T-C01: complete applicable analysis keeps the bounded favorable verdic
   });
   const markdown = renderMarkdown(/** @type {any} */ (report));
   assert.doesNotMatch(markdown, /Coverage limitation/);
-  assert.doesNotMatch(markdown, /observed within the available analysis/);
-  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 Looks Solid'), markdown);
-  assert.ok(markdown.includes('Your code scores **5/350** — Looks Solid;'), markdown);
-  // Bounded favorable language — never a comprehensive-assurance claim.
-  assert.doesNotMatch(markdown, /comprehensive security|production safety|absence of defects/);
+  // S1C-F02: observed-risk terminology — never 'Looks Solid', never
+  // comprehensive-security language.
+  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 Low observed risk'), markdown);
+  assert.ok(markdown.includes('Your code scores **5/350** — Low observed risk;'), markdown);
+  assert.doesNotMatch(markdown, /Looks Solid|Needs Hardening|comprehensive security|production safety|absence of defects/);
 });
 
 test('S1C T-C02: failed + missing-prerequisite analysis qualifies the conclusions, score unchanged', () => {
@@ -574,8 +576,8 @@ test('S1C T-C02: failed + missing-prerequisite analysis qualifies the conclusion
     },
   });
   const markdown = renderMarkdown(/** @type {any} */ (report));
-  assert.ok(markdown.includes('- **Your code:** 0 / 350 — 🟢 Looks Solid (observed within the available analysis)'), markdown);
-  assert.ok(markdown.includes('Your code scores **0/350** — Looks Solid within the available analysis.'), markdown);
+  assert.ok(markdown.includes('- **Your code:** 0 / 350 — 🟢 Low observed risk within the available analysis'), markdown);
+  assert.ok(markdown.includes('Your code scores **0/350** — Low observed risk within the available analysis.'), markdown);
   assert.ok(
     markdown.includes('- ⚠️ **Coverage limitation:** relevant analysis was unavailable or incomplete (gosec failed; trivy missing prerequisite)'),
     markdown,
@@ -597,7 +599,7 @@ test('S1C T-C03: partial analysis with usable findings preserves findings and sc
   assert.ok(markdown.includes('**TD-008**'), markdown); // finding block still rendered
 });
 
-test('S1C T-C04: positive non-applicability is never a limitation or a failure', () => {
+test('S1C T-C04: positive non-applicability and scope exclusions alongside success are never limitations', () => {
   const report = s1cReport({
     providerExecution: [
       { provider: 'gosec', status: 'completed-without-findings', matches: 0 },
@@ -606,8 +608,8 @@ test('S1C T-C04: positive non-applicability is never a limitation or a failure',
     ],
   });
   const markdown = renderMarkdown(/** @type {any} */ (report));
-  assert.doesNotMatch(markdown, /Coverage limitation/);
-  assert.doesNotMatch(markdown, /observed within the available analysis/);
+  assert.doesNotMatch(markdown, /Coverage limitation|Coverage unestablished|No applicable analysis/);
+  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 Low observed risk'), markdown);
   assert.ok(markdown.includes('## Provider Execution'), markdown);
 });
 
@@ -626,11 +628,11 @@ test('S1C T-C06: missing execution evidence never reads as complete coverage', (
   const report = s1cReport();
   const markdown = renderMarkdown(/** @type {any} */ (report));
   assert.ok(
-    markdown.includes('- ⚠️ **Coverage limitation:** analysis coverage is unestablished — no provider execution records are available for this scan'),
+    markdown.includes('- ⚠️ **Coverage unestablished:** analysis coverage is unestablished — no provider execution records are available for this scan — the score does not establish observed risk.'),
     markdown,
   );
-  assert.ok(markdown.includes('(observed within the available analysis)'), markdown);
-  assert.ok(markdown.includes('Your code scores **5/350** — Looks Solid within the available analysis.'), markdown);
+  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 observed risk not established'), markdown);
+  assert.ok(markdown.includes('Your code scores **5/350** — observed risk not established.'), markdown);
   // No fabricated provider failure is named.
   assert.doesNotMatch(markdown, /gosec failed|trivy missing prerequisite/);
 });
@@ -651,6 +653,10 @@ test('S1C T-C08: Self-Report vs. Scan is qualified under a gap, silent without o
     gapMarkdown.includes('- ⚠️ **Coverage limitation:** relevant analysis was unavailable or incomplete (checkov failed) — the comparison reflects the available analysis only.'),
     gapMarkdown,
   );
+  // S1C-F02: scan = observed-risk label; self-report = claimed, distinguishable.
+  assert.ok(gapMarkdown.includes('- Scan: 20 / 350 — 🟢 Low observed risk within the available analysis'), gapMarkdown);
+  assert.ok(gapMarkdown.includes('- Self-reported: 10 / 350 — 🟢 Low self-reported risk'), gapMarkdown);
+  assert.doesNotMatch(gapMarkdown, /Self-reported: 10 \/ 350 — 🟢 Low observed risk/);
 
   const withoutGap = s1cReport({
     calibration,
@@ -658,6 +664,7 @@ test('S1C T-C08: Self-Report vs. Scan is qualified under a gap, silent without o
   });
   const cleanMarkdown = renderMarkdown(/** @type {any} */ (withoutGap));
   assert.doesNotMatch(cleanMarkdown, /Coverage limitation/);
+  assert.ok(cleanMarkdown.includes('- Scan: 20 / 350 — 🟢 Low observed risk'), cleanMarkdown);
 });
 
 test('S1C T-C09: unchanged accounting — dependency section and finding records intact under a gap', () => {
@@ -690,4 +697,124 @@ test('S1C T-C09: unchanged accounting — dependency section and finding records
   assert.ok(markdown.includes('(gosec failed)'), markdown); // gap visible exactly via the summary
   // The same gap is not repeated through Skipped Checks (skip record absent).
   assert.equal(markdown.match(/gosec failed/g)?.length ?? 0, 2, 'gap named once in Overall Risk + once in Verdict, never duplicated per record');
+});
+
+// ---------------------------------------------------------------------------
+// Stage 1C closure (S1C-F01) — coverage-state interpretation controls.
+// ---------------------------------------------------------------------------
+
+test('S1C-F01 control 2: exclusively scope-excluded records → coverage unestablished, never a failure', () => {
+  const summary = coverageSummary(
+    /** @type {any} */ ([
+      { provider: 'semgrep', status: 'excluded-by-scope' },
+      { provider: 'hadolint', status: 'excluded-by-scope' },
+    ]),
+    [],
+    [],
+  );
+  assert.equal(summary.scopeExcludedCount, 2);
+  assert.equal(summary.notApplicableCount, 0);
+  assert.deepEqual(summary.materialIncomplete, []);
+  assert.equal(summary.coverageUnestablished, true);
+  assert.equal(summary.unestablishedCause, 'scope-excluded');
+  assert.equal(summary.hasMaterialGap, true);
+  // Conditional-readiness mechanism preserved, with scope-aware wording.
+  assert.deepEqual(coverageConditions(summary), [
+    'No applicable analysis completed within the configured scan scope — verify the scan configuration covers the intended code before launch.',
+  ]);
+
+  const markdown = renderMarkdown(/** @type {any} */ (s1cReport({
+    providerExecution: [{ provider: 'semgrep', status: 'excluded-by-scope' }],
+  })));
+  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 observed risk not established'), markdown);
+  assert.ok(
+    markdown.includes('- ⚠️ **Coverage unestablished:** no applicable analysis completed within the configured scan scope — every record was scope-excluded — the score does not establish observed risk.'),
+    markdown,
+  );
+  assert.ok(markdown.includes('Your code scores **5/350** — observed risk not established.'), markdown);
+  // Scope exclusion is NEVER presented as a failure or a material gap.
+  assert.doesNotMatch(markdown, /Coverage limitation|\bfailed\b/);
+});
+
+test('S1C-F01 control 3: exclusively non-applicable records → positive distinction, no condition, no failure', () => {
+  const summary = coverageSummary(
+    /** @type {any} */ ([
+      { provider: 'eslint', status: 'not-applicable' },
+      { provider: 'phpstan', status: 'not-applicable' },
+    ]),
+    [],
+    [],
+  );
+  assert.equal(summary.notApplicableCount, 2);
+  assert.equal(summary.scopeExcludedCount, 0);
+  assert.equal(summary.coverageUnestablished, true);
+  assert.equal(summary.unestablishedCause, 'non-applicable');
+  // Positively established non-applicability NEVER invents a verification
+  // condition for a failed analysis.
+  assert.deepEqual(coverageConditions(summary), []);
+
+  const markdown = renderMarkdown(/** @type {any} */ (s1cReport({
+    providerExecution: [{ provider: 'eslint', status: 'not-applicable' }],
+  })));
+  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 observed risk not established'), markdown);
+  assert.ok(
+    markdown.includes('- ℹ️ **No applicable analysis:** no applicable analysis was established — all checks were positively non-applicable for this app/configuration — the score does not reflect any executed checks.'),
+    markdown,
+  );
+  assert.doesNotMatch(markdown, /⚠️|Coverage unestablished|Coverage limitation|\bfailed\b/);
+});
+
+test('S1C-F01 control 4: mixed scope-exclusion + non-applicability without success → no unsupported assurance', () => {
+  const summary = coverageSummary(
+    /** @type {any} */ ([
+      { provider: 'eslint', status: 'not-applicable' },
+      { provider: 'semgrep', status: 'excluded-by-scope' },
+    ]),
+    [],
+    [],
+  );
+  assert.equal(summary.coverageUnestablished, true);
+  assert.equal(summary.unestablishedCause, 'mixed');
+  assert.deepEqual(coverageConditions(summary), [
+    'No applicable analysis completed within the configured scan scope — verify the scan configuration covers the intended code before launch.',
+  ]);
+
+  const markdown = renderMarkdown(/** @type {any} */ (s1cReport({
+    providerExecution: [
+      { provider: 'eslint', status: 'not-applicable' },
+      { provider: 'semgrep', status: 'excluded-by-scope' },
+    ],
+  })));
+  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 observed risk not established'), markdown);
+  assert.ok(
+    markdown.includes('- ⚠️ **Coverage unestablished:** no applicable analysis completed within the configured scan scope — all records were non-applicable or scope-excluded — the score does not establish observed risk.'),
+    markdown,
+  );
+});
+
+test('S1C-F01 control 5: successful applicable analysis alongside scope exclusions and non-applicability → no gap', () => {
+  const summary = coverageSummary(
+    /** @type {any} */ ([
+      { provider: 'gosec', status: 'completed-without-findings' },
+      { provider: 'eslint', status: 'not-applicable' },
+      { provider: 'semgrep', status: 'excluded-by-scope' },
+    ]),
+    [],
+    [],
+  );
+  assert.equal(summary.hasMaterialGap, false);
+  assert.equal(summary.scopeExcludedCount, 1);
+  assert.equal(summary.notApplicableCount, 1);
+  assert.deepEqual(summary.successful, ['gosec']);
+
+  const markdown = renderMarkdown(/** @type {any} */ (s1cReport({
+    providerExecution: [
+      { provider: 'gosec', status: 'completed-without-findings', matches: 0 },
+      { provider: 'eslint', status: 'not-applicable', matches: 0 },
+      { provider: 'semgrep', status: 'excluded-by-scope', matches: 0 },
+    ],
+  })));
+  assert.ok(markdown.includes('- **Your code:** 5 / 350 — 🟢 Low observed risk'), markdown);
+  assert.ok(markdown.includes('Your code scores **5/350** — Low observed risk.'), markdown);
+  assert.doesNotMatch(markdown, /Coverage limitation|Coverage unestablished|No applicable analysis/);
 });

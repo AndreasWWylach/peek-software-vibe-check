@@ -16,11 +16,24 @@ import { authorityOf } from './assessment.mjs';
 /** Emoji per risk tier (for the Markdown report). */
 const TIER_EMOJI = /** @type {Record<Tier, string>} */ ({ green: '🟢', amber: '🟡', red: '🔴' });
 
-/** Human label per risk tier (for the Markdown report). */
+// Stage 1C closure (S1C-F02): scanner-generated conclusions use OBSERVED-risk
+// labels — the score reflects what the scan observed, never a claim of
+// comprehensive security or production safety. Unqualified "Looks Solid"
+// reassurance is deliberately absent.
+/** Observed-risk label per risk tier (scanner-generated conclusions). */
 const TIER_LABEL = /** @type {Record<Tier, string>} */ ({
-  green: 'Looks Solid',
-  amber: 'Needs Hardening',
-  red: 'High Risk',
+  green: 'Low observed risk',
+  amber: 'Elevated observed risk — needs hardening',
+  red: 'High observed risk',
+});
+
+// The user's SELF-assessment is claimed, not observed — the calibration
+// overlay keeps the two populations distinguishable (S1C-F02).
+/** Self-reported (claimed) risk label per tier — never scanner-observed evidence. */
+const SELF_TIER_LABEL = /** @type {Record<Tier, string>} */ ({
+  green: 'Low self-reported risk',
+  amber: 'Elevated self-reported risk',
+  red: 'High self-reported risk',
 });
 
 /** Emoji per pillar (for the section headings). */
@@ -62,13 +75,17 @@ export function fixPath(teardownIds) {
  * WP1 provider-execution evidence. No new coverage framework, no numerical
  * percentage, nothing persisted — the summary is derived per report render.
  *
- * Distinctions honored:
+ * Distinctions honored (Stage 1C closure S1C-F01):
  * - completed-with-findings / completed-without-findings = successful
  *   applicable analysis (genuine zero-match results are successes).
  * - partially-completed / failed / missing-prerequisite / unsupported =
  *   materially incomplete applicable analysis (a known coverage limitation).
- * - not-applicable / excluded-by-scope = POSITIVE non-applicability — never a
- *   limitation, never a failure.
+ * - not-applicable = POSITIVE non-applicability: the check was established not
+ *   to apply. Never a failure, never a limitation.
+ * - excluded-by-scope = a SEPARATE population (S1C-F01-A): analysis was NOT
+ *   performed within the configured scope. Never a failure, never a material
+ *   gap — but also never evidence that the corresponding risk is absent and
+ *   never evidence that applicable analysis occurred.
  * - skippedProviders are consulted ONLY for providers WITHOUT an execution
  *   record (the registry emits both for the same provider — double counting
  *   the same unavailable analysis is excluded).
@@ -76,16 +93,22 @@ export function fixPath(teardownIds) {
  *   NEVER contribute to `hasMaterialGap` — disabling analysis does not
  *   establish its subject risk as absent, but it is not unsuccessful
  *   execution either.
- * - No execution AND no skip records = coverage UNESTABLISHED (unknown, never
- *   silently assumed complete).
+ * - Coverage sufficiency (S1C-F01-B): record PRESENCE never establishes that
+ *   applicable analysis occurred. `coverageUnestablished` is true whenever NO
+ *   successful and NO materially-incomplete analysis exists — including when
+ *   the only records are non-applicable and/or scope-excluded. The cause is
+ *   classified so the presentation can distinguish a known failure from
+ *   missing evidence, positive non-applicability, and scope exclusion.
  * @param {import('./assessment.mjs').ProviderExecution[] | undefined} providerExecution
  * @param {import('./types.mjs').SkipRecord[]} skippedProviders
  * @param {import('./types.mjs').DisabledCheck[] | undefined} disabledChecks
  * @returns {{
  *   materialIncomplete: Array<{ provider: string; state: string }>;
  *   coverageUnestablished: boolean;
+ *   unestablishedCause: 'no-records' | 'scope-excluded' | 'non-applicable' | 'mixed';
  *   disabled: string[];
  *   notApplicableCount: number;
+ *   scopeExcludedCount: number;
  *   successful: string[];
  *   hasMaterialGap: boolean;
  * }}
@@ -99,6 +122,7 @@ export function coverageSummary(providerExecution, skippedProviders, disabledChe
   /** @type {string[]} */
   const successful = [];
   let notApplicableCount = 0;
+  let scopeExcludedCount = 0;
 
   for (const run of executions) {
     switch (run.status) {
@@ -119,8 +143,12 @@ export function coverageSummary(providerExecution, skippedProviders, disabledChe
         materialIncomplete.push({ provider: run.provider, state: 'unsupported' });
         break;
       case 'not-applicable':
-      case 'excluded-by-scope':
         notApplicableCount += 1;
+        break;
+      case 'excluded-by-scope':
+        // S1C-F01-A: scope exclusion is neither non-applicability nor a
+        // failure — its own population, never a material gap.
+        scopeExcludedCount += 1;
         break;
     }
   }
@@ -146,12 +174,30 @@ export function coverageSummary(providerExecution, skippedProviders, disabledChe
     }
   }
 
-  const coverageUnestablished = executions.length === 0 && skippedProviders.length === 0;
+  // S1C-F01-B: record presence alone never establishes that applicable
+  // analysis occurred — coverage is unestablished whenever nothing actually
+  // completed or materially failed.
+  const coverageUnestablished = successful.length === 0 && materialIncomplete.length === 0;
+  /** @type {'no-records' | 'scope-excluded' | 'non-applicable' | 'mixed'} */
+  let unestablishedCause;
+  if (!coverageUnestablished) {
+    unestablishedCause = 'no-records'; // unused; only meaningful when unestablished
+  } else if (executions.length === 0 && skippedProviders.length === 0) {
+    unestablishedCause = 'no-records';
+  } else if (notApplicableCount === 0 && scopeExcludedCount > 0) {
+    unestablishedCause = 'scope-excluded';
+  } else if (notApplicableCount > 0 && scopeExcludedCount === 0) {
+    unestablishedCause = 'non-applicable';
+  } else {
+    unestablishedCause = 'mixed';
+  }
   return {
     materialIncomplete,
     coverageUnestablished,
+    unestablishedCause,
     disabled: (disabledChecks ?? []).map((check) => check.id),
     notApplicableCount,
+    scopeExcludedCount,
     successful,
     hasMaterialGap: materialIncomplete.length > 0 || coverageUnestablished,
   };
@@ -161,7 +207,11 @@ export function coverageSummary(providerExecution, skippedProviders, disabledChe
  * Stage 1C (C03) — readiness conditions derived from the coverage summary.
  * Material unavailable/incomplete applicable analysis becomes an outstanding
  * VERIFICATION condition — never a confirmed defect and never an automatic
- * no-go. Positive non-applicability and disabled checks produce no conditions.
+ * no-go. Positive non-applicability produces NO condition (S1C-F01-B: all
+ * checks positively established as non-applicable is communicated as a
+ * distinction, never as an invented failed-analysis condition). Unestablished
+ * coverage with no records or scope exclusions keeps the conditional-readiness
+ * mechanism. Disabled checks produce no conditions.
  * @param {ReturnType<typeof coverageSummary>} summary
  * @returns {string[]}
  */
@@ -171,26 +221,55 @@ export function coverageConditions(summary) {
   for (const entry of summary.materialIncomplete) {
     conditions.push(`${entry.provider} ${entry.state} — verify this analysis separately before launch.`);
   }
-  if (summary.coverageUnestablished) {
-    conditions.push('Analysis coverage is unestablished — verify that the intended checks actually ran before launch.');
+  if (summary.coverageUnestablished && summary.unestablishedCause !== 'non-applicable') {
+    conditions.push(
+      summary.unestablishedCause === 'no-records'
+        ? 'Analysis coverage is unestablished — verify that the intended checks actually ran before launch.'
+        : 'No applicable analysis completed within the configured scan scope — verify the scan configuration covers the intended code before launch.',
+    );
   }
   return conditions;
 }
 
 /**
- * One bounded sentence describing the material coverage gap (or the
- * unestablished coverage state) for the conclusion sections — concise, never
- * reproducing the full provider limitation list (that stays in the detailed
- * Provider Execution / Provider Limitations sections).
+ * One bounded sentence describing the material coverage gap, the unestablished
+ * coverage state, or the positive non-applicability distinction — concise,
+ * never reproducing the full provider limitation list (that stays in the
+ * detailed Provider Execution / Provider Limitations sections).
  * @param {ReturnType<typeof coverageSummary>} summary
  * @returns {string}
  */
 function coverageLimitationText(summary) {
-  if (summary.coverageUnestablished) {
-    return 'analysis coverage is unestablished — no provider execution records are available for this scan';
+  if (summary.materialIncomplete.length > 0) {
+    const parts = summary.materialIncomplete.map((entry) => `${entry.provider} ${entry.state}`).join('; ');
+    return `relevant analysis was unavailable or incomplete (${parts})`;
   }
-  const parts = summary.materialIncomplete.map((entry) => `${entry.provider} ${entry.state}`).join('; ');
-  return `relevant analysis was unavailable or incomplete (${parts})`;
+  switch (summary.unestablishedCause) {
+    case 'scope-excluded':
+      return 'no applicable analysis completed within the configured scan scope — every record was scope-excluded';
+    case 'non-applicable':
+      return 'no applicable analysis was established — all checks were positively non-applicable for this app/configuration';
+    case 'mixed':
+      return 'no applicable analysis completed within the configured scan scope — all records were non-applicable or scope-excluded';
+    default:
+      return 'analysis coverage is unestablished — no provider execution records are available for this scan';
+  }
+}
+
+/**
+ * The bounded tier presentation for scanner-generated conclusions (S1C-F02):
+ * observed-risk labels only; under a material gap the conclusion is scoped to
+ * the available analysis; under unestablished coverage no observed-risk claim
+ * is made at all.
+ * @param {import('./types.mjs').Tier} tier
+ * @param {ReturnType<typeof coverageSummary>} coverage
+ * @returns {string}
+ */
+function observedTierLabel(tier, coverage) {
+  if (coverage.coverageUnestablished) return 'observed risk not established';
+  return coverage.materialIncomplete.length > 0
+    ? `${TIER_LABEL[tier]} within the available analysis`
+    : TIER_LABEL[tier];
 }
 
 /**
@@ -236,8 +315,7 @@ export function renderMarkdown(report) {
   }
   lines.push('## Overall Risk');
   lines.push(
-    `- **Your code:** ${riskScore.total} / ${riskScore.max} — ${TIER_EMOJI[riskScore.tier]} ${TIER_LABEL[riskScore.tier]}` +
-      (coverage.hasMaterialGap ? ' (observed within the available analysis)' : ''),
+    `- **Your code:** ${riskScore.total} / ${riskScore.max} — ${TIER_EMOJI[riskScore.tier]} ${observedTierLabel(riskScore.tier, coverage)}`,
   );
   // S1B-F08: the numerical risk score reflects assessed architectural risk
   // and can include unresolved observations — it is not a measurement of
@@ -246,8 +324,14 @@ export function renderMarkdown(report) {
   // Stage 1C (C02): a material coverage limitation or unestablished coverage
   // is communicated NEXT TO the conclusion — never only in the detailed
   // provider table. The numerical score and tier stay exactly as computed.
-  if (coverage.hasMaterialGap) {
+  if (coverage.materialIncomplete.length > 0) {
     lines.push(`- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — the score reflects the available analysis only, not a comprehensive assessment.`);
+  } else if (coverage.coverageUnestablished) {
+    if (coverage.unestablishedCause === 'non-applicable') {
+      lines.push(`- ℹ️ **No applicable analysis:** ${coverageLimitationText(coverage)} — the score does not reflect any executed checks.`);
+    } else {
+      lines.push(`- ⚠️ **Coverage unestablished:** ${coverageLimitationText(coverage)} — the score does not establish observed risk.`);
+    }
   }
   if (dependencies && dependencies.total > 0) {
     // REG-002: affected components, canonical vulnerabilities and advisory
@@ -543,9 +627,10 @@ function renderClaimCrossCheck(crossCheck) {
 /**
  * The one-glance, plain-language verdict at the top of the report: the code
  * score in words, the single most common code issue, and the worst dependency.
- * Stage 1C (C02): when analysis is materially incomplete or its coverage is
- * unestablished, the verdict is explicitly bounded to the available analysis
- * — no unqualified reassuring language — and names the affected providers.
+ * Stage 1C (C02) + closure (S1C-F02): observed-risk terminology only. Under a
+ * material gap the verdict is explicitly bounded to the available analysis;
+ * under unestablished coverage NO observed-risk claim is made. The affected
+ * providers/states are named next to the conclusion.
  * @param {{ total: number; max: number; tier: import('./types.mjs').Tier }} riskScore
  * @param {Finding[]} codeFindings
  * @param {import('./types.mjs').DependencySummary | undefined} dependencies
@@ -558,13 +643,18 @@ function renderVerdict(riskScore, codeFindings, dependencies, dependencyFindings
   const lines = ['## Verdict'];
 
   const top = topCodeIssue(codeFindings);
-  const scope = coverage.hasMaterialGap ? ' within the available analysis' : '';
   lines.push(
-    `Your code scores **${riskScore.total}/${riskScore.max}** — ${TIER_LABEL[riskScore.tier]}${scope}` +
+    `Your code scores **${riskScore.total}/${riskScore.max}** — ${observedTierLabel(riskScore.tier, coverage)}` +
       (top ? `; the top issue is **${top.title}** (${top.count} ${top.severity}).` : '.'),
   );
-  if (coverage.hasMaterialGap) {
+  if (coverage.materialIncomplete.length > 0) {
     lines.push(`- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — this is NOT a comprehensive assessment.`);
+  } else if (coverage.coverageUnestablished) {
+    if (coverage.unestablishedCause === 'non-applicable') {
+      lines.push(`- ℹ️ **No applicable analysis:** ${coverageLimitationText(coverage)} — the score does not reflect any executed checks.`);
+    } else {
+      lines.push(`- ⚠️ **Coverage unestablished:** ${coverageLimitationText(coverage)} — this is NOT an observed-risk conclusion.`);
+    }
   }
 
   if (dependencies && dependencies.total > 0) {
@@ -764,9 +854,10 @@ function formatDependency(finding) {
 
 /**
  * Render the self-report vs. scan calibration overlay (docs §3 level 2).
- * Stage 1C (C02): the tier comparison is qualified when analysis coverage is
- * materially incomplete or unestablished — the comparison reflects the
- * available analysis only.
+ * Stage 1C (C02) + closure (S1C-F02): the scan tier uses OBSERVED-risk
+ * labels; the self-reported tier stays explicitly claimed (never scanner-
+ * observed evidence). The comparison is qualified when analysis coverage is
+ * materially incomplete or unestablished.
  * @param {Calibration} calibration
  * @param {ReturnType<typeof coverageSummary>} coverage
  * @returns {string[]}
@@ -778,10 +869,16 @@ function renderCalibration(calibration, coverage) {
   const scanTier = getRiskTier(Math.round((calibration.scan / MAX_TOTAL_SCORE) * 100));
 
   lines.push('## Self-Report vs. Scan');
-  lines.push(`- Self-reported: ${calibration.selfReport} / ${MAX_TOTAL_SCORE} — ${TIER_EMOJI[selfTier]} ${TIER_LABEL[selfTier]}`);
-  lines.push(`- Scan: ${calibration.scan} / ${MAX_TOTAL_SCORE} — ${TIER_EMOJI[scanTier]} ${TIER_LABEL[scanTier]}`);
-  if (coverage.hasMaterialGap) {
+  lines.push(`- Self-reported: ${calibration.selfReport} / ${MAX_TOTAL_SCORE} — ${TIER_EMOJI[selfTier]} ${SELF_TIER_LABEL[selfTier]}`);
+  lines.push(`- Scan: ${calibration.scan} / ${MAX_TOTAL_SCORE} — ${TIER_EMOJI[scanTier]} ${observedTierLabel(scanTier, coverage)}`);
+  if (coverage.materialIncomplete.length > 0) {
     lines.push(`- ⚠️ **Coverage limitation:** ${coverageLimitationText(coverage)} — the comparison reflects the available analysis only.`);
+  } else if (coverage.coverageUnestablished) {
+    if (coverage.unestablishedCause === 'non-applicable') {
+      lines.push(`- ℹ️ **No applicable analysis:** ${coverageLimitationText(coverage)} — the comparison does not reflect any executed checks.`);
+    } else {
+      lines.push(`- ⚠️ **Coverage unestablished:** ${coverageLimitationText(coverage)} — the comparison does not establish observed risk.`);
+    }
   }
   lines.push('');
   lines.push('| Pillar | Self-report | Scan |');
