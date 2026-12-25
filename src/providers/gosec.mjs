@@ -175,6 +175,7 @@ const VERSION_RE = /^Version: (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/m;
  * @property {number} severityUnsupported — retained issues whose severity is outside the accepted map (authority-restricted).
  * @property {number} truncated — titles bounded (RC-5).
  * @property {number} messagesBounded — advisory messages actually truncated (RC-5).
+ * @property {number} span — retained span-coordinate observations attributed to their span start line (Stage 2B B02; an attribute of admitted observations, never a separate exclusion population).
  * @property {GosecAdmittedItem[]} retained
  * @property {number | null} analyzedFiles — validated `Stats.files`, else null.
  * @property {boolean} partitionReconciled
@@ -204,6 +205,7 @@ export function analyzeGosecOutput(stdout, repoRoot) {
     severityUnsupported: 0,
     truncated: 0,
     messagesBounded: 0,
+    span: 0,
     retained: [],
     analyzedFiles: null,
     partitionReconciled: false,
@@ -300,12 +302,16 @@ export function analyzeGosecOutput(stdout, repoRoot) {
         ? issue.confidence
         : '?';
     const lineRaw = issue.line;
-    // Empirical contract (gosec 2.30.0): `line`/`column` are STRING digits
-    // in the observed JSON. Both the observed string-digit shape and the
-    // defensive safe-integer shape are admitted; anything else is malformed.
-    const lineNum = coordinateValue(lineRaw);
+    // Empirical contract (gosec 2.30.0, Stage 2A/2B): `line`/`column` are
+    // STRING digits, and a multi-line matched AST node is reported as a
+    // SPAN string `start-end` (upstream issue.GetLine — node Pos()→End()).
+    // B01 admits the span form for the LINE field only and persists the
+    // START line; the scalar string-digit shape and the defensive
+    // safe-integer shape stay admitted unchanged. Columns keep scalar
+    // admission only — a span-form column is malformed.
+    const lineAdmission = admitLineCoordinate(lineRaw);
     const columnNum = coordinateValue(issue.column);
-    if (lineNum === null || columnNum === null) {
+    if (lineAdmission === null || columnNum === null) {
       analysis.malformed += 1;
       continue;
     }
@@ -353,6 +359,11 @@ export function analyzeGosecOutput(stdout, repoRoot) {
     const messageLength = effectiveTitleLength + 14 + confidenceText.length;
     if (messageLength > REPRESENTATION_BOUNDS.message) analysis.messagesBounded += 1;
 
+    // B02: span admission is an attribute of the admitted observation —
+    // counted for disclosure, never a malformed entry, never a separate
+    // exclusion population. The persisted line is the span START line.
+    if (lineAdmission.span) analysis.span += 1;
+
     analysis.retained.push({
       ruleId: issue.rule_id,
       severityText: issue.severity,
@@ -360,7 +371,7 @@ export function analyzeGosecOutput(stdout, repoRoot) {
       file: attributedFile,
       absFile: issue.file,
       confidenceText,
-      line: lineNum,
+      line: lineAdmission.line,
       column: columnNum,
     });
   }
@@ -398,6 +409,34 @@ function coordinateValue(value) {
   }
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
   return null;
+}
+
+/**
+ * Admit one gosec LINE coordinate (Stage 2B B01). The scalar predicate
+ * above is reused unchanged; additionally, the established analyzer span
+ * representation is admitted for the LINE field only: two bounded positive
+ * decimal integer tokens separated by exactly one hyphen, both endpoints
+ * within the existing coordinate bounds, and the end STRICTLY greater than
+ * the start. The START line is what is persisted — end-line precision is
+ * never represented. Malformed, reversed, equal-endpoint, zero, negative,
+ * excessive-length and ambiguous representations are rejected (null).
+ * @param {unknown} value
+ * @returns {{ line: number, span: boolean } | null}
+ */
+function admitLineCoordinate(value) {
+  if (typeof value === 'string') {
+    const spanMatch = /^([0-9]{1,10})-([0-9]{1,10})$/.exec(value);
+    if (spanMatch !== null) {
+      const start = Number.parseInt(spanMatch[1], 10);
+      const end = Number.parseInt(spanMatch[2], 10);
+      if (Number.isSafeInteger(start) && start > 0 && Number.isSafeInteger(end) && end > start) {
+        return { line: start, span: true };
+      }
+      return null;
+    }
+  }
+  const scalar = coordinateValue(value);
+  return scalar === null ? null : { line: scalar, span: false };
 }
 
 /**
@@ -592,6 +631,9 @@ export function createGosecProvider(deps = {}) {
       }
       if (analysis.messagesBounded > 0) {
         limitations.push(`gosec ${analysis.messagesBounded} finding message(s) bounded to ${REPRESENTATION_BOUNDS.message} chars for safe storage`);
+      }
+      if (analysis.span > 0) {
+        limitations.push(`gosec ${analysis.span} span-coordinate issue entrie(s) attributed to the span start line — end-line precision not represented`);
       }
       limitations.push('gosec package scope is a root-level module (./...); nested modules are not analyzed (documented limitation)');
       limitations.push('gosec membership is bounded static module-boundary evidence (nearest go.mod) — the analyzer\'s actual runtime package membership is not independently verified (MC03)');
