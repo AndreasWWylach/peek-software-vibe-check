@@ -65,6 +65,20 @@ export const headersProvider = {
           limitations: frameworkLimitations,
         };
       }
+      // Stage 2C (C02/S2A-Q04): a Go application context is recognized (Go
+      // module) but server applicability is NOT established from Go presence
+      // alone, and framework-specific security-header inspection is not
+      // supported for Go stacks. Typed 'unsupported' — distinguishable from
+      // positive non-applicability, establishes NO observation basis, never
+      // fabricates usable partial evidence.
+      if (ctx.stack?.['go'] === true) {
+        return {
+          findings: [],
+          status: 'unsupported',
+          reason: 'Go application context recognized — server applicability is not established and security-header inspection is not supported for Go stacks; absence not established',
+          limitations: ['Go application context recognized (Go module); security-header inspection is not supported for Go stacks — header absence not established'],
+        };
+      }
       ctx.log('  no server framework detected — skipping');
       return {
         findings: [],

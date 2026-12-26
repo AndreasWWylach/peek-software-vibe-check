@@ -86,6 +86,20 @@ export const corsProvider = {
           limitations: frameworkLimitations,
         };
       }
+      // Stage 2C (C02/S2A-Q04): a Go application context is recognized (Go
+      // module) but server applicability is NOT established from Go presence
+      // alone, and framework-specific wildcard-CORS inspection is not
+      // supported for Go stacks. Typed 'unsupported' — distinguishable from
+      // positive non-applicability, establishes NO observation basis, never
+      // fabricates usable partial evidence.
+      if (ctx.stack?.['go'] === true) {
+        return {
+          findings: [],
+          status: 'unsupported',
+          reason: 'Go application context recognized — server applicability is not established and wildcard-CORS inspection is not supported for Go stacks; absence not established',
+          limitations: ['Go application context recognized (Go module); wildcard-CORS inspection is not supported for Go stacks — CORS absence not established'],
+        };
+      }
       ctx.log('  no server framework or hosting config — skipping');
       return {
         findings: [],

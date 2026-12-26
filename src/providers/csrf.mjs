@@ -127,6 +127,21 @@ export const csrfProvider = {
           limitations: auth.limitations,
         };
       }
+      // Stage 2C (C02/S2A-Q04): a Go application context is recognized (Go
+      // module) but cookie-authentication applicability is NOT established
+      // from Go presence alone (no inference from framework recognition,
+      // cookie syntax or dependencies), and CSRF inspection is not supported
+      // for Go stacks. Typed 'unsupported' — distinguishable from positive
+      // non-applicability, establishes NO observation basis, never fabricates
+      // usable partial evidence.
+      if (ctx.stack?.['go'] === true) {
+        return {
+          findings: [],
+          status: 'unsupported',
+          reason: 'Go application context recognized — cookie-based-authentication applicability is not established and CSRF inspection is not supported for Go stacks; absence not established',
+          limitations: ['Go application context recognized (Go module); cookie-based-authentication applicability is not established and CSRF inspection is not supported for Go stacks — CSRF absence not established'],
+        };
+      }
       ctx.log('  no cookie-based auth detected — CSRF not applicable');
       return {
         findings: [],
