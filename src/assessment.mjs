@@ -39,7 +39,7 @@
  * authoritative assessment.
  */
 import { isAbsolute, join } from 'node:path';
-import { isSqlcGeneratedQueryConstant, readLine } from './secretClassify.mjs';
+import { readLine } from './secretClassify.mjs';
 import { severityRank } from './scoring.mjs';
 
 /** @typedef {import('./types.mjs').Finding} Finding */
@@ -638,50 +638,10 @@ export function applySourceContext(finding, repoRoot) {
   // evidence-supported non-credential material — a genuinely weak hardcoded
   // credential can have exactly the same lexical shape. G101 observations now
   // flow through the standard transitional assessment path (reported, scored,
-  // investigate — never mandatory correction, never non-defect). Stage 3B
-  // implemented the bounded subset below: non-credential authority ONLY for
-  // attributable, semantic evidence (S3A-F01 — syntactic shape is not
-  // semantic proof; every other family retains unresolved authority).
-  if (finding.assessment) return finding;
-  if (finding.line == null) return finding;
+  // investigate — never mandatory correction, never non-defect). Contextual
+  // G101 classification (Vergo/PlatformKit) remains an unresolved obligation.
+  if (finding.teardownId !== 'TD-008' || finding.line == null || finding.assessment) return finding;
   const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
-
-  // Stage 3B (S3A-F01): gosec G101 carrying a TD-016 assignment — the
-  // observed value's semantic role must be ESTABLISHED, never inferred from
-  // naming or shape. Only the restricted parameterized-UPDATE-constant
-  // family currently has attributable bounded evidence (the acquisition
-  // helper establishes attribution, complete declaration acquisition and
-  // the positively restricted query grammar from the source itself).
-  if (
-    finding.teardownId === 'TD-016' &&
-    finding.source?.provider === 'gosec' &&
-    finding.source?.ruleId === 'G101' &&
-    isSqlcGeneratedQueryConstant(abs, finding.line)
-  ) {
-    finding.assessment = {
-      disposition: 'informational',
-      mode: 'none',
-      confidence: 'high',
-      // S3B-F02 closure: no production artifact role is assigned from query
-      // structure recognition — the established role evidence is preserved
-      // (test files keep 'test'); otherwise the role stays UNKNOWN because
-      // production relevance is unestablished.
-      artifactRole: finding.inTests === true ? 'test' : 'unknown',
-      rationale: 'The observed value is a parameterized UPDATE statement declared with a sqlc-style annotation (restricted grammar: UPDATE … SET col = $N …; no quoted literals; declaration fully acquired) — the source establishes the value as SQL statement text binding data only through positional placeholders, not a credential (non-credential-constant). The annotation is NOT independently established generated provenance.',
-      evidence: {
-        origin: 'application-evidence',
-        proposition: 'non-credential-constant',
-        trustBoundary: 'unknown',
-        limitations: [
-          'Establishes the role of the observed value under a positively restricted grammar only — INSERT/SELECT/expressions/concat, quoted literals anywhere in the value, unterminated declarations and ambiguous contexts keep TD-016 authority; unrelated nearby assignments or struct tags establish nothing about this observation; production relevance of the artifact is unestablished.',
-        ],
-      },
-      confirmation: 'observation',
-    };
-    return finding;
-  }
-
-  if (finding.teardownId !== 'TD-008') return finding;
   const lineText = readLine(abs, finding.line);
   if (!/\.DB\(\)\.(?:Query|QueryRow|Exec|Where)\b/.test(lineText)) return finding;
   finding.assessment = {
