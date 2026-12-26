@@ -904,6 +904,120 @@ test('S2D-T49: the bare-configuration applicability predicate recognizes nested-
 });
 
 // ---------------------------------------------------------------------------
+// M01 — S2D-F02-A: analyzed-population persistence (invocation-count based)
+// ---------------------------------------------------------------------------
+
+test('S2D-T50: multiple invocations with only ONE valid declared count never persist that count (M01)', async () => {
+  const { root, result } = await runFixture({
+    files: { 'go.mod': GO_MOD, 'sub/go.mod': GO_MOD },
+    modules: {
+      '.': { status: 0, stdout: gosecDoc([], {}, { files: 7, lines: 5, nosec: 0, found: 0 }) },
+      sub: { throw: 'spawn' },
+    },
+  });
+  try {
+    assert.equal(result.status, 'partially-completed', 'the valid root payload is usable evidence');
+    assert.equal(result.counts?.analyzedFiles, null, 'two actual invocations — the single declared count is NOT single-invocation evidence');
+    assert.ok((result.limitations ?? []).some((l) => /declared 7 analyzed file\(s\) — analyzer-declared/.test(l)), 'the per-invocation declaration is still disclosed');
+    assert.ok(!(result.limitations ?? []).some((l) => /across 2 module invocation/.test(l)), 'no SUM wording when only one payload declared');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T51: a successful invocation followed by a TIMEOUT never persists the declared count (M01)', async () => {
+  const { root, result } = await runFixture({
+    files: { 'go.mod': GO_MOD, 'sub/go.mod': GO_MOD },
+    modules: {
+      '.': { status: 0, stdout: gosecDoc([], {}, { files: 7, lines: 5, nosec: 0, found: 0 }) },
+      sub: { throw: 'timeout' },
+    },
+  });
+  try {
+    assert.equal(result.status, 'partially-completed');
+    assert.equal(result.counts?.analyzedFiles, null, 'success + timeout = two invocations — never single-invocation semantics');
+    assert.ok((result.limitations ?? []).some((l) => /module sub: invocation exceeded the remaining cumulative budget/.test(l)));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// M02 — S2D-F03-A: discovery uncertainty
+// ---------------------------------------------------------------------------
+
+test('S2D-T52: bare configuration with NO module and INCOMPLETE discovery applies (uncertainty) and runs to the discovery-failure outcome', async () => {
+  const root = makeRepo({ 'go.mod': GO_MOD });
+  chmodSync(root, 0o000);
+  try {
+    const cfg = /** @type {import('../src/types.mjs').ScanConfig} */ ({
+      version: 1,
+      engine: '>=0.1.0',
+      targets: ['.'],
+      languages: [],
+      enabledRules: [],
+      ruleParams: {},
+      exclude: [],
+      scoring: { weights: { security: 1, runtime: 1, architecture: 1, qa: 1 } },
+      quiz: undefined,
+    });
+    const ctx = /** @type {import('../src/types.mjs').RunContext} */ ({
+      repoRoot: root,
+      targets: [root],
+      stack: {},
+      log: () => {},
+      noteDisabled: () => {},
+      noteNotVerifiable: () => {},
+    });
+    const provider = createGosecProvider();
+    assert.equal(provider.applicable(cfg, ctx), true, 'M02: incomplete discovery is uncertainty, never non-applicability — the discovery-failure outcome must surface');
+    const neverRunner = /** @type {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }>} */ (
+      async () => { throw new Error('the analyzer must never be invoked'); }
+    );
+    const result = /** @type {import('../src/types.mjs').ProviderResult} */ (
+      await createGosecProvider({ attemptRunner: neverRunner, probeRunner: neverRunner, now: () => 0 }).run(cfg, ctx)
+    );
+    assert.equal(result.status, 'failed');
+    assert.equal(result.findings?.length, 0);
+    assert.match(result.reason ?? '', /module discovery incomplete/);
+  } finally {
+    chmodSync(root, 0o755);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T53: known modules outside targets with INCOMPLETE relevant discovery → failed, never excluded-by-scope (M02)', async () => {
+  const { root, calls, result } = await runFixture({
+    files: { 'sub/go.mod': GO_MOD, 'frontend/app.js': '// js\n', 'locked/x.go': 'package locked\n' },
+    targets: ['frontend'],
+    prepare: (r) => chmodSync(join(r, 'locked'), 0o000),
+    modules: {},
+  });
+  try {
+    chmodSync(join(root, 'locked'), 0o755);
+    assert.equal(result.status, 'failed', 'complete scope exclusion cannot be established under incomplete discovery');
+    assert.equal(result.findings?.length, 0);
+    assert.equal(calls.length, 0);
+    assert.match(result.reason ?? '', /relevant-module selection cannot be established/);
+    assert.ok((result.limitations ?? []).some((l) => /1 unreadable directorie\(s\)/.test(l)));
+    assert.ok(!(result.limitations ?? []).some((l) => /none intersects the configured targets/.test(l)), 'scope exclusion is never claimed');
+
+    // Downstream observation-basis interpretation: the failed outcome is a
+    // material coverage gap, never a successful or excluded basis.
+    const summary = coverageSummary(
+      /** @type {any} */ ([{ provider: 'gosec', status: 'failed' }]),
+      [],
+      [],
+    );
+    assert.deepEqual(summary.materialIncomplete, [{ provider: 'gosec', state: 'failed' }]);
+    assert.deepEqual(summary.successful, []);
+    assert.equal(summary.scopeExcludedCount, 0, 'incomplete discovery never counts as scope exclusion');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // D05 — downstream contracts
 // ---------------------------------------------------------------------------
 

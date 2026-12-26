@@ -71,7 +71,7 @@
  * - S2D-F02 (Stage 2D closure): per-invocation `Stats.files` counts are
  *   disclosed as a SUM with possible overlap for multiple invocations and
  *   are never persisted as a distinct aggregate analyzed-file count (null);
- *   the validated single-invocation count is preserved.
+ *   a declared count persists ONLY for a single ACTUAL invocation (M01).
  * - S2D-F03 (Stage 2D closure): unreadable directories are recorded as
  *   discovery failures (never silent); incomplete discovery never
  *   manufactures a complete observation basis; the cumulative 120 s budget
@@ -689,17 +689,21 @@ export function createGosecProvider(deps = {}) {
     id: 'gosec',
     name: 'gosec (Go)',
     available: () => commandAvailable('gosec'),
-    applicable: (config, ctx) =>
-      hasLanguage(config, 'go') ||
+    applicable: (config, ctx) => {
+      if (hasLanguage(config, 'go')) return true;
       // Bare-config exception: with NO languages listed, semgrep already runs
       // every rule variant, but language-gated tools (gosec, bandit, …) would
       // silently skip. A go.mod ANYWHERE in the repository (nested-only
       // modules included) is unambiguous evidence that this is a Go codebase
       // — run gosec for it. S2D-F03: the SAME bounded discovery
       // responsibility as `run` is reused here (no competing walk).
-      (config.languages.length === 0 &&
-        ctx !== undefined &&
-        discoverGoModules(ctx.repoRoot).modules.length > 0),
+      // S2D-F03-A (M02): INCOMPLETE discovery with no discovered module is
+      // UNCERTAINTY, never non-applicability — the provider must run so the
+      // discovery-failure outcome surfaces instead of a silent skip.
+      if (config.languages.length !== 0 || ctx === undefined) return false;
+      const discovery = discoverGoModules(ctx.repoRoot);
+      return discovery.modules.length > 0 || discovery.failures.length > 0;
+    },
     async run(_config, ctx) {
       // D01 (S2D-F03): bounded module discovery (never execution). Discovery
       // is a static filesystem walk; unreadable directories are recorded as
@@ -749,6 +753,24 @@ export function createGosecProvider(deps = {}) {
       // merely because they exist in the repository.
       const selected = selectRelevantModules(modules, ctx.repoRoot, ctx.targets);
       if (selected.length === 0) {
+        if (discovery.failures.length > 0) {
+          // S2D-F03-A (M02): complete scope exclusion cannot be established
+          // while relevant module discovery remains incomplete — the outcome
+          // is a FAILED run, never excluded-by-scope.
+          ctx.log('  gosec module discovery incomplete — relevant-module selection cannot be established; the analyzer did not execute');
+          return {
+            findings: [],
+            status: 'failed',
+            reason: 'gosec module discovery incomplete — relevant-module selection cannot be established; the analyzer did not execute',
+            limitations: [
+              `gosec discovered ${modules.length} Go module(s) with ${discovery.failures.length} unreadable directorie(s) — complete scope exclusion cannot be established; the analyzer did not execute`,
+              ...blockers,
+            ],
+            completeness: 'unknown',
+            semanticContext: 'unknown',
+            counts: { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null },
+          };
+        }
         ctx.log('  gosec: every discovered Go module lies outside the configured targets — the analyzer did not execute');
         return {
           findings: [],
@@ -1013,7 +1035,12 @@ export function createGosecProvider(deps = {}) {
         semanticContext: 'unknown',
         counts: {
           eligibleFiles: null,
-          analyzedFiles: declaredFilesModules === 1 ? declaredFilesSum : null,
+          // S2D-F02-A (M01): a declared count persists ONLY when exactly ONE
+          // invocation was actually attempted AND it yielded a valid
+          // declared count (single-invocation semantics). Multiple actual
+          // invocations never persist an aggregate — null whatever the
+          // declared-count count.
+          analyzedFiles: invokedCount === 1 && declaredFilesModules === 1 ? declaredFilesSum : null,
           skippedFiles: null,
           executedRules: null,
         },
