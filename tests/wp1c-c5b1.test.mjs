@@ -94,7 +94,10 @@ function runBandit(p) {
 }
 /** @param {{ responses: any[]; probe?: any; targets?: string[]; create?: string[]; createContent?: Record<string, string>; languages: string[] }} p */
 function runGosec(p) {
-  return runProviderHarness({ provider: 'gosec', apply: (deps) => createGosecProvider(deps), ...p });
+  // S2D-F01 re-anchor: these fixtures are full-repository scans (their issue
+  // files live at the repo root). The configured-target gate is Stage 2D
+  // closure behavior; narrow-target controls live in the Stage 2D suite.
+  return runProviderHarness({ provider: 'gosec', apply: (deps) => createGosecProvider(deps), targets: p.targets ?? [''], ...p });
 }
 /** @param {{ responses: any[]; probe?: any; targets?: string[]; create?: string[]; createContent?: Record<string, string>; languages: string[] }} p */
 function runMadge(p) {

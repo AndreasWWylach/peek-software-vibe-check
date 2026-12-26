@@ -8,8 +8,9 @@
  * gosec gives Go the dataflow/taint checks our Semgrep pattern rules lack
  * (command injection via os/exec, SQL injection via database/sql, hardcoded
  * credentials). Language-gated: applies when `go` is in the config's detected
- * languages — or, for a bare config that lists NO languages, when the repo
- * root has a go.mod/go.sum (see `applicable`).
+ * languages — or, for a bare config that lists NO languages, when a go.mod
+ * exists ANYWHERE in the repository (nested-only modules included; see
+ * `applicable` — S2D-F03 reuses the same bounded discovery responsibility).
  *
  * Finding mapping: G201/G202/G701 (SQL) → TD-033, G702 (taint-verified
  * command injection) → TD-042. G204 ("subprocess with variable") is too common
@@ -52,14 +53,29 @@
  *   payload — findings are never constructed from retained entries when the
  *   process outcome is outside the accepted contract.
  * - Attribution (B1-F01/MC03): repository containment is only the first gate;
- *   ROOT-MODULE BOUNDARY MEMBERSHIP is established as bounded static evidence
- *   (the nearest enclosing go.mod must be the root module's). Nested-module
- *   files are out-of-scope; when no root go.mod exists (go.sum-only
- *   prerequisite) membership is explicitly UNESTABLISHED and the issue is
- *   excluded with that disclosure. The analyzer's ACTUAL runtime package
- *   membership under `./...` is NOT independently verified — boundary
- *   membership is static evidence, not a membership proof. No package
- *   discovery subprocesses, no dependency retrieval, no scope expansion.
+ *   MODULE-BOUNDARY MEMBERSHIP is established as bounded static evidence
+ *   (the nearest enclosing go.mod must be the invoking module's root).
+ *   Observations attributed to a DIFFERENT module are out-of-scope; in a
+ *   module-less invocation context (no go.mod at the module root)
+ *   membership is explicitly UNESTABLISHED and the issue is excluded with
+ *   that disclosure. The analyzer's ACTUAL runtime package membership
+ *   under `./...` is NOT independently verified — boundary membership is
+ *   static evidence, not a membership proof. No package discovery
+ *   subprocesses, no dependency retrieval, no scope expansion.
+ * - S2D-F01 (Stage 2D closure): execution SELECTION is target-driven — only
+ *   modules relevant to the configured targets are invoked (unrelated
+ *   sibling modules are never invoked); the configured-target attribution
+ *   gate applies CONSISTENTLY to root and nested module observations (no
+ *   root exemption), and output filtering is never presented as execution
+ *   isolation.
+ * - S2D-F02 (Stage 2D closure): per-invocation `Stats.files` counts are
+ *   disclosed as a SUM with possible overlap for multiple invocations and
+ *   are never persisted as a distinct aggregate analyzed-file count (null);
+ *   the validated single-invocation count is preserved.
+ * - S2D-F03 (Stage 2D closure): unreadable directories are recorded as
+ *   discovery failures (never silent); incomplete discovery never
+ *   manufactures a complete observation basis; the cumulative 120 s budget
+ *   covers analysis invocations only (discovery + version probe outside).
  * - The `Golang errors` container state is preserved exactly (B1-R03):
  *   absent = uncertainty (never a measured zero), non-object = malformed
  *   tooling evidence (blocker), non-array members = malformed members
@@ -77,6 +93,7 @@
  */
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import {
   DEFAULT_TIMEOUT_MS,
   ProviderSpawnError,
@@ -85,6 +102,7 @@ import {
   resolveBinary,
   runCommandCapture,
 } from '../proc.mjs';
+import { IGNORED_DIRS } from '../ignore.mjs';
 import { enrichTeardowns } from '../catalog.mjs';
 import {
   REPRESENTATION_BOUNDS,
@@ -169,8 +187,16 @@ export const GOSEC_MODULE_BUDGET_MS = DEFAULT_TIMEOUT_MS;
  */
 export const GOSEC_MIN_MODULE_BUDGET_MS = 10_000;
 
-/** Directories never traversed during module discovery (go tooling conventions + containment hygiene). */
-const DISCOVERY_SKIP_DIRS = new Set(['vendor', 'testdata', 'node_modules', '.git']);
+/**
+ * Directories never traversed during module discovery. The engine's shared
+ * ignored-directory policy (`IGNORED_DIRS` — node_modules, vendor, dist,
+ * .git, …) is preserved as-is; the ONE Go-specific addition is `testdata`:
+ * the Go tooling convention for non-package fixture/data directories (the
+ * go tool ignores them by name) — a go.mod inside `testdata` is fixture
+ * data, never an independent application module. Symlinked directories are
+ * additionally never traversed (containment and traversal restriction).
+ */
+const DISCOVERY_SKIP_DIRS = new Set([...IGNORED_DIRS, 'testdata']);
 
 /**
  * One discovered Go module root (Stage 2D D01).
@@ -183,25 +209,32 @@ const DISCOVERY_SKIP_DIRS = new Set(['vendor', 'testdata', 'node_modules', '.git
  * Discover Go module roots within the repository (D01). Bounded static
  * filesystem walk from the repository root: real directories only (symlinked
  * directories are never traversed — containment and traversal restriction),
- * `vendor`/`testdata`/`node_modules`/`.git` subtrees skipped, results
- * deduplicated by absolute path and ordered deterministically (repository
- * root first, then lexicographic). go.work presence is RECORDED but never
- * parsed: workspace semantics are not assumed and workspace members outside
- * the repository are never executed (S2A-Q07 — discovery is not execution).
+ * shared ignored directories + `testdata` skipped, results deduplicated by
+ * absolute path and ordered deterministically (repository root first, then
+ * lexicographic). go.work presence is RECORDED but never parsed: workspace
+ * semantics are not assumed and workspace members outside the repository are
+ * never SELECTED for invocation (S2A-Q07 — discovery is not execution).
+ * S2D-F03: unreadable directories are recorded as discovery failures — they
+ * never disappear from the execution plan without disclosure.
  * @param {string} repoRoot — normalized absolute repository root.
- * @returns {{ modules: DiscoveredGoModule[]; goWork: boolean }}
+ * @returns {{ modules: DiscoveredGoModule[]; goWork: boolean; failures: Array<{ dir: string; error: string }> }}
  */
 export function discoverGoModules(repoRoot) {
   const root = normalize(repoRoot);
   /** @type {Set<string>} */
   const found = new Set();
   let goWork = false;
+  /** @type {Array<{ dir: string; error: string }>} */
+  const failures = [];
   /** @param {string} dir */
   const visit = (dir) => {
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      // S2D-F03: an unreadable directory is a DISCOVERY INCOMPLETENESS —
+      // disclosed explicitly, never a silent disappearance from the plan.
+      failures.push({ dir, error: String(err instanceof Error ? err.message : err) });
       return;
     }
     for (const entry of entries) {
@@ -216,7 +249,52 @@ export function discoverGoModules(repoRoot) {
   const modules = [...found]
     .sort((a, b) => (a === root ? -1 : b === root ? 1 : a.localeCompare(b)))
     .map((abs) => /** @type {DiscoveredGoModule} */ ({ root: abs, relative: abs === root ? '.' : relative(root, abs).replace(/^[/\\]+/, '') }));
-  return { modules, goWork };
+  return { modules, goWork, failures };
+}
+
+/**
+ * S2D-F01: distinguish DISCOVERED modules from modules RELEVANT to the
+ * configured targets. A module is selected for invocation iff at least one
+ * configured target
+ *  - is the repository root (full-repository scan: every module selected),
+ *  - lies inside the module tree and the module is the target's deepest
+ *    containing module (a target narrower than a module root — the
+ *    containing module is established with the SAME bounded nearest-go.mod
+ *    walk used for observation membership), or
+ *  - equals the module root, or
+ *  - contains the module root (a target spanning multiple module roots).
+ * Unrelated sibling modules are never invoked merely because they exist in
+ * the repository. Targets are normalized absolute paths (trailing
+ * separators stripped).
+ * @param {DiscoveredGoModule[]} modules
+ * @param {string} repoRoot
+ * @param {string[]} targets
+ * @returns {DiscoveredGoModule[]}
+ */
+function selectRelevantModules(modules, repoRoot, targets) {
+  const root = normalize(repoRoot);
+  /** @type {string[]} */
+  const normalizedTargets = targets.map((t) => {
+    const n = normalize(t);
+    return n.endsWith(sep) ? n.slice(0, -1) : n;
+  });
+  const hasRepoRootTarget = normalizedTargets.some((t) => t === root);
+  return modules.filter((module) => {
+    if (hasRepoRootTarget) return true;
+    const boundary = module.root.endsWith(sep) ? module.root : module.root + sep;
+    return normalizedTargets.some((t) => {
+      if (t === module.root) return true;
+      if (t.startsWith(boundary)) {
+        // Target narrower than this module root: this module is the
+        // containing module ONLY if no deeper discovered module contains
+        // the target.
+        const containing = nearestGoModAbove(t, root);
+        return containing === module.root;
+      }
+      if (module.root.startsWith(t + sep)) return true; // target spans this module
+      return false;
+    });
+  });
 }
 
 /**
@@ -354,7 +432,13 @@ export function analyzeGosecOutput(stdout, repoRoot, opts = {}) {
   const moduleRoot = normalize(opts.moduleRoot ?? repoRoot);
   const targets = opts.targets ?? null;
   /** @type {string[] | null} */
-  const normalizedTargets = targets === null || targets.length === 0 ? null : targets.map((t) => normalize(t));
+  const normalizedTargets =
+    targets === null || targets.length === 0
+      ? null
+      : targets.map((t) => {
+          const n = normalize(t);
+          return n.endsWith(sep) ? n.slice(0, -1) : n;
+        });
 
   for (const entry of issues) {
     analysis.entries += 1;
@@ -431,17 +515,15 @@ export function analyzeGosecOutput(stdout, repoRoot, opts = {}) {
       continue;
     }
 
-    // S2A-Q06 target gate: observations outside every configured target are
-    // excluded with explicit accounting — module-level `./...` execution can
-    // extend beyond configured targets, and output filtering is NEVER
-    // presented as execution isolation. The gate applies only to NESTED-module
-    // invocations: a root-module invocation (`./...` from the repository root)
-    // covers exactly the repository — root-level source files (e.g. a root
-    // main.go) are in scope and never silently dropped (no silently unchecked
-    // code).
+    // S2D-F01/S2A-Q06 target gate: observations outside every configured
+    // target are excluded with explicit accounting — the gate applies
+    // CONSISTENTLY to root-module and nested-module invocations (no root
+    // exemption). Module-level `./...` execution can extend beyond
+    // configured targets, and output filtering is NEVER presented as
+    // execution isolation. An empty target set means no target restriction
+    // was configured for this analysis call.
     const normalizedAbs = /** @type {string} */ (normalized);
-    const rootModuleInvocation = moduleRoot === root;
-    if (!rootModuleInvocation && normalizedTargets !== null && !normalizedTargets.some((t) => normalizedAbs === t || normalizedAbs.startsWith(t + sep))) {
+    if (normalizedTargets !== null && !normalizedTargets.some((t) => normalizedAbs === t || normalizedAbs.startsWith(t + sep))) {
       analysis.outOfTarget += 1;
       continue;
     }
@@ -595,7 +677,12 @@ export function createGosecProvider(deps = {}) {
     deps.attemptRunner ??
     /** @type {(command: string, args: string[], opts: { cwd?: string; timeoutMs?: number }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }>} */ (runCommandCapture);
   const probeRunner = deps.probeRunner ?? attemptRunner;
-  const now = deps.now ?? (() => Date.now());
+  // S2D-F02 budget qualification (§5): production cumulative-budget
+  // accounting uses a MONOTONIC elapsed-time source (performance.now).
+  // Deterministic regression tests inject `deps.now`. The 120 s budget
+  // covers ANALYSIS INVOCATIONS only — module discovery and the version
+  // probe are outside it (probe precedes budgetStart below).
+  const now = deps.now ?? (() => performance.now());
 
   /** @type {Provider} */
   const provider = {
@@ -606,23 +693,71 @@ export function createGosecProvider(deps = {}) {
       hasLanguage(config, 'go') ||
       // Bare-config exception: with NO languages listed, semgrep already runs
       // every rule variant, but language-gated tools (gosec, bandit, …) would
-      // silently skip. A go.mod/go.sum at the repo root is unambiguous evidence
-      // that this is a Go codebase — run gosec for it.
+      // silently skip. A go.mod ANYWHERE in the repository (nested-only
+      // modules included) is unambiguous evidence that this is a Go codebase
+      // — run gosec for it. S2D-F03: the SAME bounded discovery
+      // responsibility as `run` is reused here (no competing walk).
       (config.languages.length === 0 &&
         ctx !== undefined &&
-        (existsSync(join(ctx.repoRoot, 'go.mod')) || existsSync(join(ctx.repoRoot, 'go.sum')))),
+        discoverGoModules(ctx.repoRoot).modules.length > 0),
     async run(_config, ctx) {
-      // D01: bounded module discovery (never execution). Discovery is a
-      // static filesystem walk; the execution plan below is explicit.
+      // D01 (S2D-F03): bounded module discovery (never execution). Discovery
+      // is a static filesystem walk; unreadable directories are recorded as
+      // failures and never manufacture a complete observation basis.
       const discovery = discoverGoModules(ctx.repoRoot);
       const modules = discovery.modules;
+
+      /** @type {string[]} */
+      const blockers = [];
+      /** @type {string[]} */
+      const infoLimitations = [];
+
+      for (const failure of discovery.failures) {
+        blockers.push(`gosec module discovery incomplete — ${failure.dir} could not be read (${failure.error})`);
+      }
+
       if (modules.length === 0) {
+        if (discovery.failures.length > 0) {
+          // Established absence is NOT the same as incomplete discovery:
+          // without a readable module population, nothing executed and no
+          // observation basis exists (S2D-F03).
+          ctx.log('  gosec module discovery incomplete — the Go module population could not be established; the analyzer did not execute');
+          return {
+            findings: [],
+            status: 'failed',
+            reason: 'gosec module discovery incomplete — the Go module population could not be established; the analyzer did not execute',
+            limitations: [...blockers],
+            completeness: 'unknown',
+            semanticContext: 'unknown',
+            counts: { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null },
+          };
+        }
         ctx.log('  no Go module (go.mod) discovered within the repository — prerequisite unavailable, the analyzer did not execute');
         return {
           findings: [],
           status: 'missing-prerequisite',
           reason: 'no Go module (go.mod) discovered within the repository — the analyzer did not execute',
           limitations: ['gosec requires at least one Go module (go.mod) within the repository; none was discovered (Stage 2D documented limitation)'],
+          completeness: 'unknown',
+          semanticContext: 'unknown',
+          counts: { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null },
+        };
+      }
+
+      // S2D-F01: SELECTION — discovered modules vs modules relevant to the
+      // configured targets. Unrelated sibling modules are never invoked
+      // merely because they exist in the repository.
+      const selected = selectRelevantModules(modules, ctx.repoRoot, ctx.targets);
+      if (selected.length === 0) {
+        ctx.log('  gosec: every discovered Go module lies outside the configured targets — the analyzer did not execute');
+        return {
+          findings: [],
+          status: 'excluded-by-scope',
+          reason: 'every discovered Go module lies outside the configured targets — the analyzer did not execute',
+          limitations: [
+            `gosec discovered ${modules.length} Go module(s) — none intersects the configured targets; the analyzer did not execute: ${modules.map((m) => m.relative).join(', ')}`,
+            ...blockers,
+          ],
           completeness: 'unknown',
           semanticContext: 'unknown',
           counts: { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null },
@@ -642,18 +777,18 @@ export function createGosecProvider(deps = {}) {
         if (version === null) notes.push('gosec identity: version declaration unavailable');
         return notes;
       };
-      const nullCounts = { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null };
 
       // D02 (S2A-Q05): ONE cumulative 120 s execution budget per provider
-      // run. Sequential invocations only; each invocation receives the
-      // REMAINING budget, never a fresh full budget.
+      // run — analysis invocations only (discovery and the version probe
+      // above are outside it). Sequential invocations only; each invocation
+      // receives the REMAINING budget, never a fresh full budget.
       const budgetStart = now();
-      const singleModule = modules.length === 1;
+      const singleModule = selected.length === 1;
       /** @typedef {{ module: DiscoveredGoModule; state: 'completed' | 'not-executed' | 'timeout' | 'spawn-failed'; capture: { status?: number | null; stdout?: string; signal?: string | null } | null; outcome: ReturnType<typeof classifyProcessOutcome> | null; reason: string | null; remainingAtStart: number }} ModuleRun */
       /** @type {ModuleRun[]} */
       const runs = [];
       let budgetExhausted = false;
-      for (const module of modules) {
+      for (const module of selected) {
         const remainingMs = Math.max(0, GOSEC_MODULE_BUDGET_MS - (now() - budgetStart));
         // D02 disclosure: every per-module invocation (or refusal) is
         // logged with its remaining budget — execution evidence, never
@@ -719,10 +854,6 @@ export function createGosecProvider(deps = {}) {
 
       /** @type {Finding[]} */
       const findings = [];
-      /** @type {string[]} */
-      const blockers = [];
-      /** @type {string[]} */
-      const infoLimitations = [];
       let validModules = 0;
       let cleanModules = 0;
       let entriesSum = 0;
@@ -827,24 +958,34 @@ export function createGosecProvider(deps = {}) {
         }
       }
 
-      // D04: declared populations are per-module analyzer declarations. The
-      // sum is disclosed as exactly that — disjoint by module membership,
-      // never eligible-file coverage or complete-analysis evidence.
-      if (declaredFilesModules > 0) {
-        infoLimitations.push(`gosec declared ${declaredFilesSum} analyzed file(s) across ${declaredFilesModules} module invocation(s) — the SUM of per-module analyzer-declared counts (disjoint by module membership), never eligible-file coverage or complete-analysis evidence`);
+      // S2D-F02: declared populations are per-invocation analyzer
+      // declarations. With ONE valid payload the validated per-invocation
+      // count is preserved; with SEVERAL invocations the sum is disclosed
+      // only as a sum — distinct-file disjointness is NOT established
+      // (invocations can overlap, as the controlled fixture demonstrates)
+      // and the aggregate is never persisted as a distinct analyzed-file
+      // count.
+      if (declaredFilesModules === 1) {
+        infoLimitations.push(`gosec declared ${declaredFilesSum} analyzed file(s) — analyzer-declared, never eligible-file coverage or complete-analysis evidence`);
+      } else if (declaredFilesModules > 1) {
+        infoLimitations.push(`gosec declared ${declaredFilesSum} analyzed file(s) across ${declaredFilesModules} module invocation(s) — the SUM of per-invocation analyzer-declared counts; distinct-file disjointness is NOT established (invocations can overlap) and the sum is not persisted as a distinct analyzed-file count`);
       }
       if (budgetExhausted) {
         const notExecuted = runs.filter((r) => r.state === 'not-executed').length;
         infoLimitations.push(`gosec ${notExecuted} module(s) not executed — cumulative ${GOSEC_MODULE_BUDGET_MS / 1000} s execution budget exhausted (one budget per provider run, S2A-Q05)`);
       }
       if (discovery.goWork) {
-        infoLimitations.push('go.work present — workspace semantics are not assumed and workspace members outside the repository are never executed; repository-contained modules are executed individually');
+        infoLimitations.push('go.work present — the scanner invokes only selected repository-contained module roots; Go workspace resolution, dependency loading and analyzer traversal are governed by the Go toolchain and are distinct from explicit invocation selection. No claim is made that execution or inspection outside the repository is impossible — the existing execution contract bounds what the scanner invokes, not what the analyzer loads');
       }
-      if (modules.length > 1) {
-        infoLimitations.push(`gosec executed ${validModules} of ${modules.length} discovered Go module(s) — per-module invocations with invocation-specific module membership (S2A-Q06)`);
+      const invokedCount = runs.filter((r) => r.state !== 'not-executed').length;
+      if (selected.length > 1) {
+        infoLimitations.push(`gosec invoked ${invokedCount} of ${selected.length} selected Go module(s) — ${validModules} yielded a valid diagnostic payload (invocation count is not the valid-payload count, S2D-F02)`);
+      }
+      if (modules.length > selected.length) {
+        infoLimitations.push(`gosec discovered ${modules.length} Go module(s); ${selected.length} intersect the configured targets — the remaining module(s) are NOT invoked (outside configured scope): ${modules.filter((m) => !selected.includes(m)).map((m) => m.relative).join(', ')}`);
       }
       infoLimitations.push("gosec membership is bounded static module-boundary evidence (nearest go.mod) — the analyzer's actual runtime package membership is not independently verified (MC03)");
-      infoLimitations.push('gosec module-level ./... execution can extend beyond configured targets — observations outside configured targets are excluded with explicit accounting, never presented as execution isolation');
+      infoLimitations.push('gosec module-level ./... execution from a selected module root can extend beyond configured targets and into other modules — out-of-target and out-of-module observations are excluded by OUTPUT FILTERING, never presented as execution isolation; files the analyzer actually analyzed beyond the configured scope are not represented');
       infoLimitations.push(...identityLimitations());
 
       // RC-2: combined population reconciliation across the executed modules.
@@ -872,7 +1013,7 @@ export function createGosecProvider(deps = {}) {
         semanticContext: 'unknown',
         counts: {
           eligibleFiles: null,
-          analyzedFiles: declaredFilesModules > 0 ? declaredFilesSum : null,
+          analyzedFiles: declaredFilesModules === 1 ? declaredFilesSum : null,
           skippedFiles: null,
           executedRules: null,
         },

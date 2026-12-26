@@ -224,7 +224,10 @@ test('W-T08 (production path): the gosec provider still normalizes G402 to neutr
     const provider = createGosecProvider({ attemptRunner, probeRunner: attemptRunner });
     const ctx = /** @type {import('../src/types.mjs').RunContext} */ ({
       repoRoot: root,
-      targets: [join(root, 'src')],
+      // S2D-F01 re-anchor: this production-path fixture is a full-repository
+      // scan (target = repo root); the configured-target gate is Stage 2D
+      // closure behavior and its controls live in the Stage 2D suite.
+      targets: [root],
       stack: {},
       log: () => {},
       noteDisabled: () => {},

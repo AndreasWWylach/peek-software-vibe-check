@@ -21,7 +21,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import {
@@ -62,10 +62,11 @@ function makeRepo(files) {
  * Scripted multi-module harness: the runner dispatches on the invocation
  * cwd (module root). `modules` keys are repo-relative module roots ('.' for
  * the repository root).
- * @param {{ files: Record<string, string>; targets?: string[]; modules: Record<string, { status?: number | null; stdout?: string; advance?: number; throw?: 'timeout' | 'spawn' | 'error' }> }} opts
+ * @param {{ files: Record<string, string>; targets?: string[]; modules: Record<string, { status?: number | null; stdout?: string; advance?: number; throw?: 'timeout' | 'spawn' | 'error' }>; prepare?: (root: string) => void }} opts
  */
 async function runFixture(opts) {
   const root = makeRepo(opts.files);
+  if (opts.prepare) opts.prepare(root);
   const clock = { t: 0 };
   /** @type {Array<{ args: string[]; cwd: string; timeoutMs: number | undefined }>} */
   const calls = [];
@@ -87,7 +88,9 @@ async function runFixture(opts) {
   const provider = createGosecProvider({ attemptRunner, probeRunner: attemptRunner, now: () => clock.t });
   const ctx = /** @type {import('../src/types.mjs').RunContext} */ ({
     repoRoot: root,
-    targets: (opts.targets ?? []).map((t) => join(root, t)),
+    // Default: full-repository target (mirrors a real `targets: ["."]`
+    // config). Narrow-target tests pass explicit relative targets.
+    targets: (opts.targets ?? ['']).map((t) => join(root, t)),
     stack: {},
     log: () => {},
     noteDisabled: () => {},
@@ -252,9 +255,10 @@ test('S2D-T10: root + nested modules are both executed, root first, findings nev
     assert.equal(runs.length, 2);
     assert.equal(runs[0].cwd, root, 'repository-root module invoked first');
     assert.equal(runs[1].cwd, join(root, 'sub'));
-    assert.ok((result.limitations ?? []).some((l) => /executed 2 of 2 discovered Go module\(s\)/.test(l)));
-    assert.ok((result.limitations ?? []).some((l) => /declared 3 analyzed file\(s\) across 2 module invocation\(s\) — the SUM/.test(l)), 'the SUM of per-module declared counts is disclosed as a sum');
-    assert.equal(result.counts?.analyzedFiles, 3);
+    assert.ok((result.limitations ?? []).some((l) => /invoked 2 of 2 selected Go module\(s\) — 2 yielded a valid diagnostic payload/.test(l)));
+    assert.ok((result.limitations ?? []).some((l) => /declared 3 analyzed file\(s\) across 2 module invocation\(s\) — the SUM/.test(l)), 'the SUM of per-invocation declared counts is disclosed as a sum');
+    assert.ok((result.limitations ?? []).some((l) => /distinct-file disjointness is NOT established/.test(l)), 'S2D-F02: the disjointness claim is removed');
+    assert.equal(result.counts?.analyzedFiles, null, 'S2D-F02: the aggregate sum is never persisted as a distinct analyzed-file count');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -328,7 +332,20 @@ test('S2D-T15: two clean zero-exit modules → completed without findings', asyn
   try {
     assert.equal(result.status, undefined);
     assert.equal(result.findings?.length, 0);
-    assert.equal(result.counts?.analyzedFiles, 0);
+    assert.equal(result.counts?.analyzedFiles, null, 'multi-invocation aggregate is never persisted (S2D-F02)');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T15b: the validated single-invocation analyzer-declared file count IS preserved', async () => {
+  const { root, result } = await runFixture({
+    files: { 'go.mod': GO_MOD },
+    modules: { '.': { status: 0, stdout: gosecDoc([], {}, { files: 7, lines: 5, nosec: 0, found: 0 }) } },
+  });
+  try {
+    assert.equal(result.status, undefined);
+    assert.equal(result.counts?.analyzedFiles, 7, 'S2D-F02: single-invocation semantics preserved');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -519,24 +536,25 @@ test('S2D-T26: an observation attributed to a DIFFERENT module is excluded, neve
   }
 });
 
-test('S2D-T27: nested-module observations outside configured targets are excluded with accounting; root-module scope is the full repo', async () => {
-  const { root, result } = await runFixture({
+test('S2D-T27: the configured-target gate applies CONSISTENTLY — root-module observations outside targets are excluded (no root exemption); an unrelated module is never invoked', async () => {
+  const { root, calls, result } = await runFixture({
     files: { 'go.mod': GO_MOD, 'sub/go.mod': GO_MOD, 'src/keep.go': 'package keep\n' },
     targets: ['src'],
     modules: {
-      // Root-module invocation: the repository IS the module scope — the
-      // root-level main.go stays admitted (never silently unchecked code).
+      // Root module: SELECTED (the target src/ lies inside it) — but the
+      // reported root-level main.go is outside the configured target and
+      // must be excluded exactly like a nested-module observation.
       '.': { status: 1, stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'root', file: '__ROOT__/main.go', line: 7, column: 9 }]) },
-      // Nested-module invocation: sub/x.go is outside every configured target.
-      sub: { status: 1, stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'sub', file: '__ROOT__/sub/x.go', line: 3, column: 5 }]) },
     },
   });
   try {
-    assert.equal(result.findings?.length, 1, 'only the root-module observation admitted');
-    assert.equal(result.findings?.[0]?.file, 'main.go');
-    assert.equal(result.status, 'partially-completed');
-    assert.ok((result.limitations ?? []).some((l) => /module sub: 1 issue entrie\(s\) outside configured targets/.test(l)));
-    assert.ok((result.limitations ?? []).some((l) => /never presented as execution isolation/.test(l)));
+    const runs = calls.filter((c) => c.args.includes('./...'));
+    assert.equal(runs.length, 1, 'only the root module invoked');
+    assert.equal(runs[0].cwd, root);
+    assert.equal(result.findings?.length, 0, 'no root-module exemption — the out-of-target observation is excluded');
+    assert.equal(result.status, 'failed', 'nothing usable retained — never a partial basis');
+    assert.ok((result.limitations ?? []).some((l) => /1 issue entrie\(s\) outside configured targets/.test(l)));
+    assert.ok((result.limitations ?? []).some((l) => /discovered 2 Go module\(s\); 1 intersect the configured targets/.test(l)), 'the unrelated sub module is disclosed as not invoked');
     assert.ok(!(result.limitations ?? []).some((l) => /do not reconcile/.test(l)), 'populations reconcile (MT57 negative control)');
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -558,7 +576,7 @@ test('S2D-T28: identical filenames in different modules stay distinct repo-relat
   }
 });
 
-test('S2D-T29: exactly one invocation per discovered module', async () => {
+test('S2D-T29: exactly one invocation per SELECTED module (full-repository target selects all)', async () => {
   const { root, calls, result } = await runFixture({
     files: { 'go.mod': GO_MOD, 'sub/go.mod': GO_MOD, 'a/go.mod': GO_MOD },
     modules: { '.': { status: 0, stdout: gosecDoc([]) }, sub: { status: 0, stdout: gosecDoc([]) }, a: { status: 0, stdout: gosecDoc([]) } },
@@ -566,7 +584,7 @@ test('S2D-T29: exactly one invocation per discovered module', async () => {
   try {
     assert.equal(calls.filter((c) => c.args.includes('./...')).length, 3);
     assert.equal(result.status, undefined);
-    assert.ok((result.limitations ?? []).some((l) => /executed 3 of 3 discovered Go module\(s\)/.test(l)));
+    assert.ok((result.limitations ?? []).some((l) => /invoked 3 of 3 selected Go module\(s\) — 3 yielded a valid diagnostic payload/.test(l)));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -650,7 +668,7 @@ test('S2D-T34: a module-less invocation context can never establish membership (
   }
 });
 
-test('S2D-T35: go.work presence is disclosed; workspace members outside the repository are never executed', async () => {
+test('S2D-T35: go.work presence is disclosed with corrected workspace wording; only repo-contained selected modules are invoked', async () => {
   const { root, calls, result } = await runFixture({
     files: { 'go.work': 'go 1.22\n\nuse sub\n', 'sub/go.mod': GO_MOD },
     modules: { sub: { status: 0, stdout: gosecDoc([]) } },
@@ -658,9 +676,230 @@ test('S2D-T35: go.work presence is disclosed; workspace members outside the repo
   try {
     assert.equal(calls.filter((c) => c.args.includes('./...')).length, 1);
     assert.equal(result.status, undefined);
-    assert.ok((result.limitations ?? []).some((l) => /go\.work present — workspace semantics are not assumed/.test(l)));
+    assert.ok((result.limitations ?? []).some((l) => /go\.work present — the scanner invokes only selected repository-contained module roots/.test(l)));
+    assert.ok((result.limitations ?? []).some((l) => /No claim is made that execution or inspection outside the repository is impossible/.test(l)));
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S2D-F01 — configured execution scope and attribution
+// ---------------------------------------------------------------------------
+
+test('S2D-T39: a narrow target INSIDE the root module selects the root module and admits the in-target observation', async () => {
+  const { root, calls, result } = await runFixture({
+    files: { 'go.mod': GO_MOD, 'src/main.go': 'package main\n' },
+    targets: ['src'],
+    modules: {
+      '.': { status: 1, stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'x', file: '__ROOT__/src/main.go', line: 7, column: 9 }], {}, { files: 4, lines: 5, nosec: 0, found: 1 }) },
+    },
+  });
+  try {
+    const runs = calls.filter((c) => c.args.includes('./...'));
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].cwd, root);
+    assert.equal(result.status, undefined);
+    assert.equal(result.findings?.length, 1, 'in-target root-module observation admitted');
+    assert.equal(result.findings?.[0]?.file, 'src/main.go');
+    assert.equal(result.counts?.analyzedFiles, 4, 'single-invocation count preserved');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T40: a target inside a nested module selects ONLY that nested module — root and unrelated siblings are never invoked', async () => {
+  const { root, calls, result } = await runFixture({
+    files: { 'go.mod': GO_MOD, 'sub/go.mod': GO_MOD, 'unrelated/go.mod': GO_MOD },
+    targets: ['sub'],
+    modules: {
+      sub: { status: 1, stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'x', file: '__ROOT__/sub/x.go', line: 3, column: 5 }]) },
+    },
+  });
+  try {
+    const runs = calls.filter((c) => c.args.includes('./...'));
+    assert.equal(runs.length, 1, 'only the nested module invoked');
+    assert.equal(runs[0].cwd, join(root, 'sub'));
+    assert.equal(result.findings?.length, 1);
+    assert.equal(result.status, undefined);
+    assert.ok((result.limitations ?? []).some((l) => /discovered 3 Go module\(s\); 1 intersect the configured targets/.test(l)));
+    assert.ok((result.limitations ?? []).some((l) => /NOT invoked \(outside configured scope\): \., unrelated/.test(l)));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T41: a target containing MULTIPLE module roots selects every module under it', async () => {
+  const { root, calls, result } = await runFixture({
+    files: { 'svc/go.mod': GO_MOD, 'svc/a/go.mod': GO_MOD, 'svc/b/go.mod': GO_MOD },
+    targets: ['svc'],
+    modules: { svc: { status: 0, stdout: gosecDoc([]) }, 'svc/a': { status: 0, stdout: gosecDoc([]) }, 'svc/b': { status: 0, stdout: gosecDoc([]) } },
+  });
+  try {
+    const runs = calls.filter((c) => c.args.includes('./...'));
+    assert.equal(runs.length, 3);
+    assert.deepEqual(runs.map((r) => relative(root, r.cwd)).sort(), ['svc', 'svc/a', 'svc/b']);
+    assert.equal(result.status, undefined);
+    assert.ok((result.limitations ?? []).some((l) => /invoked 3 of 3 selected Go module\(s\)/.test(l)));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T42: overlapping configured targets never duplicate an invocation', async () => {
+  const { root, calls, result } = await runFixture({
+    files: { 'svc/go.mod': GO_MOD, 'svc/a/go.mod': GO_MOD },
+    targets: ['svc', 'svc/a'],
+    modules: { svc: { status: 0, stdout: gosecDoc([]) }, 'svc/a': { status: 0, stdout: gosecDoc([]) } },
+  });
+  try {
+    const runs = calls.filter((c) => c.args.includes('./...'));
+    assert.equal(runs.length, 2, 'one invocation per module, never per target');
+    assert.deepEqual(runs.map((r) => relative(root, r.cwd)).sort(), ['svc', 'svc/a']);
+    assert.equal(result.status, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T43: a full-repository target preserves the authorized full-repository scan behavior (every module selected)', async () => {
+  const { root, calls, result } = await runFixture({
+    files: { 'go.mod': GO_MOD, 'sub/go.mod': GO_MOD, 'unrelated/go.mod': GO_MOD },
+    targets: [''],
+    modules: {
+      '.': { status: 1, stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'a', file: '__ROOT__/main.go', line: 7, column: 9 }]) },
+      sub: { status: 0, stdout: gosecDoc([]) },
+      unrelated: { status: 0, stdout: gosecDoc([]) },
+    },
+  });
+  try {
+    assert.equal(calls.filter((c) => c.args.includes('./...')).length, 3);
+    assert.equal(result.findings?.length, 1);
+    assert.equal(result.status, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T44: every discovered module outside the configured targets → typed excluded-by-scope, never executed', async () => {
+  const { root, calls, result } = await runFixture({
+    files: { 'sub/go.mod': GO_MOD, 'frontend/app.js': '// js\n' },
+    targets: ['frontend'],
+    modules: {},
+  });
+  try {
+    assert.equal(result.status, 'excluded-by-scope');
+    assert.equal(result.findings?.length, 0);
+    assert.equal(calls.length, 0, 'no probe, no invocation');
+    assert.match(result.reason ?? '', /every discovered Go module lies outside the configured targets/);
+    assert.ok((result.limitations ?? []).some((l) => /none intersects the configured targets/.test(l)));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S2D-F02 — analyzed-population integrity
+// ---------------------------------------------------------------------------
+
+test('S2D-T45: overlapping per-invocation declared populations are disclosed as a sum with possible overlap — never persisted', async () => {
+  const { root, result } = await runFixture({
+    files: { 'go.mod': GO_MOD, 'sub/go.mod': GO_MOD },
+    modules: {
+      // The root invocation over-reports into the nested module (real gosec
+      // behavior, demonstrated by the controlled fixture) — Stats.files=5
+      // and Stats.files=3 can therefore overlap.
+      '.': { status: 1, stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'a', file: '__ROOT__/main.go', line: 7, column: 9 }], {}, { files: 5, lines: 5, nosec: 0, found: 1 }) },
+      sub: { status: 1, stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'b', file: '__ROOT__/sub/x.go', line: 3, column: 5 }], {}, { files: 3, lines: 5, nosec: 0, found: 1 }) },
+    },
+  });
+  try {
+    assert.equal(result.status, undefined);
+    assert.equal(result.findings?.length, 2);
+    assert.equal(result.counts?.analyzedFiles, null, 'the overlapping sum is never persisted as a distinct count');
+    assert.ok((result.limitations ?? []).some((l) => /declared 8 analyzed file\(s\) across 2 module invocation\(s\) — the SUM/.test(l)));
+    assert.ok((result.limitations ?? []).some((l) => /distinct-file disjointness is NOT established \(invocations can overlap\)/.test(l)));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T46: the invocation count is never labeled as the valid-payload count', async () => {
+  const { root, result } = await runFixture({
+    files: { 'go.mod': GO_MOD, 'sub/go.mod': GO_MOD },
+    modules: { '.': { status: 0, stdout: gosecDoc([]) }, sub: { throw: 'spawn' } },
+  });
+  try {
+    assert.equal(result.status, 'partially-completed', 'the clean root module is usable evidence');
+    assert.ok((result.limitations ?? []).some((l) => /invoked 2 of 2 selected Go module\(s\) — 1 yielded a valid diagnostic payload/.test(l)));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S2D-F03 — discovery completeness and workspace applicability
+// ---------------------------------------------------------------------------
+
+test('S2D-T47: an unreadable relevant directory is disclosed as discovery incompleteness — never a clean run', async () => {
+  const { root, result } = await runFixture({
+    files: { 'go.mod': GO_MOD, 'locked/go.mod': GO_MOD },
+    prepare: (r) => chmodSync(join(r, 'locked'), 0o000),
+    modules: { '.': { status: 0, stdout: gosecDoc([]) } },
+  });
+  try {
+    chmodSync(join(root, 'locked'), 0o755);
+    assert.equal(result.status, 'partially-completed', 'usable evidence preserved, but discovery incompleteness is a blocker');
+    assert.ok((result.limitations ?? []).some((l) => /gosec module discovery incomplete — .*locked.* could not be read/.test(l)));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T48: an unreadable repository root is incomplete discovery — failed, never missing-prerequisite and never a clean basis', async () => {
+  const { root, calls, result } = await runFixture({
+    files: { 'go.mod': GO_MOD },
+    prepare: (r) => chmodSync(r, 0o000),
+    modules: {},
+  });
+  try {
+    chmodSync(root, 0o755);
+    assert.equal(result.status, 'failed');
+    assert.equal(result.findings?.length, 0);
+    assert.equal(calls.length, 0);
+    assert.match(result.reason ?? '', /module discovery incomplete/);
+    assert.ok(!(result.limitations ?? []).some((l) => /none was discovered/.test(l)), 'established absence is never claimed from incomplete discovery');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2D-T49: the bare-configuration applicability predicate recognizes nested-only Go modules via the same discovery responsibility', () => {
+  const nestedOnly = makeRepo({ 'sub/go.mod': GO_MOD });
+  const goSumOnly = makeRepo({ 'go.sum': 'placeholder\n' });
+  const empty = makeRepo({ 'README.md': 'no go here\n' });
+  try {
+    const cfg = /** @type {import('../src/types.mjs').ScanConfig} */ ({
+      version: 1,
+      engine: '>=0.1.0',
+      targets: ['.'],
+      languages: [],
+      enabledRules: [],
+      ruleParams: {},
+      exclude: [],
+      scoring: { weights: { security: 1, runtime: 1, architecture: 1, qa: 1 } },
+      quiz: undefined,
+    });
+    const ctx = /** @type {import('../src/types.mjs').RunContext} */ ({ repoRoot: nestedOnly, targets: [], stack: {}, log: () => {}, noteDisabled: () => {}, noteNotVerifiable: () => {} });
+    assert.equal(createGosecProvider().applicable(cfg, ctx), true, 'nested-only Go module applies even with no root go.mod');
+    const ctx2 = /** @type {import('../src/types.mjs').RunContext} */ ({ repoRoot: goSumOnly, targets: [], stack: {}, log: () => {}, noteDisabled: () => {}, noteNotVerifiable: () => {} });
+    assert.equal(createGosecProvider().applicable(cfg, ctx2), false, 'a go.sum-only root is not a module');
+    const ctx3 = /** @type {import('../src/types.mjs').RunContext} */ ({ repoRoot: empty, targets: [], stack: {}, log: () => {}, noteDisabled: () => {}, noteNotVerifiable: () => {} });
+    assert.equal(createGosecProvider().applicable(cfg, ctx3), false, 'no modules → not applicable');
+  } finally {
+    rmSync(nestedOnly, { recursive: true, force: true });
+    rmSync(goSumOnly, { recursive: true, force: true });
+    rmSync(empty, { recursive: true, force: true });
   }
 });
 
