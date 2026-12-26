@@ -149,27 +149,38 @@ export const csrfProvider = {
         reason: 'no cookie-based authentication detected — CSRF not applicable',
       };
     }
+    // S2C-F01: a recognized Go context alongside supported authentication is
+    // DISCLOSED — supported authentication evidence does not cover the Go
+    // portion; no Go cookie-auth inference from the Go marker alone.
+    const goContext = ctx.stack?.['go'] === true;
+    const goLimitation = 'Go application context recognized (Go module); Go-side cookie-based-authentication applicability is not established and CSRF inspection is not supported for Go stacks — supported authentication evidence does not cover the Go portion';
     if (auth.kind === 'builtin-protected') {
       ctx.log(`  CSRF built in (${auth.label}) — nothing to flag`);
       // C6A-R02: built-in protection never erases previously observed auth
       // inspection failures — they remain disclosed and keep the status
       // partial. (No evidence-scan phase runs here, so no counts are measured.)
-      return auth.incomplete
-        ? {
-            findings: [],
-            status: 'partially-completed',
-            reason: 'built-in CSRF protection retained; authentication evidence inspection incomplete (disclosed)',
-            limitations: [`CSRF protection built in (${auth.label}) — nothing to flag`, ...auth.limitations],
-          }
-        : { findings: [], limitations: [`CSRF protection built in (${auth.label}) — nothing to flag`] };
+      if (auth.incomplete || goContext) {
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: auth.incomplete
+            ? 'built-in CSRF protection retained; authentication evidence inspection incomplete (disclosed)'
+            : 'built-in CSRF protection retained; Go inspection unsupported (disclosed)',
+          limitations: [`CSRF protection built in (${auth.label}) — nothing to flag`, ...auth.limitations, ...(goContext ? [goLimitation] : [])],
+        };
+      }
+      return { findings: [], limitations: [`CSRF protection built in (${auth.label}) — nothing to flag`] };
     }
 
     const evidence = findCsrfEvidence(ctx.repoRoot, files);
     ctx.log(`  cookie auth: ${auth.label}; CSRF evidence: ${evidence.found ? 'yes' : 'no'}`);
 
     // C6A-R02: auth-phase and evidence-phase failures are both retained —
-    // positive evidence never erases an observed failure.
-    const merged = [...auth.limitations, ...evidence.limitations];
+    // positive evidence never erases an observed failure. S2C-F01: the Go
+    // limitation is disclosed alongside usable supported evidence.
+    const merged = goContext
+      ? [...auth.limitations, ...evidence.limitations, goLimitation]
+      : [...auth.limitations, ...evidence.limitations];
 
     if (evidence.found) {
       // Positive protection evidence preserved; early termination means only
@@ -206,7 +217,15 @@ export const csrfProvider = {
         counts: evidence.counts,
       };
     }
-    return { findings: [noCsrfFinding(auth, ctx)], counts: evidence.counts };
+    return goContext
+      ? {
+          findings: [noCsrfFinding(auth, ctx)],
+          status: 'partially-completed',
+          reason: 'CSRF-protection absence is not established for the Go portion — Go inspection unsupported (disclosed)',
+          limitations: merged,
+          counts: evidence.counts,
+        }
+      : { findings: [noCsrfFinding(auth, ctx)], counts: evidence.counts };
   },
 };
 

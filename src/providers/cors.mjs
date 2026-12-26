@@ -117,6 +117,15 @@ export const corsProvider = {
     // inspection coverage.
     /** @type {string[]} */
     const limitations = [...frameworkLimitations];
+    // S2C-F01: a recognized Go context alongside supported inspection must be
+    // DISCLOSED — supported-framework inspection does not cover the Go
+    // portion. Usable supported evidence stays; the Go limitation keeps the
+    // outcome partially-completed where usable evidence exists and is
+    // disclosed (never a manufactured partial) where none exists.
+    const goContext = ctx.stack?.['go'] === true;
+    if (goContext) {
+      limitations.push('Go application context recognized (Go module); Go-specific wildcard-CORS inspection is not supported — supported-framework inspection does not cover the Go portion');
+    }
     let eligible = 0;
     let analyzed = 0;
     let readFailures = 0;
@@ -178,7 +187,15 @@ export const corsProvider = {
         counts,
       };
     }
-    return { findings: [], counts };
+    return goContext
+      ? {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'wildcard-CORS absence is not established for the Go portion — Go inspection unsupported (disclosed)',
+          limitations,
+          counts,
+        }
+      : { findings: [], counts };
   },
 };
 

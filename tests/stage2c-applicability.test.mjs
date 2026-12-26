@@ -131,24 +131,113 @@ test('S2C-T03: established positive non-applicability is preserved (no server fr
   }
 });
 
-test('S2C-T04: mixed-language context — recognized Node framework inspection still runs; Go-side CSRF stays unsupported', async () => {
+const goHttpServer = `package main
+
+import (
+	"fmt"
+	"net/http"
+)
+
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok") })
+	_ = http.ListenAndServe(":8080", nil)
+}
+`;
+
+test('S2C-T04: mixed-language context — supported inspection runs AND the Go limitation is disclosed (S2C-F01)', async () => {
   const root = fixture({
     'package.json': '{"dependencies":{"express":"4.19.0"}}',
     'go.mod': 'module m\n\ngo 1.23\n',
     'src/app.js': 'const express = require("express");\nconst app = express();\napp.listen(3000);\n',
-    'src/main.go': 'package main\n\nfunc main() {}\n',
+    'src/main.go': goHttpServer,
   });
   try {
     const ctx = makeContext(root, true);
     const config = makeConfig();
+    for (const provider of [corsProvider, headersProvider, rateLimitProvider]) {
+      const r = /** @type {ProviderResult} */ (await provider.run(config, ctx));
+      assert.equal(r.status, 'partially-completed', `${provider.id}: usable supported evidence + Go limitation`);
+      assert.ok(
+        (r.limitations ?? []).some((l) => String(l).includes('supported-framework inspection does not cover the Go portion')),
+        `${provider.id} Go-portion disclosure missing: ${JSON.stringify(r.limitations)}`,
+      );
+    }
     const cors = /** @type {ProviderResult} */ (await corsProvider.run(config, ctx));
-    assert.ok(cors.status !== 'unsupported' && cors.status !== 'not-applicable', `cors: ${cors.status}`);
-    assert.ok((cors.counts?.eligibleFiles ?? 0) > 0, 'Node sources inspected');
+    assert.ok((cors.counts?.eligibleFiles ?? 0) > 0, 'measured populations preserved');
+    const headers = /** @type {ProviderResult} */ (await headersProvider.run(config, ctx));
+    assert.equal((headers.findings ?? []).length, 1, 'supported absence finding preserved');
     const csrf = /** @type {ProviderResult} */ (await csrfProvider.run(config, ctx));
     assert.equal(csrf.status, 'unsupported', 'Go-side cookie-auth applicability is not established');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('S2C-T15: mixed context with supported cookie authentication — CSRF keeps usable evidence and discloses the Go limitation', async () => {
+  const root = fixture({
+    'package.json': '{"dependencies":{"express":"4.19.0","express-session":"1.18.0"}}',
+    'go.mod': 'module m\n\ngo 1.23\n',
+    'src/app.js': "const express = require('express');\nconst session = require('express-session');\nconst app = express();\napp.use(session({ secret: 'x' }));\napp.listen(3000);\n",
+    'src/main.go': goHttpServer,
+  });
+  try {
+    const ctx = makeContext(root, true);
+    const config = makeConfig();
+    const csrf = /** @type {ProviderResult} */ (await csrfProvider.run(config, ctx));
+    assert.equal(csrf.status, 'partially-completed', 'usable supported cookie-auth evidence + Go limitation');
+    assert.equal((csrf.findings ?? []).length, 1, 'supported CSRF absence finding preserved');
+    assert.ok(
+      (csrf.limitations ?? []).some((l) => String(l).includes('supported authentication evidence does not cover the Go portion')),
+      JSON.stringify(csrf.limitations),
+    );
+    const cors = /** @type {ProviderResult} */ (await corsProvider.run(config, ctx));
+    assert.equal(cors.status, 'partially-completed');
+    assert.ok((cors.limitations ?? []).some((l) => String(l).includes('does not cover the Go portion')));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2C-T16: mixed context WITHOUT usable supported evidence never manufactures a partial outcome', async () => {
+  const root = fixture({
+    'package.json': '{"dependencies":{"express":"4.19.0"}}',
+    'go.mod': 'module m\n\ngo 1.23\n',
+    'src/app.js': 'const express = require("express");\n',
+    'src/main.go': goHttpServer,
+  });
+  try {
+    chmodSync(join(root, 'src', 'app.js'), 0o000);
+    chmodSync(join(root, 'src', 'main.go'), 0o000);
+    const ctx = makeContext(root, true);
+    const config = makeConfig();
+    for (const provider of [corsProvider, headersProvider, rateLimitProvider]) {
+      const r = /** @type {ProviderResult} */ (await provider.run(config, ctx));
+      assert.equal(r.status, 'failed', `${provider.id}: all eligible reads failed — no usable evidence, never partial`);
+      assert.ok(
+        (r.limitations ?? []).some((l) => String(l).includes('does not cover the Go portion')),
+        `${provider.id}: Go-portion disclosure still present: ${JSON.stringify(r.limitations)}`,
+      );
+    }
+    const csrf = /** @type {ProviderResult} */ (await csrfProvider.run(config, ctx));
+    assert.equal(csrf.status, 'unsupported', 'no cookie-auth evidence + Go context stays unsupported, not partial');
+  } finally {
+    chmodSync(join(root, 'src', 'app.js'), 0o644);
+    chmodSync(join(root, 'src', 'main.go'), 0o644);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2C-T17: mixed-context partial outcomes keep a qualified observation basis with the remaining limitation named', () => {
+  const executions = [
+    { provider: 'headers', status: 'partially-completed' },
+    { provider: 'csrf', status: 'partially-completed' },
+  ];
+  const summary = coverageSummary(/** @type {any} */ (executions), [], []);
+  assert.equal(summary.coverageUnestablished, false, 'usable supported evidence keeps an observation basis');
+  assert.deepEqual(summary.materialIncomplete.map((e) => e.state), ['completed partially', 'completed partially']);
+  const conditions = coverageConditions(summary);
+  assert.ok(conditions.includes('headers completed partially — verify this analysis separately before launch.'));
+  assert.ok(conditions.includes('csrf completed partially — verify this analysis separately before launch.'));
 });
 
 test('S2C-T05: existing NodeJS/TS framework inspection behavior is preserved', async () => {

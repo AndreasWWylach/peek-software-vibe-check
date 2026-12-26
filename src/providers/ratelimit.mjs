@@ -116,7 +116,14 @@ export const rateLimitProvider = {
 
     // C6A-R01: manifest inspection failures observed during framework
     // detection remain disclosed after applicability is established.
-    const merged = [...frameworkLimitations, ...evidence.limitations];
+    // S2C-F01: a recognized Go context alongside supported inspection is
+    // DISCLOSED — supported-framework inspection does not cover the Go
+    // portion; usable supported evidence keeps partial, no usable evidence
+    // never manufactures partial.
+    const goContext = ctx.stack?.['go'] === true;
+    const merged = goContext
+      ? [...frameworkLimitations, ...evidence.limitations, 'Go application context recognized (Go module); Go-specific rate-limiting inspection is not supported — supported-framework inspection does not cover the Go portion']
+      : [...frameworkLimitations, ...evidence.limitations];
 
     if (evidence.found) {
       // C6A-R02: positive evidence never erases observed failures — early
@@ -161,7 +168,15 @@ export const rateLimitProvider = {
           limitations: merged,
           counts: evidence.counts,
         }
-      : { findings: [noRateLimitingFinding(frameworks, ctx)], counts: evidence.counts };
+      : goContext
+        ? {
+            findings: [noRateLimitingFinding(frameworks, ctx)],
+            status: 'partially-completed',
+            reason: 'rate-limiting absence is not established for the Go portion — Go inspection unsupported (disclosed)',
+            limitations: merged,
+            counts: evidence.counts,
+          }
+        : { findings: [noRateLimitingFinding(frameworks, ctx)], counts: evidence.counts };
   },
 };
 

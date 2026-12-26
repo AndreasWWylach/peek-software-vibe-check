@@ -92,7 +92,14 @@ export const headersProvider = {
 
     // C6A-R01: manifest inspection failures observed during framework
     // detection remain disclosed after applicability is established.
-    const merged = [...frameworkLimitations, ...evidence.limitations];
+    // S2C-F01: a recognized Go context alongside supported inspection is
+    // DISCLOSED — supported-framework inspection does not cover the Go
+    // portion; usable supported evidence keeps partial, no usable evidence
+    // never manufactures partial.
+    const goContext = ctx.stack?.['go'] === true;
+    const merged = goContext
+      ? [...frameworkLimitations, ...evidence.limitations, 'Go application context recognized (Go module); Go-specific security-header inspection is not supported — supported-framework inspection does not cover the Go portion']
+      : [...frameworkLimitations, ...evidence.limitations];
 
     if (evidence.found) {
       // C6A-R02: positively observed evidence and observed inspection failures
@@ -138,7 +145,15 @@ export const headersProvider = {
           limitations: merged,
           counts: evidence.counts,
         }
-      : { findings: [noHeadersFinding(frameworks, ctx)], counts: evidence.counts };
+      : goContext
+        ? {
+            findings: [noHeadersFinding(frameworks, ctx)],
+            status: 'partially-completed',
+            reason: 'security-header absence is not established for the Go portion — Go inspection unsupported (disclosed)',
+            limitations: merged,
+            counts: evidence.counts,
+          }
+        : { findings: [noHeadersFinding(frameworks, ctx)], counts: evidence.counts };
   },
 };
 
