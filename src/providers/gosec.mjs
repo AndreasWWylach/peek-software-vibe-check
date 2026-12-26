@@ -657,8 +657,9 @@ export function createGosecProvider(deps = {}) {
         const remainingMs = Math.max(0, GOSEC_MODULE_BUDGET_MS - (now() - budgetStart));
         // D02 disclosure: every per-module invocation (or refusal) is
         // logged with its remaining budget — execution evidence, never
-        // hidden state.
-        const relLabel = singleModule ? '.' : module.relative;
+        // hidden state. The label is the ACTUAL module root ('.' only for a
+        // repository-root module).
+        const relLabel = module.relative;
         if (remainingMs < GOSEC_MIN_MODULE_BUDGET_MS) {
           budgetExhausted = true;
           ctx.log(`  gosec: module ${relLabel} not executed — ${remainingMs} ms remaining below the ${GOSEC_MIN_MODULE_BUDGET_MS} ms minimum floor`);
