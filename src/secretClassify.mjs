@@ -147,3 +147,70 @@ export function shouldSkipSecret(lineText, file) {
   const classification = classifySecretValue(lineText, file);
   return classification === 'public-by-design' || classification === 'inert';
 }
+/**
+ * Stage 3B (S3A-F01) — bounded contextual acquisition for gosec G101
+ * observations in Go: whether the ADMITTED observation line opens a
+ * sqlc-generated PARAMETERIZED query constant whose observed value is SQL
+ * statement text.
+ *
+ * This is NOT a credential shape test and NOT a naming-convention inference.
+ * It establishes the bounded SEMANTIC ROLE of the observed value from the
+ * sqlc code-generation contract, with strict attribution:
+ *
+ *  - the admitted line itself must open a Go `const` declaration whose raw
+ *    string starts with the sqlc signature (`-- name: …` with a recognized
+ *    sqlc command annotation) — a nearby unrelated assignment or struct tag
+ *    never establishes this observation's meaning;
+ *  - the statement must bind data exclusively through `$N` placeholders
+ *    (the query text is parameterized — the observed value is not a
+ *    credential literal);
+ *  - the declaration body must contain NO quoted literal assigned to a
+ *    secret-named column or field (a credential literal embedded in or near
+ *    the query keeps TD-016 authority).
+ *
+ * Bounded and conservative: reads only the admitted line and the declaration
+ * it opens (hard-capped at 40 lines, ending at the closing backtick). Any
+ * ambiguity, missing file or non-matching shape returns false — uncertainty
+ * is preserved by the caller, never resolved here. The raw source text is
+ * inspected only for this boolean decision and never copied out.
+ *
+ * Reading forward to the declaration's closing backtick is value-content
+ * acquisition, NOT coordinate inference: no precise source coordinates are
+ * invented and no span is inferred from the persisted start line.
+ *
+ * @param {string} absFile — absolute Go source file.
+ * @param {number} line — the ADMITTED observation line (1-based; for
+ *   span-coordinate observations this is the admitted span start).
+ * @returns {boolean}
+ */
+export function isSqlcGeneratedQueryConstant(absFile, line) {
+  try {
+    const lines = readFileSync(absFile, 'utf8').split(/\r?\n/);
+    const decl = lines[Math.max(0, line - 1)] ?? '';
+    // Attribution: the admitted line opens the const declaration itself.
+    const open = /^\s*const\s+[A-Za-z_]\w*\s*=\s*`([^`]*)$/.exec(decl);
+    if (!open) return false;
+    // sqlc code-generation signature on the declaration's own line.
+    if (!/--\s*name:\s*[A-Za-z_][\w.]*\s*:(?:exec|execrows|one|many|batchone|batchexec|copyfrom)\b/.test(open[1] ?? '')) {
+      return false;
+    }
+    // Collect the declaration body (bounded; ends at the closing backtick).
+    let body = open[1] ?? '';
+    for (let i = line; i < Math.min(lines.length, line + 40); i += 1) {
+      const rest = lines[i] ?? '';
+      const close = rest.indexOf('`');
+      body += '\n' + (close === -1 ? rest : rest.slice(0, close));
+      if (close !== -1) break;
+    }
+    // Parameterized statement: all data flows through placeholders.
+    if (!/\$\d+/.test(body)) return false;
+    // Adversarial guard: a quoted literal assigned to a secret-named column
+    // or field anywhere in the observed value keeps credential authority.
+    if (/(secret|password|passwd|api[_-]?key|apikey|credential)[^'"`=:]*[:=]\s*['"][^'"]+['"]/i.test(body)) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -39,7 +39,7 @@
  * authoritative assessment.
  */
 import { isAbsolute, join } from 'node:path';
-import { readLine } from './secretClassify.mjs';
+import { isSqlcGeneratedQueryConstant, readLine } from './secretClassify.mjs';
 import { severityRank } from './scoring.mjs';
 
 /** @typedef {import('./types.mjs').Finding} Finding */
@@ -638,10 +638,45 @@ export function applySourceContext(finding, repoRoot) {
   // evidence-supported non-credential material — a genuinely weak hardcoded
   // credential can have exactly the same lexical shape. G101 observations now
   // flow through the standard transitional assessment path (reported, scored,
-  // investigate — never mandatory correction, never non-defect). Contextual
-  // G101 classification (Vergo/PlatformKit) remains an unresolved obligation.
-  if (finding.teardownId !== 'TD-008' || finding.line == null || finding.assessment) return finding;
+  // investigate — never mandatory correction, never non-defect). Stage 3B
+  // implemented the bounded subset below: non-credential authority ONLY for
+  // attributable, semantic evidence (S3A-F01 — syntactic shape is not
+  // semantic proof; every other family retains unresolved authority).
+  if (finding.assessment) return finding;
+  if (finding.line == null) return finding;
   const abs = isAbsolute(finding.file) ? finding.file : join(repoRoot, finding.file);
+
+  // Stage 3B (S3A-F01): gosec G101 carrying a TD-016 assignment — the
+  // observed value's semantic role must be ESTABLISHED, never inferred from
+  // naming or shape. Only the sqlc-generated parameterized query-constant
+  // family currently has attributable bounded evidence (the acquisition
+  // helper establishes attribution and role from the source itself).
+  if (
+    finding.teardownId === 'TD-016' &&
+    finding.source?.provider === 'gosec' &&
+    finding.source?.ruleId === 'G101' &&
+    isSqlcGeneratedQueryConstant(abs, finding.line)
+  ) {
+    finding.assessment = {
+      disposition: 'informational',
+      mode: 'none',
+      confidence: 'high',
+      artifactRole: 'production',
+      rationale: 'The observed value is a sqlc-generated parameterized SQL query constant (sqlc code-generation signature, $N placeholders) — the source establishes the value as SQL statement text, not a credential (non-credential-constant).',
+      evidence: {
+        origin: 'application-evidence',
+        proposition: 'non-credential-constant',
+        trustBoundary: 'unknown',
+        limitations: [
+          'Establishes the role of the observed query-text value only — a credential literal embedded in the query body keeps TD-016 authority, and unrelated nearby assignments or struct tags establish nothing about this observation.',
+        ],
+      },
+      confirmation: 'observation',
+    };
+    return finding;
+  }
+
+  if (finding.teardownId !== 'TD-008') return finding;
   const lineText = readLine(abs, finding.line);
   if (!/\.DB\(\)\.(?:Query|QueryRow|Exec|Where)\b/.test(lineText)) return finding;
   finding.assessment = {
