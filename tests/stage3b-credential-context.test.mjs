@@ -115,7 +115,7 @@ test('S3B-B01-2: sqlc-generated parameterized SQL query — non-defect (value ro
     assert.equal(authorityOf(finding), 'non-defect', 'the observed value is SQL statement text, not a credential');
     assert.equal(finding.assessment?.mode, 'none');
     assert.equal(finding.assessment?.evidence?.proposition, 'non-credential-constant');
-    assert.match(finding.assessment?.rationale ?? '', /sqlc-generated parameterized SQL query constant/);
+    assert.match(finding.assessment?.rationale ?? '', /parameterized UPDATE statement declared with a sqlc-style annotation/);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
@@ -340,6 +340,146 @@ test('S3B-B03-2: unresolved controls preserve investigation authority, score and
     const readiness = countCodeReadiness([finding]);
     assert.equal(readiness.criticalUnresolved, 1, 'readiness investigation condition preserved');
     assert.equal(readiness.criticalDefects, 0, 'never a verified defect');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S3B-F01/F02 closure — principal counterexamples and acquisition controls
+// ---------------------------------------------------------------------------
+
+/** Recognizer-only outcome (acquisition contract) without downstream noise.
+ * @param {string} content
+ * @param {string} marker
+ */
+function recognizes(content, marker) {
+  const f = fixture('q.sql.go', content);
+  try {
+    return isSqlcGeneratedQueryConstant(join(f.root, f.file), f.lineOf(marker));
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}
+
+test('S3B-F01-A: principal Control A — intended parameterized UPDATE is recognized', () => {
+  const content = 'package repo\n\nconst updatePassword = `-- name: UpdatePassword :exec\nUPDATE users SET password_hash = $2 WHERE id = $1\n`\n';
+  const f = fixture('q.sql.go', content);
+  try {
+    assert.equal(isSqlcGeneratedQueryConstant(join(f.root, f.file), f.lineOf('const updatePassword')), true);
+    const finding = assess(g101(f.file, f.lineOf('const updatePassword')), f.root);
+    assert.equal(authorityOf(finding), 'non-defect');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('S3B-F01-B: principal Control B — positional INSERT containing a credential literal is rejected', () => {
+  const content = "package repo\n\nconst insertPassword = `-- name: InsertPassword :exec\nINSERT INTO users (id, password)\nVALUES ($1, 'synthetic-test-password')\n`\n";
+  assert.equal(recognizes(content, 'const insertPassword'), false, 'INSERT is outside the restricted grammar');
+  const f = fixture('q.sql.go', content);
+  try {
+    const finding = assess(g101(f.file, f.lineOf('const insertPassword')), f.root);
+    assert.equal(authorityOf(finding), 'unresolved');
+    assert.notEqual(finding.assessment?.evidence?.proposition, 'non-credential-constant');
+    assert.equal(finding.assessment?.mode, 'investigate');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('S3B-F01-C: principal Control C — credential expression (concat) is rejected', () => {
+  const content = "package repo\n\nconst updatePassword = `-- name: UpdatePassword :exec\nUPDATE users\nSET password = concat('synthetic-', 'password')\nWHERE id = $1\n`\n";
+  assert.equal(recognizes(content, 'const updatePassword'), false, 'expressions and quoted literals are outside the restricted grammar');
+  const f = fixture('q.sql.go', content);
+  try {
+    const finding = assess(g101(f.file, f.lineOf('const updatePassword')), f.root);
+    assert.equal(authorityOf(finding), 'unresolved');
+    assert.equal(finding.assessment?.mode, 'investigate');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('S3B-F01-D: principal Control D — a placeholder appearing only in a comment is not parameterization', () => {
+  const content = 'package repo\n\nconst updatePassword = `-- name: UpdatePassword :exec\n-- Example parameter: $1\nUPDATE users SET password = DEFAULT\n`\n';
+  assert.equal(recognizes(content, 'const updatePassword'), false, 'placeholder-shaped text in comments establishes nothing');
+  const f = fixture('q.sql.go', content);
+  try {
+    const finding = assess(g101(f.file, f.lineOf('const updatePassword')), f.root);
+    assert.equal(authorityOf(finding), 'unresolved');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('S3B-F02-E: an unterminated declaration is rejected (no closing backtick)', () => {
+  const content = 'package repo\n\nconst updatePassword = `-- name: UpdatePassword :exec\nUPDATE users SET password = $1\n';
+  assert.equal(recognizes(content, 'const updatePassword'), false);
+});
+
+test('S3B-F02-F: a closing delimiter beyond the acquisition bound is rejected', () => {
+  const lines = ['package repo', '', 'const updatePassword = `-- name: UpdatePassword :exec'];
+  for (let i = 0; i < 45; i += 1) lines.push(`UPDATE users SET password_hash = $${i + 1} WHERE id = $1`);
+  lines.push('`');
+  const f = fixture('q.sql.go', lines.join('\n'));
+  try {
+    assert.equal(isSqlcGeneratedQueryConstant(join(f.root, f.file), 3), false, 'acquisition bound exceeded before termination');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('S3B-F02-G: credential-bearing content beyond the acquisition bound is rejected', () => {
+  const lines = ['package repo', '', 'const updatePassword = `-- name: UpdatePassword :exec'];
+  for (let i = 0; i < 44; i += 1) lines.push(`UPDATE users SET password_hash = $${i + 1} WHERE id = $1`);
+  lines.push('UPDATE users SET password = "secret123"');
+  lines.push('`');
+  const f = fixture('q.sql.go', lines.join('\n'));
+  try {
+    assert.equal(isSqlcGeneratedQueryConstant(join(f.root, f.file), 3), false, 'content beyond the bound never demotes');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('S3B-F02-H: declaration-shaped text inside a block comment is rejected', () => {
+  const content = 'package repo\n\n/*\nconst updatePassword = `-- name: UpdatePassword :exec\nUPDATE users SET password_hash = $2 WHERE id = $1\n`\n*/\n';
+  assert.equal(recognizes(content, 'const updatePassword'), false, 'comment-internal text is not a declaration');
+});
+
+test('S3B-F02-I: declaration-shaped text inside another raw string is rejected', () => {
+  const content = 'package repo\n\nconst outer = `\nconst updatePassword = `-- name: UpdatePassword :exec\nUPDATE users SET password_hash = $2 WHERE id = $1\n`\n`\n';
+  assert.equal(recognizes(content, 'const updatePassword'), false, 'a nested raw-string body is not an attributable declaration');
+});
+
+test('S3B-F02-J: ambiguous declaration attribution (single-line const) is rejected', () => {
+  const content = 'package repo\n\nconst updatePassword = `-- name: UpdatePassword :exec UPDATE users SET password = $1`\n';
+  assert.equal(recognizes(content, 'const updatePassword'), false, 'only a declaration opened on the admitted line and completed below is supported');
+});
+
+test('S3B-F02-K: rejected/ambiguous controls never carry a non-credential proposition (downstream)', () => {
+  const content = 'package repo\n\nconst updatePassword = `-- name: UpdatePassword :exec\nUPDATE users SET password = DEFAULT\n`\n';
+  const f = fixture('q.sql.go', content);
+  try {
+    const finding = assess(g101(f.file, f.lineOf('const updatePassword')), f.root);
+    assert.equal(finding.assessment?.evidence?.proposition, 'pattern-matched');
+    assert.notEqual(finding.assessment?.evidence?.proposition, 'non-credential-constant');
+    assert.equal(authorityOf(finding), 'unresolved', 'existing investigation authority preserved');
+    assert.deepEqual(selectScoredCodeFindings([finding]), [finding], 'score eligibility preserved');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('S3B-F02-L: the assessment assigns no production role from query-structure recognition (role unknown; test role preserved)', () => {
+  const f = fixture('password_resets.sql.go', SQLC_QUERY);
+  try {
+    const finding = assess(g101(f.file, f.lineOf('const updateUserPassword')), f.root);
+    assert.equal(finding.assessment?.artifactRole, 'unknown', 'production relevance is unestablished — role stays unknown');
+    const inTest = { ...g101(f.file, f.lineOf('const updateUserPassword')), inTests: true };
+    applySourceContext(inTest, f.root);
+    assert.equal(inTest.assessment?.artifactRole, 'test', 'established test-artifact evidence is preserved');
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }

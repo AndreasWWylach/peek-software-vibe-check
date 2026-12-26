@@ -150,31 +150,35 @@ export function shouldSkipSecret(lineText, file) {
 /**
  * Stage 3B (S3A-F01) — bounded contextual acquisition for gosec G101
  * observations in Go: whether the ADMITTED observation line opens a
- * sqlc-generated PARAMETERIZED query constant whose observed value is SQL
- * statement text.
+ * parameterized UPDATE query constant declared with a sqlc-style annotation.
  *
- * This is NOT a credential shape test and NOT a naming-convention inference.
- * It establishes the bounded SEMANTIC ROLE of the observed value from the
- * sqlc code-generation contract, with strict attribution:
+ * The evidence contract is POSITIVELY RESTRICTED (S3B-F01 closure), never a
+ * negative blacklist of SQL shapes:
  *
- *  - the admitted line itself must open a Go `const` declaration whose raw
- *    string starts with the sqlc signature (`-- name: …` with a recognized
- *    sqlc command annotation) — a nearby unrelated assignment or struct tag
- *    never establishes this observation's meaning;
- *  - the statement must bind data exclusively through `$N` placeholders
- *    (the query text is parameterized — the observed value is not a
- *    credential literal);
- *  - the declaration body must contain NO quoted literal assigned to a
- *    secret-named column or field (a credential literal embedded in or near
- *    the query keeps TD-016 authority).
+ *  - S3B-F02 complete acquisition: the declaration's closing backtick MUST
+ *    be encountered within a hard acquisition bound — an unterminated
+ *    declaration, a delimiter beyond the bound, incomplete source or an
+ *    ambiguous declaration establishes nothing;
+ *  - attribution: the admitted line itself must open the `const` declaration
+ *    (`^\s*const NAME = \``), it must not sit inside a block comment or
+ *    another raw string (bounded delimiter scan — Go raw strings cannot
+ *    contain backticks), and the sqlc-style annotation
+ *    (`-- name: … :exec`) must be on the declaration's own line;
+ *  - the supported query grammar is a deliberately restricted subset —
+ *    exactly ONE `UPDATE <table> SET <col> = $N (, <col> = $N)*
+ *    (WHERE <col> = $N (AND <col> = $N)*)?` statement, case-insensitive,
+ *    after stripping SQL `--` line comments;
+ *  - NO quoted literal (`'…'` or `"…"`) may occur anywhere in the
+ *    comment-stripped declaration body.
  *
- * Bounded and conservative: reads only the admitted line and the declaration
- * it opens (hard-capped at 40 lines, ending at the closing backtick). Any
- * ambiguity, missing file or non-matching shape returns false — uncertainty
- * is preserved by the caller, never resolved here. The raw source text is
- * inspected only for this boolean decision and never copied out.
+ * INSERT/SELECT/expressions/concat/multiple statements and every other SQL
+ * shape are NOT recognized — they preserve unresolved authority. The
+ * annotation is NOT independently established generated provenance, and no
+ * artifact role is assigned here (the assessment records the existing role
+ * evidence or `unknown`).
  *
- * Reading forward to the declaration's closing backtick is value-content
+ * Raw source text is inspected only for this boolean decision and never
+ * copied out. Reading forward to the closing backtick is value-content
  * acquisition, NOT coordinate inference: no precise source coordinates are
  * invented and no span is inferred from the persisted start line.
  *
@@ -190,27 +194,94 @@ export function isSqlcGeneratedQueryConstant(absFile, line) {
     // Attribution: the admitted line opens the const declaration itself.
     const open = /^\s*const\s+[A-Za-z_]\w*\s*=\s*`([^`]*)$/.exec(decl);
     if (!open) return false;
-    // sqlc code-generation signature on the declaration's own line.
-    if (!/--\s*name:\s*[A-Za-z_][\w.]*\s*:(?:exec|execrows|one|many|batchone|batchexec|copyfrom)\b/.test(open[1] ?? '')) {
-      return false;
-    }
-    // Collect the declaration body (bounded; ends at the closing backtick).
+    // Restricted signature: :exec UPDATEs only (no wider sqlc family claim).
+    if (!/--\s*name:\s*[A-Za-z_][\w.]*\s*:exec\b/.test(open[1] ?? '')) return false;
+    // The declaration line must not sit inside a block comment or another
+    // raw string (bounded delimiter scan over the preceding source).
+    if (insideCommentOrRawString(lines, line - 2)) return false;
+    // S3B-F02 complete acquisition: the closing backtick MUST be found
+    // within the bound. Anything else establishes nothing.
     let body = open[1] ?? '';
-    for (let i = line; i < Math.min(lines.length, line + 40); i += 1) {
+    let closed = false;
+    const limit = Math.min(lines.length, line + 40);
+    for (let i = line; i < limit; i += 1) {
       const rest = lines[i] ?? '';
       const close = rest.indexOf('`');
       body += '\n' + (close === -1 ? rest : rest.slice(0, close));
-      if (close !== -1) break;
+      if (close !== -1) {
+        closed = true;
+        break;
+      }
     }
-    // Parameterized statement: all data flows through placeholders.
-    if (!/\$\d+/.test(body)) return false;
-    // Adversarial guard: a quoted literal assigned to a secret-named column
-    // or field anywhere in the observed value keeps credential authority.
-    if (/(secret|password|passwd|api[_-]?key|apikey|credential)[^'"`=:]*[:=]\s*['"][^'"]+['"]/i.test(body)) {
-      return false;
-    }
-    return true;
+    if (!closed) return false;
+    // Positive restricted grammar over the comment-stripped body.
+    const stripped = body
+      .split('\n')
+      .map((l) => l.replace(/--.*$/, ''))
+      .join('\n');
+    // No quoted literal may occur anywhere in the observed value.
+    if (/'[^']*'|"[^"]*"/.test(stripped)) return false;
+    return SQLC_UPDATE_EXEC_RE.test(stripped);
   } catch {
     return false;
   }
+}
+
+/**
+ * The deliberately restricted positive query grammar (S3B-F01 closure):
+ * exactly one UPDATE statement binding data only through positional
+ * placeholders. Everything else is unsupported — unresolved authority.
+ */
+const SQLC_UPDATE_EXEC_RE =
+  /^\s*UPDATE\s+[A-Za-z_][\w$.]*\s+SET\s+[A-Za-z_][\w$.]*\s*=\s*\$\d+(?:\s*,\s*[A-Za-z_][\w$.]*\s*=\s*\$\d+)*(?:\s+WHERE\s+[A-Za-z_][\w$.]*\s*=\s*\$\d+(?:\s+AND\s+[A-Za-z_][\w$.]*\s*=\s*\$\d+)*)?\s*$/i;
+
+/**
+ * Bounded delimiter scan over the source lines BEFORE the declaration line:
+ * tracks block comments, raw strings (backticks — Go raw strings cannot
+ * contain backticks, so toggling is exact) and double-quoted strings
+ * (escaping honored). Returns whether the declaration line sits inside a
+ * block comment or an unterminated raw/interpreted string.
+ * @param {string[]} lines — all source lines.
+ * @param {number} upToIndex — last 0-based line index to include.
+ * @returns {boolean}
+ */
+function insideCommentOrRawString(lines, upToIndex) {
+  let inBlock = false;
+  let inRaw = false;
+  let inDq = false;
+  for (let i = 0; i <= upToIndex; i += 1) {
+    const text = lines[i] ?? '';
+    for (let j = 0; j < text.length; j += 1) {
+      const ch = text[j];
+      const next = text[j + 1];
+      if (inBlock) {
+        if (ch === '*' && next === '/') {
+          inBlock = false;
+          j += 1;
+        }
+        continue;
+      }
+      if (inRaw) {
+        if (ch === '`') inRaw = false;
+        continue;
+      }
+      if (inDq) {
+        if (ch === '\\') {
+          j += 1;
+          continue;
+        }
+        if (ch === '"') inDq = false;
+        continue;
+      }
+      if (ch === '/' && next === '/') break; // line comment — rest of line
+      if (ch === '/' && next === '*') {
+        inBlock = true;
+        j += 1;
+        continue;
+      }
+      if (ch === '`') inRaw = true;
+      else if (ch === '"') inDq = true;
+    }
+  }
+  return inBlock || inRaw || inDq;
 }

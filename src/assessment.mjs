@@ -648,9 +648,10 @@ export function applySourceContext(finding, repoRoot) {
 
   // Stage 3B (S3A-F01): gosec G101 carrying a TD-016 assignment — the
   // observed value's semantic role must be ESTABLISHED, never inferred from
-  // naming or shape. Only the sqlc-generated parameterized query-constant
+  // naming or shape. Only the restricted parameterized-UPDATE-constant
   // family currently has attributable bounded evidence (the acquisition
-  // helper establishes attribution and role from the source itself).
+  // helper establishes attribution, complete declaration acquisition and
+  // the positively restricted query grammar from the source itself).
   if (
     finding.teardownId === 'TD-016' &&
     finding.source?.provider === 'gosec' &&
@@ -661,14 +662,18 @@ export function applySourceContext(finding, repoRoot) {
       disposition: 'informational',
       mode: 'none',
       confidence: 'high',
-      artifactRole: 'production',
-      rationale: 'The observed value is a sqlc-generated parameterized SQL query constant (sqlc code-generation signature, $N placeholders) — the source establishes the value as SQL statement text, not a credential (non-credential-constant).',
+      // S3B-F02 closure: no production artifact role is assigned from query
+      // structure recognition — the established role evidence is preserved
+      // (test files keep 'test'); otherwise the role stays UNKNOWN because
+      // production relevance is unestablished.
+      artifactRole: finding.inTests === true ? 'test' : 'unknown',
+      rationale: 'The observed value is a parameterized UPDATE statement declared with a sqlc-style annotation (restricted grammar: UPDATE … SET col = $N …; no quoted literals; declaration fully acquired) — the source establishes the value as SQL statement text binding data only through positional placeholders, not a credential (non-credential-constant). The annotation is NOT independently established generated provenance.',
       evidence: {
         origin: 'application-evidence',
         proposition: 'non-credential-constant',
         trustBoundary: 'unknown',
         limitations: [
-          'Establishes the role of the observed query-text value only — a credential literal embedded in the query body keeps TD-016 authority, and unrelated nearby assignments or struct tags establish nothing about this observation.',
+          'Establishes the role of the observed value under a positively restricted grammar only — INSERT/SELECT/expressions/concat, quoted literals anywhere in the value, unterminated declarations and ambiguous contexts keep TD-016 authority; unrelated nearby assignments or struct tags establish nothing about this observation; production relevance of the artifact is unestablished.',
         ],
       },
       confirmation: 'observation',
