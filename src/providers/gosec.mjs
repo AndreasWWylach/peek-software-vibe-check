@@ -75,9 +75,16 @@
  * Legacy export `parseGosecJson` preserves the historical loose-attribution
  * parse contract (provider fixtures).
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
-import { commandAvailable, resolveBinary, runCommandCapture } from '../proc.mjs';
+import {
+  DEFAULT_TIMEOUT_MS,
+  ProviderSpawnError,
+  ProviderTimeoutError,
+  commandAvailable,
+  resolveBinary,
+  runCommandCapture,
+} from '../proc.mjs';
 import { enrichTeardowns } from '../catalog.mjs';
 import {
   REPRESENTATION_BOUNDS,
@@ -146,6 +153,72 @@ const HARDCODED_SECRET_LINE_RE =
 const VERSION_OUTPUT_MAX = 80;
 const VERSION_RE = /^Version: (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/m;
 
+// --- Stage 2D (nested Go module discovery and execution) ---
+
+/**
+ * S2A-Q05: ONE cumulative execution budget per gosec provider run — NOT one
+ * per discovered module. Reuses the established per-invocation budget
+ * semantics (`DEFAULT_TIMEOUT_MS`) as the cumulative ceiling.
+ */
+export const GOSEC_MODULE_BUDGET_MS = DEFAULT_TIMEOUT_MS;
+
+/**
+ * Minimum remaining budget required to start a further module invocation.
+ * A module whose remaining budget is below this threshold is NOT executed
+ * and is disclosed as such (never a silent skip).
+ */
+export const GOSEC_MIN_MODULE_BUDGET_MS = 10_000;
+
+/** Directories never traversed during module discovery (go tooling conventions + containment hygiene). */
+const DISCOVERY_SKIP_DIRS = new Set(['vendor', 'testdata', 'node_modules', '.git']);
+
+/**
+ * One discovered Go module root (Stage 2D D01).
+ * @typedef {Object} DiscoveredGoModule
+ * @property {string} root — absolute normalized module root (the go.mod directory).
+ * @property {string} relative — repo-relative module root path ('.' for the repository root).
+ */
+
+/**
+ * Discover Go module roots within the repository (D01). Bounded static
+ * filesystem walk from the repository root: real directories only (symlinked
+ * directories are never traversed — containment and traversal restriction),
+ * `vendor`/`testdata`/`node_modules`/`.git` subtrees skipped, results
+ * deduplicated by absolute path and ordered deterministically (repository
+ * root first, then lexicographic). go.work presence is RECORDED but never
+ * parsed: workspace semantics are not assumed and workspace members outside
+ * the repository are never executed (S2A-Q07 — discovery is not execution).
+ * @param {string} repoRoot — normalized absolute repository root.
+ * @returns {{ modules: DiscoveredGoModule[]; goWork: boolean }}
+ */
+export function discoverGoModules(repoRoot) {
+  const root = normalize(repoRoot);
+  /** @type {Set<string>} */
+  const found = new Set();
+  let goWork = false;
+  /** @param {string} dir */
+  const visit = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === 'go.work' && entry.isFile() && dir === root) goWork = true;
+      if (entry.name === 'go.mod' && entry.isFile()) found.add(dir);
+      if (entry.isDirectory() && !DISCOVERY_SKIP_DIRS.has(entry.name)) {
+        visit(join(dir, entry.name));
+      }
+    }
+  };
+  visit(root);
+  const modules = [...found]
+    .sort((a, b) => (a === root ? -1 : b === root ? 1 : a.localeCompare(b)))
+    .map((abs) => /** @type {DiscoveredGoModule} */ ({ root: abs, relative: abs === root ? '.' : relative(root, abs).replace(/^[/\\]+/, '') }));
+  return { modules, goWork };
+}
+
 /**
  * One admitted gosec issue (original evidence).
  * @typedef {Object} GosecAdmittedItem
@@ -170,8 +243,9 @@ const VERSION_RE = /^Version: (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/m;
  * @property {number} golangErrors — typed package errors from `Golang errors`.
  * @property {number} golangErrorsMalformed — non-array members of the container.
  * @property {number} unattributable — valid issues outside the repository.
- * @property {number} outOfScope — repo-contained issues whose nearest go.mod is NOT the root module's (B1-F01 membership).
- * @property {number} membershipUnestablished — repo-contained issues with no root go.mod to establish membership against.
+ * @property {number} outOfScope — repo-contained issues whose nearest go.mod is NOT the invoking module's (S2A-Q06 invocation-specific membership).
+ * @property {number} outOfTarget — repo- and module-contained issues outside every configured target (S2A-Q06 target gate; never execution isolation).
+ * @property {number} membershipUnestablished — repo-contained issues with no go.mod to establish membership against.
  * @property {number} severityUnsupported — retained issues whose severity is outside the accepted map (authority-restricted).
  * @property {number} truncated — titles bounded (RC-5).
  * @property {number} messagesBounded — advisory messages actually truncated (RC-5).
@@ -186,9 +260,14 @@ const VERSION_RE = /^Version: (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,40})?)$/m;
  * order-independent; structural admission on the original shape.
  * @param {string} stdout
  * @param {string} repoRoot — normalized absolute repository root.
+ * @param {{ moduleRoot?: string; targets?: string[] }} [opts] Stage 2D invocation
+ *   context: `moduleRoot` = the module root of THIS invocation
+ *   (invocation-specific membership, S2A-Q06; defaults to the repository
+ *   root for the historical single-module contract), `targets` = the
+ *   configured target paths for the out-of-target attribution gate.
  * @returns {GosecAnalysis}
  */
-export function analyzeGosecOutput(stdout, repoRoot) {
+export function analyzeGosecOutput(stdout, repoRoot, opts = {}) {
   const text = String(stdout ?? '').trim();
   /** @type {GosecAnalysis} */
   const analysis = {
@@ -201,6 +280,7 @@ export function analyzeGosecOutput(stdout, repoRoot) {
     golangErrorsMalformed: 0,
     unattributable: 0,
     outOfScope: 0,
+    outOfTarget: 0,
     membershipUnestablished: 0,
     severityUnsupported: 0,
     truncated: 0,
@@ -271,6 +351,10 @@ export function analyzeGosecOutput(stdout, repoRoot) {
 
   const root = normalize(repoRoot);
   const rootBoundary = root.endsWith(sep) ? root : root + sep;
+  const moduleRoot = normalize(opts.moduleRoot ?? repoRoot);
+  const targets = opts.targets ?? null;
+  /** @type {string[] | null} */
+  const normalizedTargets = targets === null || targets.length === 0 ? null : targets.map((t) => normalize(t));
 
   for (const entry of issues) {
     analysis.entries += 1;
@@ -327,22 +411,38 @@ export function analyzeGosecOutput(stdout, repoRoot) {
       continue;
     }
 
-    // B1-F01/MC03: boundary membership is bounded STATIC module-boundary
-    // evidence — the nearest enclosing go.mod must be the root module's.
-    // It does NOT establish the analyzer's actual runtime package
-    // membership under `./...` (which remains unverified). No subprocess
-    // discovery; bounded filesystem lookups only.
-    const rootHasGoMod = existsSync(join(root, 'go.mod'));
+    // B1-F01/MC03 (Stage 2D S2A-Q06): boundary membership is bounded STATIC
+    // module-boundary evidence — the nearest enclosing go.mod must be THIS
+    // invocation's module root. It does NOT establish the analyzer's actual
+    // runtime package membership under `./...` (which remains unverified).
+    // No subprocess discovery; bounded filesystem lookups only.
+    const rootHasGoMod = existsSync(join(moduleRoot, 'go.mod'));
     if (!rootHasGoMod) {
-      // go.sum-only prerequisite: membership cannot be established —
-      // represented explicitly, never equated to containment.
+      // go.sum-only or otherwise module-less invocation context: membership
+      // cannot be established — represented explicitly, never equated to
+      // containment.
       analysis.membershipUnestablished += 1;
       continue;
     }
     const nearestModule = nearestGoModAbove(dirname(/** @type {string} */ (normalized)), root);
-    if (nearestModule !== null && nearestModule !== root) {
-      // Nested module: NOT in the submitted root-module `./...` scope.
+    if (nearestModule !== moduleRoot) {
+      // A different module's observation: NOT this invocation's scope.
       analysis.outOfScope += 1;
+      continue;
+    }
+
+    // S2A-Q06 target gate: observations outside every configured target are
+    // excluded with explicit accounting — module-level `./...` execution can
+    // extend beyond configured targets, and output filtering is NEVER
+    // presented as execution isolation. The gate applies only to NESTED-module
+    // invocations: a root-module invocation (`./...` from the repository root)
+    // covers exactly the repository — root-level source files (e.g. a root
+    // main.go) are in scope and never silently dropped (no silently unchecked
+    // code).
+    const normalizedAbs = /** @type {string} */ (normalized);
+    const rootModuleInvocation = moduleRoot === root;
+    if (!rootModuleInvocation && normalizedTargets !== null && !normalizedTargets.some((t) => normalizedAbs === t || normalizedAbs.startsWith(t + sep))) {
+      analysis.outOfTarget += 1;
       continue;
     }
 
@@ -380,13 +480,13 @@ export function analyzeGosecOutput(stdout, repoRoot) {
   // separate tooling population, disclosed, never in the finding equations).
   // Exclusions (attribution, membership) are part of the retained/excluded
   // partition — a failed reconciliation is never silent (B1-R05).
-  const validApplication = analysis.retained.length + analysis.unattributable + analysis.outOfScope + analysis.membershipUnestablished;
+  const validApplication = analysis.retained.length + analysis.unattributable + analysis.outOfScope + analysis.outOfTarget + analysis.membershipUnestablished;
   const stream = {
     admission: { raw: analysis.entries, validApplication, tooling: 0, malformed: analysis.malformed },
     retention: {
       validApplication,
       retained: analysis.retained.length,
-      excluded: analysis.unattributable + analysis.outOfScope + analysis.membershipUnestablished,
+      excluded: analysis.unattributable + analysis.outOfScope + analysis.outOfTarget + analysis.membershipUnestablished,
     },
   };
   const reconciliation = reconcilePopulations([stream]);
@@ -487,14 +587,15 @@ async function probeGosecVersion(probeRunner, cwd) {
 /**
  * Create the gosec provider over injectable runner seams (production uses
  * `runCommandCapture`; deterministic fixtures inject scripted runners).
- * @param {{ attemptRunner?: (command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; stderr?: string; signal?: string | null }>; probeRunner?: (command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }> }} [deps]
+ * @param {{ attemptRunner?: (command: string, args: string[], opts: { cwd?: string; timeoutMs?: number }) => Promise<{ status?: number | null; stdout?: string; stderr?: string; signal?: string | null }>; probeRunner?: (command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }>; now?: () => number }} [deps]
  * @returns {Provider}
  */
 export function createGosecProvider(deps = {}) {
   const attemptRunner =
     deps.attemptRunner ??
-    /** @type {(command: string, args: string[], opts: { cwd?: string }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }>} */ (runCommandCapture);
+    /** @type {(command: string, args: string[], opts: { cwd?: string; timeoutMs?: number }) => Promise<{ status?: number | null; stdout?: string; signal?: string | null }>} */ (runCommandCapture);
   const probeRunner = deps.probeRunner ?? attemptRunner;
+  const now = deps.now ?? (() => Date.now());
 
   /** @type {Provider} */
   const provider = {
@@ -511,32 +612,25 @@ export function createGosecProvider(deps = {}) {
         ctx !== undefined &&
         (existsSync(join(ctx.repoRoot, 'go.mod')) || existsSync(join(ctx.repoRoot, 'go.sum')))),
     async run(_config, ctx) {
-      // Prerequisite (typed non-execution): gosec needs a Go module at the
-      // repo root (`./...` resolves from the module root; subdir modules are
-      // a documented limitation).
-      if (!existsSync(join(ctx.repoRoot, 'go.mod')) && !existsSync(join(ctx.repoRoot, 'go.sum'))) {
-        ctx.log('  no go.mod/go.sum at repo root — prerequisite unavailable, the analyzer did not execute');
+      // D01: bounded module discovery (never execution). Discovery is a
+      // static filesystem walk; the execution plan below is explicit.
+      const discovery = discoverGoModules(ctx.repoRoot);
+      const modules = discovery.modules;
+      if (modules.length === 0) {
+        ctx.log('  no Go module (go.mod) discovered within the repository — prerequisite unavailable, the analyzer did not execute');
         return {
           findings: [],
           status: 'missing-prerequisite',
-          reason: 'no go.mod/go.sum at repo root — the analyzer did not execute',
-          limitations: ['gosec requires a Go module at the repository root; modules in subdirectories are not supported (documented limitation)'],
+          reason: 'no Go module (go.mod) discovered within the repository — the analyzer did not execute',
+          limitations: ['gosec requires at least one Go module (go.mod) within the repository; none was discovered (Stage 2D documented limitation)'],
           completeness: 'unknown',
           semanticContext: 'unknown',
           counts: { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null },
         };
       }
 
-      // B1-D01: `gosec -fmt json ./...` (non-quiet) — log headers on stderr,
-      // pure JSON on stdout; clean runs emit a JSON payload (never empty).
-      const capture = await attemptRunner('gosec', ['-fmt', 'json', './...'], { cwd: ctx.repoRoot });
-      const outcome = classifyProcessOutcome(capture.status, capture.signal);
-      const compatible =
-        outcome.conclusion === 'zero-exit' ||
-        (outcome.conclusion === 'non-zero-exit' && outcome.status === 1);
       const launcher = resolveBinary('gosec');
       const version = await probeGosecVersion(probeRunner, ctx.repoRoot);
-
       const identity = () => ({
         binary: launcher.path,
         version,
@@ -550,114 +644,219 @@ export function createGosecProvider(deps = {}) {
       };
       const nullCounts = { eligibleFiles: null, analyzedFiles: null, skippedFiles: null, executedRules: null };
 
-      // B1-R01: C1 precedence gates EVIDENCE ADMISSION — an incompatible
-      // process outcome admits NO payload, whatever it contains.
-      if (!compatible) {
-        return {
-          findings: [],
-          status: 'failed',
-          reason: `gosec invocation outcome: ${outcome.reason}`,
-          limitations: [`gosec invocation outcome: ${outcome.reason}`, ...identityLimitations()],
-          completeness: 'unknown',
-          semanticContext: 'unknown',
-          counts: nullCounts,
-          effectiveIdentity: identity(),
-        };
+      // D02 (S2A-Q05): ONE cumulative 120 s execution budget per provider
+      // run. Sequential invocations only; each invocation receives the
+      // REMAINING budget, never a fresh full budget.
+      const budgetStart = now();
+      /** @typedef {{ module: DiscoveredGoModule; state: 'completed' | 'not-executed' | 'timeout' | 'spawn-failed'; capture: { status?: number | null; stdout?: string; signal?: string | null } | null; outcome: ReturnType<typeof classifyProcessOutcome> | null; reason: string | null; remainingAtStart: number }} ModuleRun */
+      /** @type {ModuleRun[]} */
+      const runs = [];
+      let budgetExhausted = false;
+      for (const module of modules) {
+        const remainingMs = Math.max(0, GOSEC_MODULE_BUDGET_MS - (now() - budgetStart));
+        if (remainingMs < GOSEC_MIN_MODULE_BUDGET_MS) {
+          budgetExhausted = true;
+          runs.push({
+            module,
+            state: 'not-executed',
+            capture: null,
+            outcome: null,
+            reason: `cumulative execution budget exhausted (${remainingMs} ms remaining below the ${GOSEC_MIN_MODULE_BUDGET_MS} ms minimum)`,
+            remainingAtStart: remainingMs,
+          });
+          continue;
+        }
+        let capture = null;
+        /** @type {'completed' | 'timeout' | 'spawn-failed'} */
+        let state = 'completed';
+        let errorText = null;
+        try {
+          capture = await attemptRunner('gosec', ['-fmt', 'json', './...'], { cwd: module.root, timeoutMs: remainingMs });
+        } catch (err) {
+          if (err instanceof ProviderTimeoutError) {
+            state = 'timeout';
+            errorText = String(/** @type {Error} */ (err).message ?? 'timeout');
+          } else if (err instanceof ProviderSpawnError) {
+            state = 'spawn-failed';
+            errorText = String(/** @type {Error} */ (err).message ?? 'could not spawn');
+          } else {
+            state = 'spawn-failed';
+            errorText = String(err instanceof Error ? err.message : err);
+          }
+        }
+        runs.push({
+          module,
+          state,
+          capture: /** @type {ModuleRun['capture']} */ (capture),
+          outcome: capture ? classifyProcessOutcome(capture.status, capture.signal) : null,
+          reason: errorText,
+          remainingAtStart: remainingMs,
+        });
       }
 
-      const analysis = analyzeGosecOutput(capture.stdout ?? '', ctx.repoRoot);
+      // D04 (S2A-Q07): discovery is not execution — the per-module results
+      // below distinguish not-executed, timeout, spawn-failed, incompatible
+      // outcomes and analyzed populations explicitly.
+      const singleModule = modules.length === 1;
+      /** @param {string} rel */
+      const modulePrefix = (rel) => (singleModule ? '' : `module ${rel}: `);
 
-      // B1-R04: EMPTY STDOUT / unusable payload NEVER establishes a
-      // successful clean analysis — and never establishes partial completion.
-      if (analysis.output !== 'valid-object') {
-        return {
-          findings: [],
-          status: 'failed',
-          reason: `gosec produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`,
-          limitations: [
-            `gosec produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`,
-            ...identityLimitations(),
-          ],
-          completeness: 'unknown',
-          semanticContext: 'unknown',
-          counts: nullCounts,
-          effectiveIdentity: identity(),
-        };
-      }
-
+      /** @type {Finding[]} */
+      const findings = [];
       /** @type {string[]} */
       const blockers = [];
-      // B1-R03: malformed tooling-evidence containers are blockers — never
-      // silently measured zero.
-      if (analysis.golangState === 'malformed-container') {
-        blockers.push('gosec Golang errors population is not a JSON object — tooling evidence malformed, excluded');
-      }
-      if (analysis.golangErrorsMalformed > 0) {
-        blockers.push(`gosec ${analysis.golangErrorsMalformed} malformed Golang error entrie(s) — tooling evidence invalid, excluded`);
-      }
-      // B1-D02: Golang type errors are an actual tooling failure, recognized
-      // independently of application findings.
-      if (analysis.golangErrors > 0) {
-        blockers.push(`gosec ${analysis.golangErrors} Golang type error(s) — package analysis skipped, findings unestablished`);
-      }
-      if (analysis.malformed > 0) {
-        blockers.push(`gosec ${analysis.malformed} malformed issue entrie(s) — excluded, never findings`);
-      }
-      if (analysis.unattributable > 0) {
-        blockers.push(`gosec ${analysis.unattributable} issue entrie(s) could not be attributed to the repository — excluded`);
-      }
-      if (analysis.outOfScope > 0) {
-        blockers.push(`gosec ${analysis.outOfScope} issue entrie(s) outside the root-module package scope — excluded (B1-F01 membership)`);
-      }
-      if (analysis.membershipUnestablished > 0) {
-        blockers.push(`gosec ${analysis.membershipUnestablished} issue entrie(s) with unestablished package-scope membership — excluded (B1-F01)`);
-      }
-      // B1-R05: a failed population reconciliation participates in the
-      // declared integrity outcome.
-      if (!analysis.partitionReconciled) {
-        blockers.push('gosec issue populations do not reconcile — accounting unestablished');
-      }
-
       /** @type {string[]} */
-      const limitations = [...blockers];
-      if (analysis.golangState === 'absent') {
-        limitations.push('gosec Golang errors population absent — type errors not measurable (uncertainty preserved)');
-      }
-      if (analysis.severityUnsupported > 0) {
-        limitations.push(`gosec ${analysis.severityUnsupported} issue entrie(s) with unsupported severity — restricted to advisory hygiene, no teardown authority (B1-R06)`);
-      }
-      if (analysis.truncated > 0) {
-        limitations.push(`gosec ${analysis.truncated} finding title(s) bounded to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
-      }
-      if (analysis.messagesBounded > 0) {
-        limitations.push(`gosec ${analysis.messagesBounded} finding message(s) bounded to ${REPRESENTATION_BOUNDS.message} chars for safe storage`);
-      }
-      if (analysis.span > 0) {
-        limitations.push(`gosec ${analysis.span} span-coordinate issue entrie(s) attributed to the span start line — end-line precision not represented`);
-      }
-      limitations.push('gosec package scope is a root-level module (./...); nested modules are not analyzed (documented limitation)');
-      limitations.push('gosec membership is bounded static module-boundary evidence (nearest go.mod) — the analyzer\'s actual runtime package membership is not independently verified (MC03)');
-      if (analysis.analyzedFiles !== null) {
-        limitations.push(`gosec declared ${analysis.analyzedFiles} analyzed file(s) — analyzer-declared, never eligible-file coverage or complete-analysis evidence`);
-      }
-      limitations.push(...identityLimitations());
+      const infoLimitations = [];
+      let validModules = 0;
+      let cleanModules = 0;
+      let entriesSum = 0;
+      let malformedSum = 0;
+      let validAppSum = 0;
+      let retainedSum = 0;
+      let excludedSum = 0;
+      let declaredFilesSum = 0;
+      let declaredFilesModules = 0;
 
-      const findings = analysis.retained.map((item) => toFinding(item, ctx.repoRoot));
-      // MC01: partial completion requires USABLE analysis evidence — tooling
-      // failures with nothing retained are a FAILED run; zero retained
-      // findings alone never implies failure (a clean zero-findings run stays
-      // a normal completed-without-findings outcome).
-      const usableEvidence = findings.length > 0;
+      for (const run of runs) {
+        const p = modulePrefix(run.module.relative);
+        if (run.state === 'not-executed') {
+          blockers.push(`gosec ${p}not executed — ${run.reason}`);
+          continue;
+        }
+        if (run.state === 'timeout') {
+          blockers.push(`gosec ${p}invocation exceeded the remaining cumulative budget — no usable evidence from this invocation`);
+          infoLimitations.push(`gosec ${p}invocation timed out under the cumulative budget (${run.remainingAtStart} ms remaining) — usable evidence from other completed modules is preserved`);
+          continue;
+        }
+        if (run.state === 'spawn-failed') {
+          blockers.push(`gosec ${p}invocation could not execute — ${String(run.reason).slice(0, 200)}`);
+          continue;
+        }
+        const outcome = run.outcome;
+        const compatible =
+          outcome !== null &&
+          (outcome.conclusion === 'zero-exit' || (outcome.conclusion === 'non-zero-exit' && outcome.status === 1));
+        if (!compatible) {
+          // B1-R01: C1 precedence gates EVIDENCE ADMISSION per invocation.
+          blockers.push(`gosec ${p}invocation outcome: ${outcome === null ? 'unclassified' : outcome.reason}`);
+          continue;
+        }
+
+        const analysis = analyzeGosecOutput(run.capture?.stdout ?? '', ctx.repoRoot, { moduleRoot: run.module.root, targets: ctx.targets });
+        // B1-R04: EMPTY STDOUT / unusable payload NEVER establishes a
+        // successful clean analysis — and never establishes partial completion.
+        if (analysis.output !== 'valid-object') {
+          blockers.push(`gosec ${p}produced no usable diagnostic payload (${analysis.reason}) — analysis extent unestablished`);
+          continue;
+        }
+        validModules += 1;
+        entriesSum += analysis.entries;
+        malformedSum += analysis.malformed;
+        retainedSum += analysis.retained.length;
+        validAppSum += analysis.retained.length + analysis.unattributable + analysis.outOfScope + analysis.outOfTarget + analysis.membershipUnestablished;
+        excludedSum += analysis.unattributable + analysis.outOfScope + analysis.outOfTarget + analysis.membershipUnestablished;
+
+        const moduleBlockersBefore = blockers.length;
+        if (analysis.golangState === 'malformed-container') {
+          blockers.push(`gosec ${p}Golang errors population is not a JSON object — tooling evidence malformed, excluded`);
+        }
+        if (analysis.golangErrorsMalformed > 0) {
+          blockers.push(`gosec ${p}${analysis.golangErrorsMalformed} malformed Golang error entrie(s) — tooling evidence invalid, excluded`);
+        }
+        if (analysis.golangErrors > 0) {
+          blockers.push(`gosec ${p}${analysis.golangErrors} Golang type error(s) — package analysis skipped, findings unestablished`);
+        }
+        if (analysis.malformed > 0) {
+          blockers.push(`gosec ${p}${analysis.malformed} malformed issue entrie(s) — excluded, never findings`);
+        }
+        if (analysis.unattributable > 0) {
+          blockers.push(`gosec ${p}${analysis.unattributable} issue entrie(s) could not be attributed to the repository — excluded`);
+        }
+        if (analysis.outOfScope > 0) {
+          blockers.push(`gosec ${p}${analysis.outOfScope} issue entrie(s) outside this invocation's module scope — excluded (S2A-Q06 membership)`);
+        }
+        if (analysis.outOfTarget > 0) {
+          blockers.push(`gosec ${p}${analysis.outOfTarget} issue entrie(s) outside configured targets — excluded (S2A-Q06 target gate, never execution isolation)`);
+        }
+        if (analysis.membershipUnestablished > 0) {
+          blockers.push(`gosec ${p}${analysis.membershipUnestablished} issue entrie(s) with unestablished module membership — excluded`);
+        }
+        if (!analysis.partitionReconciled) {
+          blockers.push(`gosec ${p}issue populations do not reconcile — accounting unestablished`);
+        }
+        if (analysis.golangState === 'absent') {
+          infoLimitations.push(`gosec ${p}Golang errors population absent — type errors not measurable (uncertainty preserved)`);
+        }
+        if (analysis.severityUnsupported > 0) {
+          infoLimitations.push(`gosec ${p}${analysis.severityUnsupported} issue entrie(s) with unsupported severity — restricted to advisory hygiene, no teardown authority (B1-R06)`);
+        }
+        if (analysis.truncated > 0) {
+          infoLimitations.push(`gosec ${p}${analysis.truncated} finding title(s) bounded to ${REPRESENTATION_BOUNDS.title} chars for safe representation`);
+        }
+        if (analysis.messagesBounded > 0) {
+          infoLimitations.push(`gosec ${p}${analysis.messagesBounded} finding message(s) bounded to ${REPRESENTATION_BOUNDS.message} chars for safe storage`);
+        }
+        if (analysis.span > 0) {
+          infoLimitations.push(`gosec ${p}${analysis.span} span-coordinate issue entrie(s) attributed to the span start line — end-line precision not represented`);
+        }
+        if (analysis.analyzedFiles !== null) {
+          declaredFilesSum += analysis.analyzedFiles;
+          declaredFilesModules += 1;
+        }
+        for (const item of analysis.retained) {
+          findings.push(toFinding(item, ctx.repoRoot));
+        }
+        if (blockers.length === moduleBlockersBefore && analysis.retained.length === 0) {
+          cleanModules += 1;
+        }
+      }
+
+      // D04: declared populations are per-module analyzer declarations. The
+      // sum is disclosed as exactly that — disjoint by module membership,
+      // never eligible-file coverage or complete-analysis evidence.
+      if (declaredFilesModules > 0) {
+        infoLimitations.push(`gosec declared ${declaredFilesSum} analyzed file(s) across ${declaredFilesModules} module invocation(s) — the SUM of per-module analyzer-declared counts (disjoint by module membership), never eligible-file coverage or complete-analysis evidence`);
+      }
+      if (budgetExhausted) {
+        const notExecuted = runs.filter((r) => r.state === 'not-executed').length;
+        infoLimitations.push(`gosec ${notExecuted} module(s) not executed — cumulative ${GOSEC_MODULE_BUDGET_MS / 1000} s execution budget exhausted (one budget per provider run, S2A-Q05)`);
+      }
+      if (discovery.goWork) {
+        infoLimitations.push('go.work present — workspace semantics are not assumed and workspace members outside the repository are never executed; repository-contained modules are executed individually');
+      }
+      if (modules.length > 1) {
+        infoLimitations.push(`gosec executed ${validModules} of ${modules.length} discovered Go module(s) — per-module invocations with invocation-specific module membership (S2A-Q06)`);
+      }
+      infoLimitations.push("gosec membership is bounded static module-boundary evidence (nearest go.mod) — the analyzer's actual runtime package membership is not independently verified (MC03)");
+      infoLimitations.push('gosec module-level ./... execution can extend beyond configured targets — observations outside configured targets are excluded with explicit accounting, never presented as execution isolation');
+      infoLimitations.push(...identityLimitations());
+
+      // RC-2: combined population reconciliation across the executed modules.
+      if (validModules > 0) {
+        const stream = {
+          admission: { raw: entriesSum, validApplication: validAppSum, tooling: 0, malformed: malformedSum },
+          retention: { validApplication: validAppSum, retained: retainedSum, excluded: excludedSum },
+        };
+        if (reconcilePopulations([stream]).reconciled !== true) {
+          blockers.push('gosec issue populations do not reconcile — accounting unestablished');
+        }
+      }
+
+      // D05: the overall outcome derives from ACTUAL invocation results.
+      // A clean zero-finding module is usable evidence; a failed, timed-out
+      // or not-executed module without usable evidence never manufactures a
+      // successful or partial observation basis.
+      const usableEvidence = findings.length > 0 || cleanModules > 0;
       return {
         findings: await enrichTeardowns(findings),
         status: blockers.length > 0 ? (usableEvidence ? 'partially-completed' : 'failed') : undefined,
         reason: blockers.length > 0 && !usableEvidence ? `gosec produced no usable analysis evidence: ${blockers[0]}` : undefined,
-        limitations: [...new Set(limitations)],
+        limitations: [...new Set([...blockers, ...infoLimitations])],
         completeness: 'unknown',
         semanticContext: 'unknown',
         counts: {
           eligibleFiles: null,
-          analyzedFiles: analysis.analyzedFiles,
+          analyzedFiles: declaredFilesModules > 0 ? declaredFilesSum : null,
           skippedFiles: null,
           executedRules: null,
         },

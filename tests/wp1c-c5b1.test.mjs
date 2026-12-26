@@ -548,12 +548,16 @@ test('B1 gosec MT55 (R02/B1-F01): nested-module files are outside the root-modul
   assert.equal(result.findings?.length, 1, 'only the root-module issue admitted');
   assert.equal(result.findings?.[0]?.file, 'main.go');
   assert.equal(result.status, 'partially-completed');
-  assert.ok((result.limitations ?? []).some((l) => /outside the root-module package scope/.test(l)));
+  assert.ok((result.limitations ?? []).some((l) => /outside this invocation's module scope/.test(l)), 'Stage 2D re-anchor: invocation-specific membership wording (S2A-Q06)');
   assert.ok(!(result.limitations ?? []).some((l) => /do not reconcile/.test(l)), 'populations reconcile (MT57 negative control)');
 });
 
-test('B1 gosec (R02/B1-F01): no root go.mod (go.sum-only prerequisite) → membership explicitly UNESTABLISHED', async () => {
-  const { result } = await runGosec({
+test('B1 gosec (R02/B1-F01): no root go.mod (go.sum-only root) → no discoverable module → typed missing-prerequisite, never executed', async () => {
+  // Stage 2D contract evolution (re-anchored from the Stage 2B fixture):
+  // module discovery is go.mod-based. A go.sum-only root has no module root
+  // to invoke from, so the analyzer is NOT executed — the previous
+  // module-less invocation with per-issue unestablished membership is gone.
+  const { result, calls } = await runGosec({
     languages: ['go'],
     probe: { status: 0, stdout: 'Version: 2.30.0\n', signal: null },
     create: ['go.sum'],
@@ -564,9 +568,10 @@ test('B1 gosec (R02/B1-F01): no root go.mod (go.sum-only prerequisite) → membe
       stdout: gosecDoc([{ rule_id: 'G204', severity: 'MEDIUM', confidence: 'HIGH', details: 'x', file: '__ROOT__/main.go', line: 7, column: 9 }]),
     }],
   });
-  assert.equal(result.findings?.length, 0, 'membership uncertainty is never equated to containment (B1-F01)');
-  assert.equal(result.status, 'failed', 'nothing usable retained — never partial completion (MC01)');
-  assert.ok((result.limitations ?? []).some((l) => /unestablished package-scope membership/.test(l)));
+  assert.equal(result.status, 'missing-prerequisite', 'no module discovered — the analyzer did not execute');
+  assert.equal(result.findings?.length, 0);
+  assert.equal(calls.length, 0, 'no invocation attempted without a module root');
+  assert.ok((result.limitations ?? []).some((l) => /none was discovered/.test(l)));
 });
 
 test('B1 gosec MT56 (R03): a non-object Golang errors container is malformed tooling evidence — never a measured zero', async () => {
