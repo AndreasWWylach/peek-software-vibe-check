@@ -101,6 +101,24 @@ export const headersProvider = {
       ? [...frameworkLimitations, ...evidence.limitations, 'Go application context recognized (Go module); Go-specific security-header inspection is not supported — supported-framework inspection does not cover the Go portion']
       : [...frameworkLimitations, ...evidence.limitations];
 
+    // S2C-F01-B (M01/M02): zero eligible inputs — framework recognition alone
+    // is NOT usable inspection evidence (S2A-Q04). No absence finding over an
+    // uninspected population, never a partial or completed basis.
+    if (evidence.eligible === 0 && evidence.analyzed === 0 && evidence.readFailures === 0) {
+      return goContext
+        ? {
+            findings: [],
+            status: 'unsupported',
+            reason: 'no eligible inputs and Go-specific security-header inspection is not supported — no usable inspection evidence established',
+            limitations: merged,
+          }
+        : {
+            findings: [],
+            status: 'not-applicable',
+            reason: 'no eligible inputs for the recognized server framework — security-header inspection not applicable (nothing to inspect)',
+          };
+    }
+
     if (evidence.found) {
       // C6A-R02: positively observed evidence and observed inspection failures
       // are independent facts — failures observed before the legitimate early

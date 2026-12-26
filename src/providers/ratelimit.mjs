@@ -125,6 +125,24 @@ export const rateLimitProvider = {
       ? [...frameworkLimitations, ...evidence.limitations, 'Go application context recognized (Go module); Go-specific rate-limiting inspection is not supported — supported-framework inspection does not cover the Go portion']
       : [...frameworkLimitations, ...evidence.limitations];
 
+    // S2C-F01-B (M01/M02): zero eligible inputs — framework recognition alone
+    // is NOT usable inspection evidence (S2A-Q04). No absence finding over an
+    // uninspected population, never a partial or completed basis.
+    if (evidence.eligible === 0 && evidence.analyzed === 0 && evidence.readFailures === 0) {
+      return goContext
+        ? {
+            findings: [],
+            status: 'unsupported',
+            reason: 'no eligible inputs and Go-specific rate-limiting inspection is not supported — no usable inspection evidence established',
+            limitations: merged,
+          }
+        : {
+            findings: [],
+            status: 'not-applicable',
+            reason: 'no eligible inputs for the recognized server framework — rate-limiting inspection not applicable (nothing to inspect)',
+          };
+    }
+
     if (evidence.found) {
       // C6A-R02: positive evidence never erases observed failures — early
       // termination is preserved, but failures observed before it remain

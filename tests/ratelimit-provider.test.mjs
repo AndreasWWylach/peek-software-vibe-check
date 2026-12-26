@@ -73,12 +73,14 @@ test('stays silent on Python limiter usage (slowapi)', async () => {
   assert.equal(findings.length, 0);
 });
 
-test('flags a Flask app with no limiter as advisory', async () => {
+test('a Flask manifest with no eligible inputs is not-applicable — no absence claim over an uninspected population', async () => {
+  // S2C-F01-B (M01/M02): framework recognition alone is not usable inspection
+  // evidence — zero eligible inputs produce a typed non-applicability, never
+  // an absence finding over nothing inspected.
   const findings = await runFixture((root) => {
     writeFileSync(join(root, 'requirements.txt'), 'flask==3.0\n');
   });
-  assert.equal(findings.length, 1);
-  assert.equal(findings[0]?.source.ruleId, 'no-rate-limiting');
+  assert.equal(findings.length, 0);
 });
 
 test('stays silent on committed nginx limit_req config', async () => {

@@ -182,6 +182,25 @@ export const csrfProvider = {
       ? [...auth.limitations, ...evidence.limitations, goLimitation]
       : [...auth.limitations, ...evidence.limitations];
 
+    // S2C-F01-B (M01/M02): zero eligible evidence inputs — cookie-auth
+    // recognition alone is NOT usable protection evidence (S2A-Q04). No
+    // absence finding over an uninspected population, never a partial or
+    // completed basis.
+    if (evidence.eligible === 0 && evidence.analyzed === 0 && evidence.readFailures === 0 && evidence.boundExceeded === 0) {
+      return goContext
+        ? {
+            findings: [],
+            status: 'unsupported',
+            reason: 'no eligible evidence inputs and Go-side CSRF inspection is not supported — no usable inspection evidence established',
+            limitations: merged,
+          }
+        : {
+            findings: [],
+            status: 'not-applicable',
+            reason: 'no eligible evidence inputs for the recognized authentication context — CSRF inspection not applicable (nothing to inspect)',
+          };
+    }
+
     if (evidence.found) {
       // Positive protection evidence preserved; early termination means only
       // a prefix of the evidence population was visited — counts omitted

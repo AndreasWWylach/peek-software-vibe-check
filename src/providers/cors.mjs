@@ -157,6 +157,24 @@ export const corsProvider = {
     }
 
     const counts = { eligibleFiles: eligible, analyzedFiles: analyzed, skippedFiles: readFailures + boundExceeded };
+    // S2C-F01-B (M01/M02): zero eligible/scannable inputs — framework
+    // recognition alone is NOT usable inspection evidence (S2A-Q04). No
+    // finding, never a partially-completed or completed observation basis;
+    // the Go limitation stays disclosed when a Go context exists.
+    if (eligible === 0 && analyzed === 0 && readFailures === 0 && boundExceeded === 0) {
+      return goContext
+        ? {
+            findings: [],
+            status: 'unsupported',
+            reason: 'no scannable supported inputs and Go-specific wildcard-CORS inspection is not supported — no usable inspection evidence established',
+            limitations,
+          }
+        : {
+            findings: [],
+            status: 'not-applicable',
+            reason: 'no scannable inputs for the recognized server framework — wildcard-CORS inspection not applicable (nothing to inspect)',
+          };
+    }
     if (findings.length > 0) {
       return limitations.length > 0
         ? { findings, status: 'partially-completed', reason: 'positive wildcard evidence retained; inspection incomplete (disclosed)', limitations, counts }

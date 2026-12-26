@@ -240,6 +240,67 @@ test('S2C-T17: mixed-context partial outcomes keep a qualified observation basis
   assert.ok(conditions.includes('csrf completed partially — verify this analysis separately before launch.'));
 });
 
+test('S2C-T18: zero-eligible-input mixed context never manufactures a partial basis (S2C-F01-B M01)', async () => {
+  // Express manifest + express-session + go.mod, but ONLY Go source — no
+  // scannable supported inputs and no hosting config (eligible = 0).
+  const root = fixture({
+    'package.json': '{"dependencies":{"express":"4.19.0","express-session":"1.18.0"}}',
+    'go.mod': 'module m\n\ngo 1.23\n',
+    'src/main.go': goHttpServer,
+  });
+  try {
+    const ctx = makeContext(root, true);
+    const config = makeConfig();
+    for (const provider of [corsProvider, headersProvider, rateLimitProvider, csrfProvider]) {
+      const r = /** @type {ProviderResult} */ (await provider.run(config, ctx));
+      assert.equal(r.status, 'unsupported', `${provider.id}: zero eligible inputs + Go context must not manufacture partial`);
+      assert.equal((r.findings ?? []).length, 0, `${provider.id}: no absence finding over an uninspected population`);
+      assert.ok(
+        (r.limitations ?? []).some((l) => String(l).includes('not supported')),
+        `${provider.id}: Go limitation retained: ${JSON.stringify(r.limitations)}`,
+      );
+    }
+    const executions = [
+      { provider: 'cors', status: 'unsupported' },
+      { provider: 'headers', status: 'unsupported' },
+      { provider: 'ratelimit', status: 'unsupported' },
+      { provider: 'csrf', status: 'unsupported' },
+    ];
+    const summary = coverageSummary(/** @type {any} */ (executions), [], []);
+    assert.equal(summary.coverageUnestablished, true, 'no usable evidence — no observation basis');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2C-T19: zero-eligible-input pure supported context is typed non-applicable, never a completed clean result', async () => {
+  const root = fixture({ 'package.json': '{"dependencies":{"express":"4.19.0"}}' });
+  try {
+    const ctx = makeContext(root, false);
+    const config = makeConfig();
+    for (const provider of [corsProvider, headersProvider, rateLimitProvider]) {
+      const r = /** @type {ProviderResult} */ (await provider.run(config, ctx));
+      assert.equal(r.status, 'not-applicable', `${provider.id}: recognized framework alone is not usable evidence`);
+      assert.equal((r.findings ?? []).length, 0, `${provider.id}: no absence finding over an uninspected population`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S2C-T20: supported cookie-auth recognition without any evidence inputs does not establish CSRF inspection evidence', async () => {
+  const root = fixture({ 'package.json': '{"dependencies":{"express":"4.19.0","express-session":"1.18.0"}}' });
+  try {
+    const ctx = makeContext(root, false);
+    const config = makeConfig();
+    const r = /** @type {ProviderResult} */ (await csrfProvider.run(config, ctx));
+    assert.equal(r.status, 'not-applicable', 'cookie-auth recognition alone is not usable protection evidence');
+    assert.equal((r.findings ?? []).length, 0, 'no CSRF absence finding over an uninspected population');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('S2C-T05: existing NodeJS/TS framework inspection behavior is preserved', async () => {
   const root = fixture({ 'package.json': '{"dependencies":{"express":"4.19.0"}}', 'src/app.js': 'const express = require("express");\n' });
   try {
