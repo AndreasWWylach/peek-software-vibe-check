@@ -648,14 +648,20 @@ export function createGosecProvider(deps = {}) {
       // run. Sequential invocations only; each invocation receives the
       // REMAINING budget, never a fresh full budget.
       const budgetStart = now();
+      const singleModule = modules.length === 1;
       /** @typedef {{ module: DiscoveredGoModule; state: 'completed' | 'not-executed' | 'timeout' | 'spawn-failed'; capture: { status?: number | null; stdout?: string; signal?: string | null } | null; outcome: ReturnType<typeof classifyProcessOutcome> | null; reason: string | null; remainingAtStart: number }} ModuleRun */
       /** @type {ModuleRun[]} */
       const runs = [];
       let budgetExhausted = false;
       for (const module of modules) {
         const remainingMs = Math.max(0, GOSEC_MODULE_BUDGET_MS - (now() - budgetStart));
+        // D02 disclosure: every per-module invocation (or refusal) is
+        // logged with its remaining budget — execution evidence, never
+        // hidden state.
+        const relLabel = singleModule ? '.' : module.relative;
         if (remainingMs < GOSEC_MIN_MODULE_BUDGET_MS) {
           budgetExhausted = true;
+          ctx.log(`  gosec: module ${relLabel} not executed — ${remainingMs} ms remaining below the ${GOSEC_MIN_MODULE_BUDGET_MS} ms minimum floor`);
           runs.push({
             module,
             state: 'not-executed',
@@ -666,6 +672,8 @@ export function createGosecProvider(deps = {}) {
           });
           continue;
         }
+        ctx.log(`  gosec: module ${relLabel} invocation — ${remainingMs} ms remaining of the cumulative ${GOSEC_MODULE_BUDGET_MS} ms budget`);
+        const moduleStart = now();
         let capture = null;
         /** @type {'completed' | 'timeout' | 'spawn-failed'} */
         let state = 'completed';
@@ -684,20 +692,27 @@ export function createGosecProvider(deps = {}) {
             errorText = String(err instanceof Error ? err.message : err);
           }
         }
-        runs.push({
+        /** @type {ModuleRun} */
+        const record = {
           module,
           state,
           capture: /** @type {ModuleRun['capture']} */ (capture),
           outcome: capture ? classifyProcessOutcome(capture.status, capture.signal) : null,
           reason: errorText,
           remainingAtStart: remainingMs,
-        });
+        };
+        runs.push(record);
+        const elapsed = Math.max(0, now() - moduleStart);
+        if (record.state === 'completed') {
+          ctx.log(`  gosec: module ${relLabel} completed in ${elapsed} ms — ${record.outcome === null ? 'unclassified' : record.outcome.reason}`);
+        } else {
+          ctx.log(`  gosec: module ${relLabel} ${record.state} after ${elapsed} ms`);
+        }
       }
 
       // D04 (S2A-Q07): discovery is not execution — the per-module results
       // below distinguish not-executed, timeout, spawn-failed, incompatible
       // outcomes and analyzed populations explicitly.
-      const singleModule = modules.length === 1;
       /** @param {string} rel */
       const modulePrefix = (rel) => (singleModule ? '' : `module ${rel}: `);
 
