@@ -35,7 +35,7 @@
 import { readFileSync } from 'node:fs';
 import { relative } from 'node:path';
 import { collectFiles } from '../tenant/discover.mjs';
-import { CREATE_TABLE_RE, stripComments, unquote } from '../tenant/parsers/sql.mjs';
+import { CREATE_TABLE_RE, parseSqlMigrations, stripComments, unquote } from '../tenant/parsers/sql.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').Finding} Finding */
@@ -616,6 +616,7 @@ export const rlsProvider = {
     const disclosures = [
       ...migrationInventoryDisclosures(files, { discoveryIncomplete }),
       ...admissionTransparencyDisclosures(pgFiles),
+      ...tenantRelationshipDisclosures(pgFiles, discoveryIncomplete),
     ];
 
     if (findings.length > 0) {
@@ -889,6 +890,59 @@ export function admissionTransparencyDisclosures(admitted) {
       ),
     );
   }
+  return lines;
+}
+
+/**
+ * S3G — bounded structural tenant-relationship disclosures (S3G-F01..F05).
+ * Reuses `parseSqlMigrations` over the ALREADY ADMITTED PostgreSQL artifacts
+ * (no new traversal, no re-read, no Prisma precedence — S3G-F04). The
+ * parser's aggregate-root candidate is STRUCTURAL only: "referenced by ≥2
+ * tables and referencing none" does not establish tenant semantics — the
+ * disclosure labels it a candidate and never promotes it to tenant
+ * identity, ownership or isolation enforcement (S3G-F01). The descriptor's
+ * scopeColumns/scopedEntities carry NO per-table column association, so no
+ * per-finding column attribution is transferred (S3G-F02); schema and
+ * component attribution is not established by the aggregating parser
+ * (S3G-F03); historical ALTER/DROP effects are not reconstructed (S3G-F05).
+ * Withheld under incomplete discovery — the candidate population would be
+ * incomplete. Display-only, never a completion-status input.
+ * @param {RlsFile[]} admitted — the admitted PostgreSQL-dialect artifacts.
+ * @param {boolean} discoveryIncomplete — directory-failure accounting from
+ *   the shared discovery walk.
+ * @returns {string[]} bounded disclosure lines (display-only).
+ */
+export function tenantRelationshipDisclosures(admitted, discoveryIncomplete) {
+  if (discoveryIncomplete || admitted.length === 0) return [];
+  const descriptor = parseSqlMigrations(
+    admitted.map((file) => ({ name: file.name, content: /** @type {string} */ (file.content) })),
+  );
+  if (!descriptor) return [];
+  const MAX_LISTED = 8;
+  const MAX_LINE_CHARS = 600;
+  /** Cap a listing; truncated listings are disclosed.
+   * @param {string[]} items
+   * @returns {string}
+   */
+  const listOf = (items) =>
+    items.length > MAX_LISTED ? `${items.slice(0, MAX_LISTED).join(', ')}, … +${items.length - MAX_LISTED} more` : items.join(', ');
+  /** @param {string} text */
+  const push = (text) => {
+    lines.push(text.length > MAX_LINE_CHARS ? `${text.slice(0, MAX_LINE_CHARS - 14)} … (truncated)` : text);
+  };
+  /** @type {string[]} */
+  const lines = [];
+  const scopes = [...new Set(admitted.map((file) => file.scope))].sort();
+  const scopedEntities = [...(descriptor.scopedEntities ?? [])].sort();
+  push(
+    `structural aggregate-root candidate \`${descriptor.tenantEntity}\` observed in the admitted PostgreSQL artifacts (component scope(s): ${listOf(scopes)}) — referenced by ${scopedEntities.length} table(s) (${listOf(scopedEntities)}) with no outgoing references in the inspected artifacts; a STRUCTURAL foreign-key candidate only — NOT established tenant identity, ownership or isolation enforcement`,
+  );
+  push(
+    `tenant scope-column candidate(s): ${listOf(descriptor.scopeColumns)} — foreign-key columns referencing the aggregate-root candidate in the inspected artifacts; effective ownership columns are NOT established and per-table attribution is NOT preserved by the parser — verify the actual ownership column per table`,
+  );
+  push(
+    'relationships are aggregated across the admitted artifacts and schema/component attribution is NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state',
+  );
   return lines;
 }
 
