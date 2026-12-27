@@ -43,6 +43,17 @@ function rlsFile(input) {
   };
 }
 
+/** Minimal RLS-analysis table records for direct disclosure calls.
+ * @param {string[]} identities — `${schema}.${table}` or `table`.
+ * @returns {Array<{ identity: string; schema: string | null }>}
+ */
+function tablesFor(identities) {
+  return identities.map((identity) => ({
+    identity,
+    schema: identity.includes('.') ? identity.split('.')[0] : null,
+  }));
+}
+
 /** Build a temp repo with SQL files and run the RLS provider.
  * @param {Record<string, string>} files — repo-relative path → content.
  * @param {Array<{ rel: string; mode: number }>} [dirs]
@@ -84,7 +95,7 @@ const USERS_RLS =
 // F01 — structural candidate, never tenant identity
 // ---------------------------------------------------------------------------
 
-test('S3G-A: supported tenant-shaped graph yields a STRUCTURAL candidate disclosure with non-claims', () => {
+test('S3G-A: supported tenant-shaped graph yields structural candidate lines with fixed non-claims', () => {
   const lines = tenantRelationshipDisclosures(
     [
       rlsFile({ name: 'db/migrations/0001_tenants.sql', content: TENANTS, orderIndex: 1 }),
@@ -92,17 +103,20 @@ test('S3G-A: supported tenant-shaped graph yields a STRUCTURAL candidate disclos
       rlsFile({ name: 'db/migrations/0003_orders.sql', content: ORDERS_TENANT, orderIndex: 3 }),
     ],
     false,
+    false,
+    tablesFor(['tenants', 'users', 'orders']),
   );
-  assert.equal(lines.length, 3);
+  assert.equal(lines.length, 5);
   assert.match(lines[0], /structural aggregate-root candidate `tenants`/);
   assert.match(lines[0], /referenced by 2 table\(s\) \(orders, users\)/);
-  assert.match(lines[0], /NOT established tenant identity, ownership or isolation enforcement/);
-  assert.match(lines[1], /tenant scope-column candidate\(s\): tenant_id/);
-  assert.match(lines[1], /per-table attribution is NOT preserved by the parser/);
-  assert.match(lines[2], /historical ALTER\/DROP effects are not reconstructed/);
+  assert.equal(lines[1], 'the candidate is a STRUCTURAL foreign-key inference only — tenant identity, ownership and isolation enforcement are NOT established');
+  assert.equal(lines[2], 'effective ownership columns are NOT established and per-table attribution is NOT preserved by the parser — verify the actual ownership column per table');
+  assert.equal(lines[3], 'component scopes beyond the stated evidence scope and schema attribution are NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
+  assert.match(lines[4], /whether these relationships represent tenant ownership is NOT established/);
+  assert.match(lines[4], /foreign-key columns referencing the aggregate-root candidate: tenant_id/);
 });
 
-test('S3G-D: a non-tenant lookup table satisfying the same predicate receives the same candidate wording', () => {
+test('S3G-D: a non-tenant lookup table satisfying the same predicate receives the same structural, neutral wording', () => {
   const COUNTRIES = 'CREATE TABLE countries (id bigserial PRIMARY KEY, iso text);\nCREATE EXTENSION IF NOT EXISTS "uuid-ossp";\n';
   const lines = tenantRelationshipDisclosures(
     [
@@ -111,11 +125,13 @@ test('S3G-D: a non-tenant lookup table satisfying the same predicate receives th
       rlsFile({ name: 'db/0003_orders.sql', content: 'CREATE TABLE orders (id bigserial PRIMARY KEY, country_id bigint REFERENCES countries(id));\nCREATE EXTENSION IF NOT EXISTS "uuid-ossp";\n', orderIndex: 3 }),
     ],
     false,
+    false,
+    tablesFor(['countries', 'users', 'orders']),
   );
   assert.match(lines[0], /structural aggregate-root candidate `countries`/);
-  assert.match(lines[0], /STRUCTURAL foreign-key candidate only/);
-  assert.doesNotMatch(lines[0], /(?<!NOT )established tenant identity/, 'lookup table never promoted to tenant identity');
-  assert.match(lines[0], /NOT established tenant identity/);
+  assert.doesNotMatch(lines[1], /(?<!NOT )established tenant identity/, 'lookup table never promoted to tenant identity');
+  assert.match(lines[4], /whether these relationships represent tenant ownership is NOT established/);
+  assert.doesNotMatch(lines[4], /tenant scope-column/, 'neutral terminology — no tenant-column naming');
 });
 
 test('S3G-C: tied aggregate-root candidates refuse to guess — no disclosure', () => {
@@ -128,6 +144,8 @@ test('S3G-C: tied aggregate-root candidates refuse to guess — no disclosure', 
       rlsFile({ name: 'db/0001.sql', content: `${ROOT_A}${ROOT_B}${T1}${T2}` }),
     ],
     false,
+    false,
+    tablesFor(['root_a', 'root_b', 't1', 't2']),
   );
   assert.deepEqual(lines, [], 'ambiguous candidates withhold the relationship claim');
 });
@@ -144,11 +162,13 @@ test('S3G-F: different referencing tables with different scope columns never att
       rlsFile({ name: 'db/0001.sql', content: `${TENANTS}${U}${O}` }),
     ],
     false,
+    false,
+    tablesFor(['tenants', 'users', 'orders']),
   );
   const text = lines.join('\n');
   assert.match(text, /account_id, org_id/);
   assert.doesNotMatch(text, /users.*account_id|account_id.*users|orders.*org_id|org_id.*orders/, 'no table-to-column association claimed');
-  assert.match(text, /per-table attribution is NOT preserved/);
+  assert.equal(lines[2], 'effective ownership columns are NOT established and per-table attribution is NOT preserved by the parser — verify the actual ownership column per table');
 });
 
 test('S3G-G: same-named tables in separate schemas never merge relationship claims', () => {
@@ -158,6 +178,8 @@ test('S3G-G: same-named tables in separate schemas never merge relationship clai
   const lines = tenantRelationshipDisclosures(
     [rlsFile({ name: 'db/0001.sql', content: `${A_TENANTS}${A_USERS}${B_USERS}` })],
     false,
+    false,
+    tablesFor(['a.tenants', 'a.users', 'b.users']),
   );
   assert.deepEqual(lines, [], 'aggregated same-name tables establish no unambiguous candidate — claim withheld');
 });
@@ -170,6 +192,8 @@ test('S3G-H: same-named tables in separate migration components never merge rela
       rlsFile({ name: 'svc-b/0001.sql', content: 'CREATE TABLE users (id bigserial PRIMARY KEY, tenant_id bigint REFERENCES tenants(id));\nCREATE EXTENSION IF NOT EXISTS "uuid-ossp";\n', orderIndex: 1 }),
     ],
     false,
+    false,
+    tablesFor(['tenants', 'users']),
   );
   assert.deepEqual(lines, [], 'cross-component aggregation establishes no unambiguous candidate — claim withheld');
 });
@@ -179,6 +203,8 @@ test('S3G-M: a tenant-named column without attributable relationship evidence is
   const lines = tenantRelationshipDisclosures(
     [rlsFile({ name: 'db/0001.sql', content: `${NO_FK}` })],
     false,
+    false,
+    tablesFor(['users']),
   );
   assert.deepEqual(lines, [], 'name alone establishes nothing');
 });
@@ -196,6 +222,8 @@ test('S3G-I: mixed PostgreSQL/non-PostgreSQL artifacts — only the admitted pop
       // Non-PG artifacts are simply not passed in (the provider passes pgFiles).
     ],
     false,
+    false,
+    tablesFor(['tenants', 'users', 'orders']),
   );
   assert.match(lines[0], /referenced by 2 table\(s\)/);
 });
@@ -249,11 +277,11 @@ test('S3G-K: a relationship subsequently removed still yields only the non-recon
       rlsFile({ name: 'db/0004_drop.sql', content: 'ALTER TABLE orders DROP CONSTRAINT orders_tenant_id_fkey;\n', orderIndex: 4 }),
     ],
     false,
+    false,
+    tablesFor(['tenants', 'users', 'orders']),
   );
   assert.match(lines[0], /structural aggregate-root candidate/);
-  assert.match(lines[2], /historical ALTER\/DROP effects are not reconstructed/);
-  assert.match(lines[2], /not effective deployed schema state/);
-  assert.doesNotMatch(lines.join('\n'), /effective deployed schema state is established|deployed schema state is established/, 'no effective-state claim');
+  assert.equal(lines[3], 'component scopes beyond the stated evidence scope and schema attribution are NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
 });
 
 // ---------------------------------------------------------------------------
@@ -287,7 +315,117 @@ test('S3G-E: an unrelated table without the candidate relationship is not listed
       rlsFile({ name: 'db/0004.sql', content: UNRELATED }),
     ],
     false,
+    false,
+    tablesFor(['tenants', 'users', 'orders', 'audit_log']),
   );
   assert.match(lines[0], /referenced by 2 table\(s\) \(orders, users\)/);
   assert.doesNotMatch(lines[0], /audit_log/, 'unrelated tables never listed as scoped entities');
+});
+
+// ---------------------------------------------------------------------------
+// R01 — cross-component and schema attribution gates
+// ---------------------------------------------------------------------------
+
+test('S3G-R01-A: cross-component aggregation of sub-threshold graphs manufactures no candidate', () => {
+  const lines = tenantRelationshipDisclosures(
+    [
+      rlsFile({ name: 'svc-a/0001_tenants.sql', content: TENANTS, orderIndex: 1 }),
+      rlsFile({ name: 'svc-a/0002_orders.sql', content: ORDERS_TENANT, orderIndex: 2 }),
+      rlsFile({ name: 'svc-b/0001_tenants.sql', content: TENANTS, orderIndex: 1 }),
+      rlsFile({ name: 'svc-b/0002_invoices.sql', content: 'CREATE TABLE invoices (id bigserial PRIMARY KEY, tenant_id bigint REFERENCES tenants(id));\nCREATE EXTENSION IF NOT EXISTS "uuid-ossp";\n', orderIndex: 2 }),
+    ],
+    false,
+    false,
+    tablesFor(['tenants', 'orders', 'invoices']),
+  );
+  assert.deepEqual(lines, [], 'no single component produces the candidate — withheld');
+});
+
+test('S3G-R01-B: same-named tables under separate schemas withhold the disclosure', () => {
+  const A_TENANTS = 'CREATE TABLE a.tenants (id bigserial PRIMARY KEY);\n';
+  const A_ORDERS = 'CREATE TABLE a.orders (id bigserial PRIMARY KEY, tenant_id bigint REFERENCES tenants(id));\n';
+  const B_TENANTS = 'CREATE TABLE b.tenants (id bigserial PRIMARY KEY);\n';
+  const B_INVOICES = 'CREATE TABLE b.invoices (id bigserial PRIMARY KEY, tenant_id bigint REFERENCES tenants(id));\n';
+  const lines = tenantRelationshipDisclosures(
+    [rlsFile({ name: 'db/0001.sql', content: `${A_TENANTS}${A_ORDERS}${B_TENANTS}${B_INVOICES}` })],
+    false,
+    false,
+    tablesFor(['a.tenants', 'a.orders', 'b.tenants', 'b.invoices']),
+  );
+  assert.deepEqual(lines, [], 'schema attribution ambiguous — withheld');
+});
+
+test('S3G-R01-C: a candidate invisible to the RLS provider scoped analysis is withheld', () => {
+  const lines = tenantRelationshipDisclosures(
+    [
+      rlsFile({ name: 'db/0001.sql', content: TENANTS, orderIndex: 1 }),
+      rlsFile({ name: 'db/0002.sql', content: USERS_TENANT, orderIndex: 2 }),
+      rlsFile({ name: 'db/0003.sql', content: ORDERS_TENANT, orderIndex: 3 }),
+    ],
+    false,
+    false,
+    tablesFor(['users', 'orders']), // candidate table missing from the scoped analysis
+  );
+  assert.deepEqual(lines, [], 'parser-only evidence never authorizes the disclosure');
+});
+
+// ---------------------------------------------------------------------------
+// R02 — essential qualifications survive bounds
+// ---------------------------------------------------------------------------
+
+test('S3G-R02-A: fixed non-claims survive long identifiers, paths and list saturation', () => {
+  const LONG_ENTITY = `tenant_${'x'.repeat(700)}`;
+  const LONG_REF_1 = `users_${'u'.repeat(400)}`;
+  const LONG_REF_2 = `orders_${'o'.repeat(400)}`;
+  const ROOT = `CREATE TABLE ${LONG_ENTITY} (id bigserial PRIMARY KEY);\n`;
+  const R1 = `CREATE TABLE ${LONG_REF_1} (id bigserial PRIMARY KEY, c bigint REFERENCES ${LONG_ENTITY}(id));\n`;
+  const R2 = `CREATE TABLE ${LONG_REF_2} (id bigserial PRIMARY KEY, c bigint REFERENCES ${LONG_ENTITY}(id));\n`;
+  const scope = `${'deep/'.repeat(30)}migrations`;
+  const lines = tenantRelationshipDisclosures(
+    [
+      rlsFile({ name: `${scope}/0001.sql`, content: ROOT, orderIndex: 1 }),
+      rlsFile({ name: `${scope}/0002.sql`, content: R1, orderIndex: 2 }),
+      rlsFile({ name: `${scope}/0003.sql`, content: R2, orderIndex: 3 }),
+    ],
+    false,
+    false,
+    tablesFor([LONG_ENTITY, LONG_REF_1, LONG_REF_2]),
+  );
+  assert.match(lines[0], /\(truncated\)/, 'variable fact line truncated under the bound');
+  assert.equal(lines[1], 'the candidate is a STRUCTURAL foreign-key inference only — tenant identity, ownership and isolation enforcement are NOT established');
+  assert.equal(lines[2], 'effective ownership columns are NOT established and per-table attribution is NOT preserved by the parser — verify the actual ownership column per table');
+  assert.equal(lines[3], 'component scopes beyond the stated evidence scope and schema attribution are NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
+  assert.match(lines[4], /^whether these relationships represent tenant ownership is NOT established/, 'tenancy non-claim precedes the variable column list');
+});
+
+// ---------------------------------------------------------------------------
+// R04 — unreadable artifact boundary
+// ---------------------------------------------------------------------------
+
+test('S3G-R04-A: an unreadable SQL artifact withholds the relationship disclosure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-3g-r04-'));
+  try {
+    for (const [rel, content] of Object.entries({
+      'db/0001.sql': TENANTS,
+      'db/0002.sql': USERS_TENANT,
+      'db/0003.sql': ORDERS_TENANT,
+      'db/0004_unreadable.sql': 'CREATE TABLE secret_links (id bigserial PRIMARY KEY, tenant_id bigint REFERENCES tenants(id));\n',
+    })) {
+      const abs = join(dir, rel);
+      mkdirSync(join(abs, '..'), { recursive: true });
+      writeFileSync(abs, content, 'utf8');
+    }
+    chmodSync(join(dir, 'db/0004_unreadable.sql'), 0);
+    const result = /** @type {import('../src/types.mjs').ProviderResult} */ (
+      await rlsProvider.run(
+        /** @type {any} */ ({}),
+        /** @type {any} */ ({ repoRoot: dir, targets: [dir], stack: { sql: true }, log: () => {} }),
+      )
+    );
+    const limitations = (result.limitations ?? []).join('\n');
+    assert.match(limitations, /could not be read/, 'existing unreadable-artifact limitation present');
+    assert.doesNotMatch(limitations, /aggregate-root candidate/, 'population completeness not established — candidate withheld');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
