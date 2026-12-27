@@ -895,20 +895,26 @@ export function admissionTransparencyDisclosures(admitted) {
 
 /**
  * S3G — bounded structural tenant-relationship disclosures
- * (S3G-F01..F05, S3G-R01..R04). Reuses `parseSqlMigrations` over the
- * ALREADY ADMITTED PostgreSQL artifacts (no new traversal, no re-read, no
- * Prisma precedence). Attribution gates (S3G-R01): the candidate is
- * disclosed ONLY when exactly ONE component scope independently produces
- * it (cross-component aggregation can manufacture a candidate from
- * sub-threshold per-component graphs) AND the RLS provider's own scoped,
- * schema-aware analysis shows no same-named table ambiguity across
- * schemas. Eligibility also requires complete discovery and no unreadable
- * admitted artifact (S3G-R04 — an unreadable artifact could contribute
- * relationships). Facts-first output (S3G-R02): the candidate fact line
- * carries the variable lists; the essential non-claims are INDEPENDENT
- * fixed lines that cannot truncate. Neutral terminology (S3G-R03):
- * foreign-key columns are never called tenant columns; tenancy remains
- * explicitly unestablished. Display-only, never a completion-status input.
+ * (S3G-F01..F05, S3G-R01..R04, S3G-R01-R). Reuses `parseSqlMigrations` over
+ * the ALREADY ADMITTED PostgreSQL artifacts (no new traversal, no re-read,
+ * no Prisma precedence). Eligibility (S3G-R01, S3G-R01-R): exactly ONE
+ * migration scope must independently produce the candidate, and EVERY
+ * displayed fact comes from that same scope's descriptor — the aggregate
+ * of all admitted artifacts is never displayed (an aggregate parse can
+ * include referencing tables from other scopes while the disclosure names
+ * only the producing scope). The RLS provider's own scoped, schema-aware
+ * analysis (`analysisTables`) must see an unambiguous schema population:
+ * the candidate and every displayed referencing table map to at most one
+ * schema each and to exactly one schema collectively (foreign-key target
+ * resolution across schemas is not established by the aggregating parser).
+ * A migration-directory scope is never claimed to be a deployed database
+ * or application component. Eligibility also requires complete discovery
+ * and no unreadable admitted artifact (S3G-R04). Facts-first output
+ * (S3G-R02): the candidate fact line carries the variable lists; the
+ * essential non-claims are INDEPENDENT fixed lines that cannot truncate.
+ * Neutral terminology (S3G-R03): foreign-key columns are never called
+ * tenant columns; tenancy remains explicitly unestablished. Display-only,
+ * never a completion-status input.
  * @param {RlsFile[]} admitted — the admitted PostgreSQL-dialect artifacts.
  * @param {boolean} discoveryIncomplete — directory-failure accounting from
  *   the shared discovery walk.
@@ -920,9 +926,11 @@ export function admissionTransparencyDisclosures(admitted) {
  */
 export function tenantRelationshipDisclosures(admitted, discoveryIncomplete, unreadableArtifacts, analysisTables) {
   if (discoveryIncomplete || unreadableArtifacts || admitted.length === 0) return [];
-  // S3G-R01 component attribution: exactly ONE component scope must
-  // independently produce the candidate. Cross-component aggregation of
-  // sub-threshold graphs manufactures candidates and is withheld.
+  // S3G-R01/S3G-R01-R: exactly ONE migration scope must independently
+  // produce the candidate. Cross-component aggregation of sub-threshold
+  // graphs manufactures candidates and is withheld. The descriptor of that
+  // ONE producing scope is the SINGLE evidence population for all
+  // displayed facts — no aggregate/reconciliation parse exists anymore.
   /** @type {Map<string, RlsFile[]>} */
   const byScope = new Map();
   for (const file of admitted) {
@@ -941,14 +949,14 @@ export function tenantRelationshipDisclosures(admitted, discoveryIncomplete, unr
       singleScopeDescriptor = descriptor;
     }
   }
-  if (producingScopes.length !== 1) return [];
-  const aggregate = parseSqlMigrations(admitted.map((file) => ({ name: file.name, content: /** @type {string} */ (file.content) })));
-  if (!aggregate || !singleScopeDescriptor || aggregate.tenantEntity !== singleScopeDescriptor.tenantEntity) return [];
-  // S3G-R01 schema attribution: the parser aggregates unqualified names —
-  // if the RLS provider's scoped, schema-aware analysis sees the candidate
-  // or its referencing tables under MULTIPLE schemas (or qualified AND
-  // unqualified), attribution is ambiguous and the claim is withheld.
-  const names = new Set([aggregate.tenantEntity, ...(aggregate.scopedEntities ?? [])]);
+  if (producingScopes.length !== 1 || !singleScopeDescriptor) return [];
+  // S3G-R01 schema attribution (existing RLS analysis evidence only):
+  // the parser aggregates unqualified names and resolves no foreign-key
+  // targets — if the RLS provider's scoped, schema-aware analysis sees the
+  // candidate or any DISPLAYED referencing table under MULTIPLE schemas
+  // (or qualified AND unqualified), or the displayed population spans more
+  // than one schema, attribution is ambiguous and the claim is withheld.
+  const names = new Set([singleScopeDescriptor.tenantEntity, ...(singleScopeDescriptor.scopedEntities ?? [])]);
   /** @type {Map<string, Set<string>>} */
   const schemasFor = new Map();
   for (const table of analysisTables) {
@@ -961,10 +969,13 @@ export function tenantRelationshipDisclosures(admitted, discoveryIncomplete, unr
   // The candidate must be visible to the RLS provider's own scoped analysis
   // (same admitted population) — an invisible candidate is withheld rather
   // than attributed on parser-only evidence.
-  if (!schemasFor.has(aggregate.tenantEntity)) return [];
-  for (const [, set] of schemasFor) {
+  if (!schemasFor.has(singleScopeDescriptor.tenantEntity)) return [];
+  const schemaUnion = new Set();
+  for (const [name, set] of schemasFor) {
     if (set.size > 1) return [];
+    for (const schema of set) schemaUnion.add(schema);
   }
+  if (schemaUnion.size > 1) return [];
 
   const MAX_LISTED = 8;
   const MAX_LINE_CHARS = 600;
@@ -980,17 +991,17 @@ export function tenantRelationshipDisclosures(admitted, discoveryIncomplete, unr
   };
   /** @type {string[]} */
   const lines = [];
-  const scopedEntities = [...(aggregate.scopedEntities ?? [])].sort();
+  const scopedEntities = [...(singleScopeDescriptor.scopedEntities ?? [])].sort();
   // S3G-R02 facts-first: the candidate fact line carries the variable
   // lists; the essential non-claims are independent FIXED lines.
   push(
-    `structural aggregate-root candidate \`${aggregate.tenantEntity}\` observed in the admitted PostgreSQL artifacts (component scope(s): ${listOf(producingScopes)}) — referenced by ${scopedEntities.length} table(s) (${listOf(scopedEntities)}) with no outgoing references in the inspected artifacts`,
+    `structural aggregate-root candidate \`${singleScopeDescriptor.tenantEntity}\` observed in the admitted PostgreSQL artifacts (migration scope(s): ${listOf(producingScopes)}) — referenced by ${scopedEntities.length} table(s) (${listOf(scopedEntities)}) with no outgoing references in the inspected artifacts`,
   );
   push('the candidate is a STRUCTURAL foreign-key inference only — tenant identity, ownership and isolation enforcement are NOT established');
   push('effective ownership columns are NOT established and per-table attribution is NOT preserved by the parser — verify the actual ownership column per table');
-  push('component scopes beyond the stated evidence scope and schema attribution are NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
+  push('a migration-directory scope does NOT establish an independently deployed database or application component and schema attribution is NOT established; foreign-key target resolution across schemas is NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
   push(
-    `whether these relationships represent tenant ownership is NOT established (foreign-key columns referencing the aggregate-root candidate: ${listOf(aggregate.scopeColumns)} — verify the actual ownership column per table)`,
+    `whether these relationships represent tenant ownership is NOT established (foreign-key columns referencing the aggregate-root candidate: ${listOf(singleScopeDescriptor.scopeColumns)} — verify the actual ownership column per table)`,
   );
   return lines;
 }

@@ -4,7 +4,8 @@
 // @ts-check
 /**
  * @fileoverview Stage 3G discriminating controls — bounded tenant-relationship
- * context in RLS recommendations (S3G-F01..F05):
+ * context in RLS recommendations (S3G-F01..F05, S3G-R01..R04,
+ * S3G-R01-R):
  *
  * - F01: the aggregate-root candidate is STRUCTURAL only — never promoted to
  *   tenant identity, ownership or isolation enforcement; non-tenant lookup
@@ -18,6 +19,10 @@
  *   incomplete discovery; no Prisma precedence.
  * - F05: historical ALTER/DROP effects are not reconstructed — inspected
  *   declarations are not effective deployed schema state.
+ * - R01-R: every displayed fact derives from the SINGLE producing migration
+ *   scope's own descriptor — a cross-component aggregate never leaks into
+ *   the displayed evidence population; distinct referencing-table names
+ *   across schemas withhold (foreign-key target resolution unestablished).
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -108,10 +113,11 @@ test('S3G-A: supported tenant-shaped graph yields structural candidate lines wit
   );
   assert.equal(lines.length, 5);
   assert.match(lines[0], /structural aggregate-root candidate `tenants`/);
+  assert.match(lines[0], /migration scope\(s\): db\/migrations/);
   assert.match(lines[0], /referenced by 2 table\(s\) \(orders, users\)/);
   assert.equal(lines[1], 'the candidate is a STRUCTURAL foreign-key inference only — tenant identity, ownership and isolation enforcement are NOT established');
   assert.equal(lines[2], 'effective ownership columns are NOT established and per-table attribution is NOT preserved by the parser — verify the actual ownership column per table');
-  assert.equal(lines[3], 'component scopes beyond the stated evidence scope and schema attribution are NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
+  assert.equal(lines[3], 'a migration-directory scope does NOT establish an independently deployed database or application component and schema attribution is NOT established; foreign-key target resolution across schemas is NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
   assert.match(lines[4], /whether these relationships represent tenant ownership is NOT established/);
   assert.match(lines[4], /foreign-key columns referencing the aggregate-root candidate: tenant_id/);
 });
@@ -281,7 +287,7 @@ test('S3G-K: a relationship subsequently removed still yields only the non-recon
     tablesFor(['tenants', 'users', 'orders']),
   );
   assert.match(lines[0], /structural aggregate-root candidate/);
-  assert.equal(lines[3], 'component scopes beyond the stated evidence scope and schema attribution are NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
+  assert.equal(lines[3], 'a migration-directory scope does NOT establish an independently deployed database or application component and schema attribution is NOT established; foreign-key target resolution across schemas is NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
 });
 
 // ---------------------------------------------------------------------------
@@ -369,6 +375,44 @@ test('S3G-R01-C: a candidate invisible to the RLS provider scoped analysis is wi
   assert.deepEqual(lines, [], 'parser-only evidence never authorizes the disclosure');
 });
 
+// S3G-R01-R — every displayed fact derives from the single producing scope's
+// evidence population (the aggregate of all admitted artifacts is never
+// displayed); foreign-key target resolution across schemas unestablished.
+
+test('S3G-R01R-A: cross-component aggregate never leaks into the displayed evidence population', () => {
+  const lines = tenantRelationshipDisclosures(
+    [
+      rlsFile({ name: 'svc-a/0001_tenants.sql', content: TENANTS, orderIndex: 1 }),
+      rlsFile({ name: 'svc-a/0002_orders.sql', content: ORDERS_TENANT, orderIndex: 2 }),
+      rlsFile({ name: 'svc-a/0003_users.sql', content: USERS_TENANT, orderIndex: 3 }),
+      rlsFile({ name: 'svc-b/0001_tenants.sql', content: TENANTS, orderIndex: 1 }),
+      rlsFile({ name: 'svc-b/0002_invoices.sql', content: 'CREATE TABLE invoices (id bigserial PRIMARY KEY, tenant_id bigint REFERENCES tenants(id));\nCREATE EXTENSION IF NOT EXISTS "uuid-ossp";\n', orderIndex: 2 }),
+    ],
+    false,
+    false,
+    tablesFor(['tenants', 'orders', 'users', 'invoices']),
+  );
+  assert.equal(lines.length, 5);
+  assert.match(lines[0], /migration scope\(s\): svc-a/);
+  assert.match(lines[0], /referenced by 2 table\(s\) \(orders, users\)/);
+  assert.doesNotMatch(lines[0], /invoices/, 'component B references never enter the displayed evidence population');
+});
+
+test('S3G-R01R-B: distinct referencing-table names across schemas withhold — foreign-key target resolution unestablished', () => {
+  const SQL =
+    'CREATE TABLE a.tenants (id bigserial PRIMARY KEY);\n' +
+    'CREATE TABLE a.orders (id bigserial PRIMARY KEY, tenant_id bigint REFERENCES tenants(id));\n' +
+    'CREATE TABLE a.users (id bigserial PRIMARY KEY, tenant_id bigint REFERENCES tenants(id));\n' +
+    'CREATE TABLE b.invoices (id bigserial PRIMARY KEY, tenant_id bigint REFERENCES tenants(id));\n';
+  const lines = tenantRelationshipDisclosures(
+    [rlsFile({ name: 'db/0001.sql', content: SQL })],
+    false,
+    false,
+    tablesFor(['a.tenants', 'a.orders', 'a.users', 'b.invoices']),
+  );
+  assert.deepEqual(lines, [], 'referencing tables spanning schemas establish no attributable candidate — withheld');
+});
+
 // ---------------------------------------------------------------------------
 // R02 — essential qualifications survive bounds
 // ---------------------------------------------------------------------------
@@ -394,7 +438,7 @@ test('S3G-R02-A: fixed non-claims survive long identifiers, paths and list satur
   assert.match(lines[0], /\(truncated\)/, 'variable fact line truncated under the bound');
   assert.equal(lines[1], 'the candidate is a STRUCTURAL foreign-key inference only — tenant identity, ownership and isolation enforcement are NOT established');
   assert.equal(lines[2], 'effective ownership columns are NOT established and per-table attribution is NOT preserved by the parser — verify the actual ownership column per table');
-  assert.equal(lines[3], 'component scopes beyond the stated evidence scope and schema attribution are NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
+  assert.equal(lines[3], 'a migration-directory scope does NOT establish an independently deployed database or application component and schema attribution is NOT established; foreign-key target resolution across schemas is NOT established; historical ALTER/DROP effects are not reconstructed — inspected declarations are not effective deployed schema state');
   assert.match(lines[4], /^whether these relationships represent tenant ownership is NOT established/, 'tenancy non-claim precedes the variable column list');
 });
 
