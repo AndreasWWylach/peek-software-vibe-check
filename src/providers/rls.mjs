@@ -369,8 +369,10 @@ export const rlsProvider = {
 
     /** @type {RlsFile[]} */
     const files = [];
+    /** @type {string[]} */
+    const discoveryFailures = [];
     let unreadable = 0;
-    for (const abs of collectFiles(ctx, (name) => name.toLowerCase().endsWith('.sql'))) {
+    for (const abs of collectFiles(ctx, (name) => name.toLowerCase().endsWith('.sql'), discoveryFailures)) {
       let content = null;
       try {
         content = readFileSync(abs, 'utf8');
@@ -567,15 +569,24 @@ export const rlsProvider = {
       );
     }
 
-    // S3D-A-F04/F05 — bounded factual migration-artifact comparison
-    // disclosures (neutral, capped, investigation-recommendation only;
-    // never attached to individual findings and never a scoring change).
-    limitations.push(...migrationInventoryDisclosures(files));
+    // S3D-B-F01: factual comparison disclosures are SEPARATE from inspection
+    // incompleteness — they never influence completion status.
+    // S3D-B-F04: definitive inventory comparisons require established
+    // discovery completeness (directory-level listing failures are accounted
+    // by the shared discovery walk); content matches survive incomplete
+    // discovery because they are independently established byte facts.
+    const discoveryIncomplete = discoveryFailures.length > 0;
+    if (discoveryIncomplete) {
+      limitations.push(
+        `migration-artifact discovery incomplete — ${discoveryFailures.length} director${discoveryFailures.length === 1 ? 'y' : 'ies'} could not be listed (${discoveryFailures.slice(0, 4).join(', ')}${discoveryFailures.length > 4 ? ', …' : ''}); definitive inventory comparisons withheld`,
+      );
+    }
+    const disclosures = migrationInventoryDisclosures(files, { discoveryIncomplete });
 
     if (findings.length > 0) {
       return limitations.length > 0
-        ? { findings, status: 'partially-completed', reason: 'RLS findings retained; inspection incomplete or partially disclosed', limitations, counts }
-        : { findings, counts };
+        ? { findings, status: 'partially-completed', reason: 'RLS findings retained; inspection incomplete or partially disclosed', limitations: [...limitations, ...disclosures], counts }
+        : { findings, limitations: disclosures.length > 0 ? disclosures : undefined, counts };
     }
     if (suppressed.size > 0) {
       // C6B-F03/F04: zero findings only because assertions were withheld.
@@ -583,7 +594,7 @@ export const rlsProvider = {
         findings: [],
         status: 'partially-completed',
         reason: 'RLS assertions withheld — migration order, unreadable artifacts, or ambiguous references make final states unverifiable',
-        limitations,
+        limitations: [...limitations, ...disclosures],
         counts,
       };
     }
@@ -592,11 +603,12 @@ export const rlsProvider = {
         findings: [],
         status: 'partially-completed',
         reason: 'clean PostgreSQL RLS inspection over readable artifacts only — unreadable artifacts disclosed',
-        limitations,
+        limitations: [...limitations, ...disclosures],
         counts,
       };
     }
-    return { findings: [], limitations: limitations.length > 0 ? limitations : undefined, counts };
+    const combined = [...limitations, ...disclosures];
+    return { findings: [], limitations: combined.length > 0 ? combined : undefined, counts };
   },
 };
 
@@ -613,17 +625,41 @@ export const rlsProvider = {
  * Neutral scope descriptions only: NO canonical/embedded/stale/copied/
  * deployment-authoritative wording and NO lineage/ownership/deployment
  * inference. Comparisons are withheld where discovery is incomplete
- * (unreadable artifacts), dialects differ, or prefixes are ambiguous or
- * duplicated — positive content equality alone is never a definitive
- * subset claim. Deterministic and bounded: one pass over already-collected
- * file contents, fixed disclosure caps, sorted output.
+ * (S3D-B-F04: unlisted-directory failures OR unreadable/unknown-dialect
+ * artifacts), dialects differ, or prefixes are ambiguous or duplicated —
+ * positive content equality alone is never a definitive subset claim.
+ * Deterministic and PROPORTIONATELY bounded (S3D-B-F03): fixed disclosure
+ * cap, fixed inventory-pair work budget, truncated path and prefix
+ * populations, per-line length cap — omission is always disclosed and never
+ * implied to be exhaustive.
  * @param {RlsFile[]} files — ALL collected artifacts (any dialect/readability).
+ * @param {{ discoveryIncomplete: boolean }} options — discovery completeness
+ *   (directory-level listing failures accounted by the shared discovery walk).
  * @returns {string[]} bounded disclosure lines (surfaced via provider limitations).
  */
-export function migrationInventoryDisclosures(files) {
+export function migrationInventoryDisclosures(files, options = { discoveryIncomplete: false }) {
   /** @type {string[]} */
   const lines = [];
   const MAX_LINES = 12;
+  const MAX_LISTED_PATHS = 8;
+  const MAX_LISTED_PREFIXES = 10;
+  const MAX_LINE_CHARS = 600;
+
+  /** Cap a path/prefix population listing; truncated lists are disclosed.
+   * @param {string[]} items
+   * @param {number} cap
+   * @returns {string}
+   */
+  const listItems = (items, cap) =>
+    items.length > cap ? `${items.slice(0, cap).join(', ')}, … +${items.length - cap} more` : items.join(', ');
+
+  /** Cap one disclosure line; truncation is disclosed.
+   * @param {string} text
+   */
+  const pushLine = (text) => {
+    const truncated = text.length > MAX_LINE_CHARS ? `${text.slice(0, MAX_LINE_CHARS - 14)} … (truncated)` : text;
+    lines.push(truncated);
+  };
 
   // 1) Content matches — same supported prefix AND identical content, in
   //    DIFFERENT migration scopes (same-scope duplicate prefixes are
@@ -654,13 +690,18 @@ export function migrationInventoryDisclosures(files) {
         return lines;
       }
       const names = group.map((file) => file.name).sort();
-      lines.push(
-        `migration artifacts ${names.join(', ')} carry the same supported numeric prefix ${prefix} and have identical content — a factual content match only (no schema-lineage or deployment conclusion established); verify whether the duplicated migration content is intentional`,
+      pushLine(
+        `migration artifacts ${listItems(names, MAX_LISTED_PATHS)} carry the same supported numeric prefix ${prefix} and have identical content — a factual content match only (no schema-lineage or deployment conclusion established); verify whether the duplicated migration content is intentional`,
       );
     }
   }
 
-  // 2) Inventory comparisons — complete, comparable inventories only.
+  // 2) Inventory comparisons — complete, comparable inventories only, and
+  //    only when discovery itself is complete (S3D-B-F04): unlisted
+  //    directories could hold migrations that change the populations.
+  if (options.discoveryIncomplete) {
+    return lines; // content matches survive; inventory conclusions withheld
+  }
   /** @type {Map<string, { prefixes: number[]; complete: boolean }>} */
   const inventories = new Map();
   for (const file of files) {
@@ -688,8 +729,18 @@ export function migrationInventoryDisclosures(files) {
     completeScopes.push([scope, inv]);
   }
   completeScopes.sort((a, b) => a[0].localeCompare(b[0]));
+  // S3D-B-F03: fixed pairwise WORK budget — many identical inventories must
+  // not cost unbounded comparisons; the omission is disclosed and never
+  // implied to be exhaustive.
+  const MAX_INVENTORY_PAIRS = 40;
+  let pairsExamined = 0;
   for (let i = 0; i < completeScopes.length; i += 1) {
     for (let j = i + 1; j < completeScopes.length; j += 1) {
+      if (pairsExamined >= MAX_INVENTORY_PAIRS) {
+        lines.push('additional migration-inventory comparisons omitted (bounded comparison work)');
+        return lines;
+      }
+      pairsExamined += 1;
       const [scopeA, invA] = completeScopes[i];
       const [scopeB, invB] = completeScopes[j];
       const setA = new Set(invA.prefixes);
@@ -705,12 +756,12 @@ export function migrationInventoryDisclosures(files) {
         const [subScope, subInv, superScope, superInv] = aSubsetB
           ? [scopeA, invA, scopeB, invB]
           : [scopeB, invB, scopeA, invA];
-        lines.push(
-          `migration inventory in scope '${subScope}' (supported prefixes ${subInv.prefixes.join(', ')}) is a strict subset of the inventory in scope '${superScope}' (${superInv.prefixes.join(', ')}) — a factual inventory comparison only (no schema-lineage or deployment conclusion established); investigate whether the differing inventories are intentional and whether actual execution paths apply different schema versions`,
+        pushLine(
+          `migration inventory in scope '${subScope}' (supported prefixes ${listItems(subInv.prefixes.map(String), MAX_LISTED_PREFIXES)}) is a strict subset of the inventory in scope '${superScope}' (${listItems(superInv.prefixes.map(String), MAX_LISTED_PREFIXES)}) — a factual inventory comparison only (no schema-lineage or deployment conclusion established); investigate whether the differing inventories are intentional and whether actual execution paths apply different schema versions`,
         );
       } else {
-        lines.push(
-          `migration inventories in scope '${scopeA}' (supported prefixes ${invA.prefixes.join(', ')}) and scope '${scopeB}' (${invB.prefixes.join(', ')}) contain different supported prefix populations — a factual inventory comparison only (no schema-lineage or deployment conclusion established); investigate whether the differing inventories are intentional`,
+        pushLine(
+          `migration inventories in scope '${scopeA}' (supported prefixes ${listItems(invA.prefixes.map(String), MAX_LISTED_PREFIXES)}) and scope '${scopeB}' (${listItems(invB.prefixes.map(String), MAX_LISTED_PREFIXES)}) contain different supported prefix populations — a factual inventory comparison only (no schema-lineage or deployment conclusion established); investigate whether the differing inventories are intentional`,
         );
       }
     }

@@ -148,16 +148,16 @@ const GOSEC_TD_MAP = /** @type {Record<string, string>} */ ({
  * user establishes, never prescribed from the rule identity alone.
  */
 const GOSEC_SQL_CONSTRUCTION_GUIDANCE =
-  'database execution is not established by the observation. Determine how the constructed statement reaches the database. If the dynamic content is an ordinary value, pass it as a placeholder argument; if it is an identifier or another SQL fragment, verify constrained selection or appropriate identifier quoting before modifying code.';
+  'database execution is not established by the observation. Determine how the constructed statement reaches the database. If the dynamic content is an ordinary value, pass it as a placeholder argument. If it is an identifier, verify constrained selection from a known identifier set or use a database-appropriate identifier-quoting helper. If it is another structural SQL fragment (clause or ordering text), constrain it to application-controlled alternatives or a supported query-construction mechanism before modifying code.';
 /** @type {Record<string, string>} */
 const GOSEC_FIX_SUMMARIES = Object.freeze({
   'G201': `The observation is SQL-string construction via a format string (gosec G201) — ${GOSEC_SQL_CONSTRUCTION_GUIDANCE}`,
   'G202': `The observation is SQL-string construction via concatenation (gosec G202) — ${GOSEC_SQL_CONSTRUCTION_GUIDANCE}`,
   'G701':
-    'The observation is a database call using a non-constant query string (gosec G701 taint analysis) — it does not establish that the string is request-controlled or that injection succeeds. Determine whether the query string can be influenced by untrusted input; values must travel as placeholder arguments, identifiers require validated or quoted selection.',
+    'The observation is a database call using a non-constant query string (gosec G701 taint analysis) — it does not establish that the string is request-controlled or that injection succeeds. Determine whether the query string can be influenced by untrusted input. Ordinary values must travel as placeholder arguments; identifiers require constrained selection from a known identifier set or a database-appropriate identifier-quoting helper; other structural SQL fragments require application-controlled alternatives or a supported query-construction mechanism.',
   // Teardown-level fallbacks (when no rule-specific wording applies).
   'TD-033':
-    'Determine whether the dynamic SQL content is an ordinary value or an identifier/SQL fragment: values must travel as placeholder arguments; identifiers require validated or quoted selection.',
+    'Determine whether the dynamic SQL content is an ordinary value, an identifier, or another structural SQL fragment: values must travel as placeholder arguments; identifiers require constrained selection or database-appropriate identifier quoting; other fragments require application-controlled alternatives or a supported query-construction mechanism.',
   'TD-042': 'Use an argument array — no shell, no metacharacter interpretation — and validate inputs against an allowlist.',
   'TD-016':
     'Establish whether the observed value is a real credential with actual exposure. Only if both are confirmed: move it to a server-side environment variable or secret store and rotate it.',

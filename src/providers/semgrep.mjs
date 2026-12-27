@@ -96,25 +96,23 @@ const VENDORED_TD_MAP = /** @type {Array<{ re: RegExp; teardownId: string }>} */
  * construction does not independently establish database execution or
  * injection. NO transfer to `tainted-exec`, `tainted-url-host` or other
  * vendored rules — unqualified rule contracts keep the catalog fallback.
+ * S3D-B-F02: qualification is by the EXACT established rule identity
+ * (`normalizedIdForFile` output for the vendored YAML), never a substring
+ * or regex — similarly named but unqualified rules get nothing.
  */
-const VENDORED_FIX_SUMMARIES = Object.freeze([
-  {
-    re: /tainted-sql-string/i,
-    fixSummary:
-      'The observation is a modeled taint flow into SQL-shaped string construction (semgrep tainted-sql-string) — database execution and injection are NOT established by the observation. Determine whether the constructed string reaches a database and whether request input can influence it; values must travel as placeholder arguments, identifiers require validated or quoted selection.',
-  },
-]);
+const VENDORED_SQL_TAINT_RULE_ID = 'vendored.php.lang.security.injection.tainted-sql-string';
+const VENDORED_SQL_TAINT_FIX_SUMMARY =
+  'The observation is a modeled taint flow into SQL-shaped string construction (semgrep tainted-sql-string) — database execution and injection are NOT established by the observation. Determine whether the constructed string reaches a database and whether request input can influence it. Ordinary values must travel as placeholder arguments; identifiers require constrained selection from a known identifier set or a database-appropriate identifier-quoting helper; other structural SQL fragments (clause or ordering text) require application-controlled alternatives or a supported query-construction mechanism.';
 
 /**
- * S3D-A-F01/A07 — qualified vendored recommendation content for one rule
- * identity (test surface + the provider pipeline). Returns null for every
- * unqualified rule contract.
+ * S3D-A-F01/A07 + S3D-B-F02 — qualified vendored recommendation content for
+ * the exact qualified rule identity only (test surface + provider pipeline).
+ * Returns null for every unqualified rule contract.
  * @param {string} ruleId
  * @returns {string | null}
  */
 export function vendoredFixSummaryForRule(ruleId) {
-  const matched = VENDORED_FIX_SUMMARIES.find((candidate) => candidate.re.test(ruleId));
-  return matched ? matched.fixSummary : null;
+  return ruleId === VENDORED_SQL_TAINT_RULE_ID ? VENDORED_SQL_TAINT_FIX_SUMMARY : null;
 }
 
 /** Map Semgrep's severity strings to our shared severity enum (fallback only). */

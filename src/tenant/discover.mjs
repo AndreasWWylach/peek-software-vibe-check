@@ -95,25 +95,35 @@ function findFile(ctx, basename) {
 
 /**
  * Collect every file matching a predicate under the scan targets.
+ * S3D-B-F04: directory-level listing failures are ACCOUNTED (never silently
+ * omitted from discovery completeness) via the optional `failures` out-array —
+ * the existing walk, not a new discovery mechanism.
  * @param {RunContext} ctx
  * @param {(name: string) => boolean} matches
+ * @param {string[]} [failures] absolute paths of directories that could not be listed.
  * @returns {string[]} absolute paths.
  */
-export function collectFiles(ctx, matches) {
+export function collectFiles(ctx, matches, failures) {
   /** @type {string[]} */
   const found = [];
   for (const target of ctx.targets) {
-    walkCollect(target, matches, found);
+    walkCollect(target, matches, found, failures);
   }
   return found;
 }
 
-/** @param {string} dir @param {(name: string) => boolean} matches @param {string[]} found */
-function walkCollect(dir, matches, found) {
+/**
+ * @param {string} dir
+ * @param {(name: string) => boolean} matches
+ * @param {string[]} found
+ * @param {string[] | undefined} failures
+ */
+function walkCollect(dir, matches, found, failures) {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
+    if (failures !== undefined) failures.push(dir);
     return;
   }
   for (const entry of entries) {
@@ -121,7 +131,7 @@ function walkCollect(dir, matches, found) {
     const abs = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (isIgnoredDir(entry.name)) continue;
-      walkCollect(abs, matches, found);
+      walkCollect(abs, matches, found, failures);
     } else if (matches(entry.name)) {
       found.push(abs);
     }

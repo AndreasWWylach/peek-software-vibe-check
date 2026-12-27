@@ -235,15 +235,30 @@ test('S3D-A02-1: unresolved G101 carries NO unconditional credential removal or 
 });
 
 // ---------------------------------------------------------------------------
-// S3D-A-F01 / A07 — qualified vendored semgrep rule contract only
+// S3D-A-F01 / A07 / S3D-B-F02 — qualified vendored semgrep rule contract only
 // ---------------------------------------------------------------------------
 
-test('S3D-A07-1: the qualified tainted-sql-string rule carries construction-level wording', () => {
-  const text = vendoredFixSummaryForRule('tainted-sql-string');
+const QUALIFIED_TAINT_RULE_ID = 'vendored.php.lang.security.injection.tainted-sql-string';
+
+test('S3D-A07-1: the EXACT qualified identity carries construction-level wording', () => {
+  const text = vendoredFixSummaryForRule(QUALIFIED_TAINT_RULE_ID);
   assert.ok(text, 'qualified rule has provider-authored summary');
   assert.match(text ?? '', /modeled taint flow into SQL-shaped string construction/);
   assert.match(text ?? '', /database execution and injection are NOT established/);
   assert.doesNotMatch(text ?? '', /database execution and injection ARE established/i);
+});
+
+test('S3D-B-F02-1: similar but unqualified identities receive NOTHING (no substring matching)', () => {
+  for (const similar of [
+    'tainted-sql-string',
+    'php.lang.security.injection.tainted-sql-string',
+    'security.injection.tainted-sql-string',
+    'my.rules.tainted-sql-string',
+    'vendored.php.lang.security.injection.tainted-sql-string-extra',
+    'TAINTED-SQL-STRING',
+  ]) {
+    assert.equal(vendoredFixSummaryForRule(similar), null, `similar identity must not qualify: ${similar}`);
+  }
 });
 
 test('S3D-A07-2: NO transfer to tainted-exec or tainted-url-host (unqualified contracts)', () => {
@@ -386,3 +401,159 @@ test('S3D-B-M10: same-scope duplicate prefixes do NOT produce a cross-scope cont
   ]);
   assert.deepEqual(lines, [], 'same-scope duplicates are ordering disclosures, not content matches');
 });
+
+// ---------------------------------------------------------------------------
+// S3D-B-F01 — factual disclosures never change provider completion status
+// ---------------------------------------------------------------------------
+
+/** Build a temp repo with SQL migrations and run the RLS provider.
+ * @param {Record<string, string>} files — repo-relative path → content.
+ * @param {Array<{ rel: string; mode: number }>} [dirs]
+ * @returns {Promise<import('../src/types.mjs').ProviderResult | import('../src/types.mjs').Finding[]>}
+ */
+async function runRlsProvider(files, dirs = []) {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } = await import('node:fs');
+  const { tmpdir: tmpdirOf } = await import('node:os');
+  const { join: joinPath } = await import('node:path');
+  const { rlsProvider } = await import('../src/providers/rls.mjs');
+  const dir = mkdtempSync(joinPath(tmpdirOf(), 'vibe-3db-f01-'));
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = joinPath(dir, rel);
+      mkdirSync(joinPath(abs, '..'), { recursive: true });
+      writeFileSync(abs, content, 'utf8');
+    }
+    for (const { rel, mode } of dirs) {
+      const abs = joinPath(dir, rel);
+      mkdirSync(abs, { recursive: true });
+      chmodSync(abs, mode);
+    }
+    return await rlsProvider.run(
+      /** @type {any} */ ({}),
+      /** @type {any} */ ({ repoRoot: dir, targets: [dir], stack: { sql: true }, log: () => {} }),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const TABLE_NO_RLS = 'CREATE TABLE users (id bigserial PRIMARY KEY, name text);\nCREATE EXTENSION IF NOT EXISTS "uuid-ossp";\n';
+const TABLE_WITH_RLS =
+  'CREATE TABLE users (id bigserial PRIMARY KEY, name text);\nALTER TABLE users ENABLE ROW LEVEL SECURITY;\nCREATE EXTENSION IF NOT EXISTS "uuid-ossp";\n';
+
+test('S3D-F01-1: factual disclosures alone do NOT change a completed findings-present run to partially-completed', async () => {
+  const result = await runRlsProvider({
+    'db/migrations/0001_users.up.sql': TABLE_NO_RLS,
+    'db/migrations/0002_projects.up.sql': TABLE_NO_RLS.replace('users', 'projects'),
+    'internal/pkg/db/migrations/0001_users.up.sql': TABLE_NO_RLS,
+  });
+  const record = /** @type {import('../src/types.mjs').ProviderResult} */ (result);
+  assert.ok((record.findings ?? []).length > 0, 'findings present');
+  assert.equal(record.status, undefined, 'status stays completed — disclosures are not inspection incompleteness');
+  const limitations = (record.limitations ?? []).join('\n');
+  assert.match(limitations, /identical content/, 'factual content match disclosed');
+  assert.match(limitations, /strict subset/, 'strict-subset investigation recommendation disclosed');
+});
+
+test('S3D-F01-2: factual disclosures alone do NOT change a completed findings-absent run', async () => {
+  const result = await runRlsProvider({
+    'db/migrations/0001_users.up.sql': TABLE_WITH_RLS,
+    'db/migrations/0002_projects.up.sql': TABLE_WITH_RLS.replace(/users/g, 'projects'),
+    'internal/pkg/db/migrations/0001_users.up.sql': TABLE_WITH_RLS,
+  });
+  const record = /** @type {import('../src/types.mjs').ProviderResult} */ (result);
+  assert.equal((record.findings ?? []).length, 0, 'no findings');
+  assert.equal(record.status, undefined, 'clean completed status preserved');
+  assert.match((record.limitations ?? []).join('\n'), /identical content/, 'disclosures still present');
+});
+
+// ---------------------------------------------------------------------------
+// S3D-B-F03 — proportionate work bounds and truncated populations
+// ---------------------------------------------------------------------------
+
+test('S3D-F03-1: many identical inventories hit the pair-work budget and disclose the omission', () => {
+  const files = [];
+  for (let s = 1; s <= 12; s += 1) {
+    for (const prefix of [1, 2, 3]) {
+      files.push(rlsFile({ name: `scope${s}/000${prefix}_x.up.sql`, content: 'CREATE TABLE x (id bigint);', orderIndex: prefix, scope: `scope${s}` }));
+    }
+  }
+  const lines = migrationInventoryDisclosures(files);
+  assert.match(lines.join('\n'), /bounded comparison work/, 'work-bound omission disclosed');
+  assert.doesNotMatch(lines.join('\n'), /strict subset|different supported prefix populations/, 'no exhaustive comparison implied');
+});
+
+test('S3D-F03-2: large content-match populations truncate the path listing and bound the pair work', () => {
+  const files = [];
+  for (let s = 1; s <= 10; s += 1) {
+    files.push(rlsFile({ name: `scope${s}/0001_x.up.sql`, content: 'CREATE TABLE x (id bigint);', orderIndex: 1, scope: `scope${s}` }));
+  }
+  const lines = migrationInventoryDisclosures(files);
+  assert.equal(lines.length, 2, 'content match + bounded-work omission');
+  assert.match(lines[0], /… \+2 more/, 'path population truncated and disclosed');
+  assert.match(lines[1], /bounded comparison work/, 'identical-inventory pair work is bounded and disclosed');
+});
+
+test('S3D-F03-3: large prefix populations truncate the prefix listing with disclosure', () => {
+  const files = [];
+  for (let p = 1; p <= 12; p += 1) {
+    files.push(rlsFile({ name: `sub/00${String(p).padStart(2, '0')}_x.up.sql`, content: `CREATE TABLE s${p} (id bigint);`, orderIndex: p, scope: 'sub' }));
+  }
+  for (let p = 1; p <= 20; p += 1) {
+    files.push(rlsFile({ name: `full/00${String(p).padStart(2, '0')}_x.up.sql`, content: `CREATE TABLE f${p} (id bigint);`, orderIndex: p, scope: 'full' }));
+  }
+  const lines = migrationInventoryDisclosures(files);
+  assert.match(lines.join('\n'), /… \+10 more/, 'prefix population truncated and disclosed');
+});
+
+// ---------------------------------------------------------------------------
+// S3D-B-F04 — discovery completeness gates definitive inventory conclusions
+// ---------------------------------------------------------------------------
+
+test('S3D-F04-1: incomplete discovery withholds inventory comparisons but preserves content matches', () => {
+  const lines = migrationInventoryDisclosures(
+    [
+      rlsFile({ name: 'a/0001_x.up.sql', content: MIG_3, orderIndex: 1, scope: 'a' }),
+      rlsFile({ name: 'b/0001_x.up.sql', content: MIG_3, orderIndex: 1, scope: 'b' }),
+      rlsFile({ name: 'a/0002_y.up.sql', content: 'CREATE TABLE y (id bigint);', orderIndex: 2, scope: 'a' }),
+    ],
+    { discoveryIncomplete: true },
+  );
+  assert.equal(lines.length, 1, 'only the independently established content match remains');
+  assert.match(lines[0], /identical content/);
+  assert.doesNotMatch(lines.join('\n'), /strict subset|different supported prefix populations/);
+});
+
+test('S3D-F04-2: provider path — an unlisted directory is disclosed and withholds inventory comparisons', async () => {
+  const result = await runRlsProvider(
+    {
+      'db/migrations/0001_users.up.sql': TABLE_NO_RLS,
+      'db/migrations/0002_projects.up.sql': TABLE_NO_RLS.replace('users', 'projects'),
+      'internal/pkg/db/migrations/0001_users.up.sql': TABLE_NO_RLS,
+    },
+    [{ rel: 'hidden-migrations', mode: 0 }],
+  );
+  const record = /** @type {import('../src/types.mjs').ProviderResult} */ (result);
+  const limitations = (record.limitations ?? []).join('\n');
+  assert.match(limitations, /discovery incomplete/, 'unlisted directory disclosed');
+  assert.match(limitations, /inventory comparisons withheld/, 'definitive inventory conclusions withheld');
+  assert.doesNotMatch(limitations, /strict subset|different supported prefix populations/, 'no subset/absence conclusion under incomplete discovery');
+});
+
+// ---------------------------------------------------------------------------
+// S3D-B-F05 — values vs identifiers vs structural fragments
+// ---------------------------------------------------------------------------
+
+test('S3D-F05-1: SQL guidance distinguishes values, identifiers and structural fragments', () => {
+  const findings = parseGosecJson(GOSEC_JSON, '/repo');
+  for (const rule of ['G201', 'G202']) {
+    const text = findings.find((f) => f.source.ruleId === rule)?.fixSummary ?? '';
+    assert.match(text, /ordinary value, pass it as a placeholder argument/, `${rule}: value guidance`);
+    assert.match(text, /identifier, verify constrained selection from a known identifier set or use a database-appropriate identifier-quoting helper/, `${rule}: identifier guidance`);
+    assert.match(text, /structural SQL fragment \(clause or ordering text\)/, `${rule}: fragment guidance`);
+  }
+  const g701 = findings.find((f) => f.source.ruleId === 'G701')?.fixSummary ?? '';
+  assert.match(g701, /Ordinary values must travel as placeholder arguments/);
+  assert.match(g701, /structural SQL fragments require application-controlled alternatives/);
+});
+
