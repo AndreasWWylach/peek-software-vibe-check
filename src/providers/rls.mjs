@@ -357,16 +357,10 @@ export const rlsProvider = {
   applicable: () => true,
   async run(_config, ctx) {
     const stack = ctx.stack ?? {};
-    if (!stack.sql) {
-      // C6B-R04: positively established absence of eligible inputs.
-      return {
-        findings: [],
-        status: 'not-applicable',
-        reason: 'no SQL migrations detected — nothing to check',
-        counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
-      };
-    }
 
+    // S3D-B-F04-R: collect BEFORE any status decision — the discovery walk
+    // accounts unlistable directories, so a missing SQL stack marker over an
+    // unlisted inventory is never a positive non-applicability.
     /** @type {RlsFile[]} */
     const files = [];
     /** @type {string[]} */
@@ -389,7 +383,31 @@ export const rlsProvider = {
       });
     }
 
+    const discoveryIncomplete = discoveryFailures.length > 0;
+
     if (files.length === 0) {
+      if (discoveryIncomplete) {
+        // S3D-B-F04-R: zero collected artifacts + listing failures = no
+        // usable evidence — never a positive non-applicability.
+        return {
+          findings: [],
+          status: 'failed',
+          reason: 'no SQL artifacts collected and migration-artifact discovery incomplete — no usable evidence',
+          limitations: [discoveryLimitation(discoveryFailures)],
+          counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+        };
+      }
+      if (!stack.sql) {
+        // C6B-R04: positively established absence of eligible inputs — the
+        // stack marker AND the collected inventory agree there is nothing
+        // to check, and discovery is complete.
+        return {
+          findings: [],
+          status: 'not-applicable',
+          reason: 'no SQL migrations detected — nothing to check',
+          counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
+        };
+      }
       return {
         findings: [],
         status: 'not-applicable',
@@ -426,6 +444,17 @@ export const rlsProvider = {
         // C6B-R01: positively established non-applicability — every readable
         // artifact is ClickHouse/MySQL, which have no RLS concept.
         const labels = nonPg.map((file) => `${file.name} (${file.dialect})`).join(', ');
+        if (discoveryIncomplete) {
+          // S3D-B-F04-R: positive non-applicability is not established while
+          // unlisted directories could hold PostgreSQL migrations.
+          return {
+            findings: [],
+            status: 'partially-completed',
+            reason: 'non-PostgreSQL SQL artifacts excluded, but migration-artifact discovery incomplete — positive non-applicability not established',
+            limitations: [`non-PostgreSQL SQL artifact(s) excluded: ${labels}`, discoveryLimitation(discoveryFailures)],
+            counts,
+          };
+        }
         return {
           findings: [],
           status: 'not-applicable',
@@ -439,6 +468,7 @@ export const rlsProvider = {
       const notes = [];
       if (unknown.length > 0) notes.push(`${unknown.length} SQL file(s) with unestablished dialect excluded from RLS analysis (${unknown.map((f) => f.name).join(', ')})`);
       if (nonPg.length > 0) notes.push(`${nonPg.length} non-PostgreSQL SQL file(s) excluded (${nonPg.map((f) => f.name).join(', ')})`);
+      if (discoveryIncomplete) notes.push(discoveryLimitation(discoveryFailures));
       return {
         findings: [],
         status: 'partially-completed',
@@ -571,15 +601,12 @@ export const rlsProvider = {
 
     // S3D-B-F01: factual comparison disclosures are SEPARATE from inspection
     // incompleteness — they never influence completion status.
-    // S3D-B-F04: definitive inventory comparisons require established
+    // S3D-B-F04/F04-R: definitive inventory comparisons require established
     // discovery completeness (directory-level listing failures are accounted
     // by the shared discovery walk); content matches survive incomplete
     // discovery because they are independently established byte facts.
-    const discoveryIncomplete = discoveryFailures.length > 0;
     if (discoveryIncomplete) {
-      limitations.push(
-        `migration-artifact discovery incomplete — ${discoveryFailures.length} director${discoveryFailures.length === 1 ? 'y' : 'ies'} could not be listed (${discoveryFailures.slice(0, 4).join(', ')}${discoveryFailures.length > 4 ? ', …' : ''}); definitive inventory comparisons withheld`,
-      );
+      limitations.push(discoveryLimitation(discoveryFailures));
     }
     const disclosures = migrationInventoryDisclosures(files, { discoveryIncomplete });
 
@@ -608,9 +635,30 @@ export const rlsProvider = {
       };
     }
     const combined = [...limitations, ...disclosures];
+    if (discoveryIncomplete) {
+      // S3D-B-F04-R: zero findings does NOT license a successful
+      // complete-inspection conclusion while unlisted directories could
+      // hold unjudged migrations.
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'RLS inspection complete over collected artifacts — migration-artifact discovery incomplete; successful inspection conclusion withheld',
+        limitations: combined,
+        counts,
+      };
+    }
     return { findings: [], limitations: combined.length > 0 ? combined : undefined, counts };
   },
 };
+
+/**
+ * S3D-B-F04-R: one shared discovery-incompleteness limitation text.
+ * @param {string[]} failures — absolute paths of unlistable directories.
+ * @returns {string}
+ */
+function discoveryLimitation(failures) {
+  return `migration-artifact discovery incomplete — ${failures.length} director${failures.length === 1 ? 'y' : 'ies'} could not be listed (${failures.slice(0, 4).join(', ')}${failures.length > 4 ? ', …' : ''}); definitive inventory comparisons withheld`;
+}
 
 /**
  * S3D-A-F04/F05 — bounded factual migration-artifact comparison.

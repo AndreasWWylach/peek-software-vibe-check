@@ -541,6 +541,41 @@ test('S3D-F04-2: provider path — an unlisted directory is disclosed and withho
 });
 
 // ---------------------------------------------------------------------------
+// S3D-B-F04-R — discovery completeness across zero-finding paths
+// ---------------------------------------------------------------------------
+
+test('S3D-F04-R-A: readable RLS-enabled artifacts + unlistable directory → NO complete-inspection conclusion', async () => {
+  const result = await runRlsProvider(
+    {
+      'db/migrations/0001_users.up.sql': TABLE_WITH_RLS,
+      'db/migrations/0002_projects.up.sql': TABLE_WITH_RLS.replace(/users/g, 'projects'),
+    },
+    [{ rel: 'hidden-migrations', mode: 0 }],
+  );
+  const record = /** @type {import('../src/types.mjs').ProviderResult} */ (result);
+  assert.equal((record.findings ?? []).length, 0, 'zero RLS findings');
+  assert.equal(record.status, 'partially-completed', 'no completed-without-findings under incomplete discovery');
+  const limitations = (record.limitations ?? []).join('\n');
+  assert.match(limitations, /discovery incomplete/, 'failure disclosed');
+  assert.doesNotMatch(limitations, /strict subset|different supported prefix populations|identical content/, 'no definitive inventory comparison');
+});
+
+test('S3D-F04-R-B: no collected eligible artifacts + unlistable directory → NO positive non-applicability', async () => {
+  const result = await runRlsProvider({}, [{ rel: 'only-migrations', mode: 0 }]);
+  const record = /** @type {import('../src/types.mjs').ProviderResult} */ (result);
+  assert.equal((record.findings ?? []).length, 0);
+  assert.equal(record.status, 'failed', 'no usable evidence — never positive not-applicable');
+  assert.match((record.limitations ?? []).join('\n'), /discovery incomplete/);
+});
+
+test('S3D-F04-R-C: zero collected artifacts with COMPLETE discovery stays positively not-applicable', async () => {
+  const result = await runRlsProvider({});
+  const record = /** @type {import('../src/types.mjs').ProviderResult} */ (result);
+  assert.equal((record.findings ?? []).length, 0);
+  assert.equal(record.status, 'not-applicable', 'established empty inventory keeps positive non-applicability');
+});
+
+// ---------------------------------------------------------------------------
 // S3D-B-F05 — values vs identifiers vs structural fragments
 // ---------------------------------------------------------------------------
 
