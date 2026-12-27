@@ -119,9 +119,9 @@ test('S3F-D: Go module + conventional test source — language convention, no de
   });
   assert.equal(findings.length, 0);
   const text = limitations.join('\n');
-  assert.match(text, /Go module context established at backend\/go\.mod/);
+  assert.match(text, /Go module file present at backend\/go\.mod/);
+  assert.match(text, /file presence only \(module semantics not assessed\)/);
   assert.match(text, /`go test` is the language-convention invocation/);
-  assert.match(text, /no declared test command is established by a go\.mod/);
   assert.doesNotMatch(text, /no recognized test-run configuration/, 'convention evidence suppresses the absence line');
 });
 
@@ -152,12 +152,13 @@ test('S3F-G: PHP recognized test configuration or invocation', async () => {
     'phpunit.xml': '<?xml version="1.0"?><phpunit></phpunit>\n',
     'tests/CalcTest.php': PHP_TEST,
   });
-  assert.match(phpunit.limitations.join('\n'), /recognized PHPUnit configuration file at phpunit\.xml/);
+  assert.match(phpunit.limitations.join('\n'), /PHPUnit configuration file present at phpunit\.xml/);
+  assert.match(phpunit.limitations.join('\n'), /configuration validity not assessed/);
   const composer = await run({
     'composer.json': JSON.stringify({ scripts: { test: 'phpunit' } }),
     'tests/CalcTest.php': PHP_TEST,
   });
-  assert.match(composer.limitations.join('\n'), /recognized PHPUnit invocation declared in composer\.json \(script `test`\)/);
+  assert.match(composer.limitations.join('\n'), /recognized test-runner invocation declared in composer\.json \(script `test`, runner phpunit\)/);
 });
 
 // ---------------------------------------------------------------------------
@@ -188,7 +189,7 @@ test('S3F-I: mixed Go backend / Node frontend — distinct component-scoped evid
     'frontend/app.test.js': NODE_TEST,
   });
   const text = limitations.join('\n');
-  const goLine = text.split('\n').find((l) => l.includes('Go module context'));
+  const goLine = text.split('\n').find((l) => l.includes('Go module file present'));
   const nodeLine = text.split('\n').find((l) => l.includes('recognized test-runner invocation'));
   assert.ok(goLine, 'Go evidence present');
   assert.ok(nodeLine, 'Node evidence present');
@@ -206,7 +207,7 @@ test('S3F-J: unrelated sibling configuration must not transfer authority', async
     'frontend/app.test.js': NODE_TEST,
   });
   const text = limitations.join('\n');
-  assert.match(text, /Go module context established at backend\/go\.mod/);
+  assert.match(text, /Go module file present at backend\/go\.mod/);
   assert.doesNotMatch(text, /no recognized test-run configuration/, 'repo-wide absence must not fire while the backend convention exists');
   assert.doesNotMatch(text, /recognized test-runner invocation/, 'no runner invented for the frontend');
   assert.doesNotMatch(text, /frontend.*invocation|invocation.*frontend/, 'no cross-component invocation claim');
@@ -237,7 +238,7 @@ test('S3F-K: unreadable/unparseable configuration withholds absence conclusions'
   const textM = malformed.limitations.join('\n');
   assert.match(textM, /inspection incomplete/);
   assert.match(textM, /package\.json \(unparseable\)/);
-  assert.match(textM, /Go module context established at backend\/go\.mod/, 'positive evidence from readable artifacts still reported');
+  assert.match(textM, /Go module file present at backend\/go\.mod/, 'positive evidence from readable artifacts still reported');
   assert.doesNotMatch(textM, /no recognized test-run configuration/);
 });
 
@@ -262,4 +263,112 @@ test('S3F-L: no test files, helper-only files and non-code artifacts keep existi
   assert.equal(helpers.counts?.analyzedFiles, 0);
   assert.equal(helpers.counts?.skippedFiles, 1, 'existing population semantics preserved');
   assert.match(helpers.limitations.join('\n'), /no recognized test-run configuration/, 'complete absence is disclosed');
+});
+
+// ---------------------------------------------------------------------------
+// S3F-R01 — complete-token, command-position recognition
+// ---------------------------------------------------------------------------
+
+test('S3F-R01-A: vitest-custom-wrapper never receives runner attribution', async () => {
+  const { limitations } = await run({
+    'package.json': JSON.stringify({ scripts: { test: 'vitest-custom-wrapper' } }),
+    'src/calc.test.js': NODE_TEST,
+  });
+  const text = limitations.join('\n');
+  assert.match(text, /declared test command in package\.json/);
+  assert.match(text, /not a recognized runner invocation/);
+  assert.doesNotMatch(text, /recognized test-runner invocation/, 'complete-token boundary holds');
+});
+
+test('S3F-R01-B: echo phpunit never receives PHPUnit attribution', async () => {
+  const { limitations } = await run({
+    'composer.json': JSON.stringify({ scripts: { test: 'echo phpunit' } }),
+    'tests/CalcTest.php': PHP_TEST,
+  });
+  const text = limitations.join('\n');
+  assert.match(text, /declared test command in composer\.json/);
+  assert.doesNotMatch(text, /recognized test-runner invocation/, 'command-position boundary holds');
+});
+
+test('S3F-R01-C: genuinely supported runner declarations remain recognized', async () => {
+  const node = await run({
+    'package.json': JSON.stringify({ scripts: { test: 'vitest run', 'test:unit': 'node --test' } }),
+    'src/calc.test.js': NODE_TEST,
+  });
+  const n = node.limitations.join('\n');
+  assert.match(n, /runner vitest/);
+  assert.match(n, /runner node --test/);
+  assert.doesNotMatch(n, /not a recognized runner invocation/);
+  const php = await run({
+    'composer.json': JSON.stringify({ scripts: { test: '@php phpunit' } }),
+    'tests/CalcTest.php': PHP_TEST,
+  });
+  assert.match(php.limitations.join('\n'), /runner phpunit/);
+});
+
+// ---------------------------------------------------------------------------
+// S3F-R02 — artifact evidence boundaries
+// ---------------------------------------------------------------------------
+
+test('S3F-R02-A: unrelated tox configuration is never pytest evidence', async () => {
+  const { limitations } = await run({
+    'tox.ini': '[testenv]\ncommands = python -m unittest\n',
+    'tests/test_math.py': PY_TEST,
+  });
+  const text = limitations.join('\n');
+  assert.match(text, /tox configuration present at tox\.ini without a \[pytest\] section/);
+  assert.match(text, /not treated as pytest configuration/);
+  assert.doesNotMatch(text, /recognized pytest/, 'no pytest attribution for unittest tox environments');
+});
+
+test('S3F-R02-B: tox.ini with a [pytest] section remains recognized; empty named configuration stays presence-only', async () => {
+  const withPytest = await run({
+    'tox.ini': '[pytest]\nminversion = 8.0\n',
+    'tests/test_math.py': PY_TEST,
+  });
+  assert.match(withPytest.limitations.join('\n'), /recognized pytest configuration section in tox\.ini/);
+  const empty = await run({
+    'phpunit.xml': '',
+    'tests/CalcTest.php': PHP_TEST,
+  });
+  const e = empty.limitations.join('\n');
+  assert.match(e, /PHPUnit configuration file present at phpunit\.xml/);
+  assert.match(e, /configuration validity not assessed/, 'empty file gets presence-only disclosure');
+});
+
+// ---------------------------------------------------------------------------
+// S3F-R03 — essential uncertainty survives saturation
+// ---------------------------------------------------------------------------
+
+test('S3F-R03-A: incomplete-inspection disclosure survives optional-line saturation', async () => {
+  /** @type {Record<string, string>} */
+  const files = { 'src/calc.test.js': NODE_TEST };
+  for (let i = 1; i <= 12; i += 1) {
+    files[`pkg${String(i).padStart(2, '0')}/package.json`] = JSON.stringify({ scripts: { test: 'vitest run' } });
+  }
+  files['pkg99/package.json'] = '{not valid json';
+  const { limitations } = await run(files);
+  const text = limitations.join('\n');
+  assert.match(text, /omitted \(bounded disclosure\)/, 'saturation disclosed');
+  assert.match(text, /test-run configuration inspection incomplete/, 'ESSENTIAL incompleteness line survives');
+  assert.match(text, /absence conclusions withheld/);
+  assert.doesNotMatch(text, /no recognized test-run configuration/);
+});
+
+// ---------------------------------------------------------------------------
+// S3F-R04 — unrelated recognition must not suppress contextual guidance
+// ---------------------------------------------------------------------------
+
+test('S3F-R04-A: unassessed frontend command keeps scoped guidance despite recognized backend convention', async () => {
+  const { limitations } = await run({
+    'backend/go.mod': 'module example.com/backend\n\ngo 1.23\n',
+    'backend/calc_test.go': GO_TEST,
+    'frontend/package.json': JSON.stringify({ scripts: { test: 'echo OK' } }),
+    'frontend/app.test.js': NODE_TEST,
+  });
+  const text = limitations.join('\n');
+  assert.match(text, /Go module file present at backend\/go.mod/, 'backend convention still disclosed');
+  assert.match(text, /declared test command\(s\) in frontend\/package\.json are not recognized runner invocations/, 'scoped guidance for the observed unassessed command');
+  assert.match(text, /investigation-first/);
+  assert.match(text, /verify how the tests associated with those commands are selected and executed/);
 });

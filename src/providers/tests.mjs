@@ -95,38 +95,23 @@ const GO_TEST_DECL_RE =
   /func\s+(?:\(\s*\w+\s+\*?[\w.]+\s*\)\s*)?Test\w+\s*\(/;
 
 // ---------------------------------------------------------------------------
-// S3F — bounded test-runner configuration recognition (S3F-F01/F02/F03/F04)
-//
-// Evidence boundary (S3F-F01): only TWO levels are within recognition scope:
-//   (1) test SOURCE presence, (2) test-runner CONFIGURATION or conventional
-//   invocation evidence. Test selection/participation, executability and
-//   behavioral verification are NEVER established here — a configuration file,
-//   module declaration or test-named script does not independently establish
-//   test participation, execution or meaningful verification, and an
-//   unrecognized configuration is NEVER described as proof of dead or
-//   unrunnable tests (S3F-F02: bounded documented shapes only; no arbitrary
-//   shell interpretation; no invented runner identity).
-//
-// S3F-F03 attribution: every evidence line carries its configuration file's
-//   repo-relative path (component scope). Repository-wide stack recognition is
-//   never used to transfer configuration evidence between components; mixed
-//   stacks and unrelated siblings each disclose their own facts.
-//
-// S3F-F04 completeness before absence: the configuration walk accounts
-//   unlistable directories and unreadable/unparseable configuration artifacts;
-//   configuration-ABSENCE conclusions are withheld while inspection is
-//   incomplete. (Recorded under C7-INV-01: the tests provider's existing
-//   TEST-SOURCE discovery `collectFiles` above still swallows readdir errors —
-//   a pre-existing shared-discovery limitation, NOT expanded into a new
-//   absence conclusion by this increment.)
-//
-// S3F-F05: disclosures only — no new finding, no new score contribution, no
-//   readiness consequence. Where configuration uncertainty warrants action,
-//   investigation-first guidance is included in the disclosure text.
+// S3F — bounded test-runner configuration recognition (F01..F05, R01..R05).
+// Evidence boundary (F01): recognition covers ONLY test-source presence and
+// configuration/convention evidence — participation, executability and
+// behavioral verification are NEVER established; unrecognized configuration
+// is never called dead or unrunnable. R01: runners match as COMPLETE tokens
+// in COMMAND position (`vitest-custom-wrapper`, `echo phpunit` never match).
+// R02: filename presence never establishes configuration validity or module
+// semantics; tox.ini is pytest evidence only with a `[pytest]` section.
+// R03: optional lines are capped; omission + incomplete-inspection
+// disclosures are ESSENTIAL and always survive. R04: guidance is keyed to
+// OBSERVED unassessed command paths, never suppressed by unrelated recognized
+// evidence. F03/F04/F05: path-scoped evidence; absence gated on complete
+// inspection (failures recorded via the provider-local walk — C7-INV-01 not
+// expanded); display-only, no finding/score/readiness/status consequence.
 // ---------------------------------------------------------------------------
 
-/** Pinned configuration artifact filenames within the bounded recognition
- * scope (S3F-F02 — documented shapes only). */
+/** Pinned configuration artifact filenames (S3F-F02 — documented shapes only). */
 const CONFIG_FILENAMES = new Set([
   'package.json',
   'go.mod',
@@ -140,17 +125,17 @@ const CONFIG_FILENAMES = new Set([
 ]);
 
 /**
- * Recognized NodeJS/TS test-runner invocation shapes (S3F-F02 — conservative
- * documented set; the script value must START with an optional package-manager
- * prefix followed by a known runner). `echo OK`, custom scripts and arbitrary
- * shell programs do NOT match — they are disclosed as declared-but-unassessed.
+ * Recognized NodeJS/TS test-runner shapes (S3F-R01 — complete token in
+ * command position after an optional package-manager prefix).
+ * `vitest-custom-wrapper`, `echo OK` and custom scripts do NOT match.
  */
 const NODE_RUNNER_RE =
-  /^\s*(?:npx\s+|pnpm\s+(?:exec\s+)?|yarn\s+|bunx?\s+)?(vitest|jest|mocha|ava|tap|playwright\s+test|cypress\s+(?:run|open)|node\s+--test|tsx\s+--test)\b/;
+  /^\s*(?:npx\s+|pnpm\s+(?:exec\s+)?|yarn\s+|bunx?\s+)?(vitest|jest|mocha|ava|tap|playwright\s+test|cypress\s+(?:run|open)|node\s+--test|tsx\s+--test)(?=\s|$)/;
 
-/** PHPUnit invocation evidence inside a composer script value — the documented
- * `phpunit` binary name (bounded token match, never interpreted as execution). */
-const PHPUNIT_INVOCATION_RE = /(?:^|[\s@&;])phpunit\b/i;
+/** PHPUnit in a composer script value (S3F-R01 — complete token in command
+ * position, optionally after `@php` / `vendor/bin/`; `echo phpunit` never
+ * matches). */
+const PHPUNIT_INVOCATION_RE = /^(?:@php\s+|vendor\/bin\/)?phpunit(?=\s|$)/i;
 
 /** pytest section evidence in pyproject.toml (`[tool.pytest...]`). */
 const PYPROJECT_PYTEST_RE = /^\s*\[tool\.pytest[^\]]*\]/m;
@@ -158,75 +143,94 @@ const PYPROJECT_PYTEST_RE = /^\s*\[tool\.pytest[^\]]*\]/m;
 /** pytest section evidence in setup.cfg (`[tool:pytest]`). */
 const SETUPCFG_PYTEST_RE = /^\s*\[tool:pytest\]/m;
 
+/** pytest section evidence in tox.ini (`[pytest]` — S3F-R02: a tox.ini
+ * WITHOUT this section is unrelated tox configuration, not pytest). */
+const TOX_PYTEST_RE = /^\s*\[pytest\]/m;
+
 /**
- * Recursively collect the pinned configuration artifacts under `dir`,
- * accounting unlistable directories (S3F-F04).
- * @param {string} dir — absolute directory.
- * @param {string} repoRoot
- * @param {string[]} out — accumulates repo-relative paths.
- * @param {string[]} failures — accumulates absolute paths of unlistable dirs.
+ * Bounded extraction of test-script entries from a JSON manifest
+ * (package.json / composer.json share this exact responsibility — S3F-R05).
+ * @param {{ scripts?: unknown }} manifest — parsed JSON object.
+ * @returns {Array<{ key: string; value: string }>} sorted `test`/`test:*`
+ *   entries with non-empty string values.
  */
-function collectConfigArtifacts(dir, repoRoot, out, failures) {
-  let entries;
-  try {
-    entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
-    failures.push(dir);
-    return;
+function testScriptEntries(manifest) {
+  const scripts = manifest && typeof manifest === 'object' && manifest.scripts && typeof manifest.scripts === 'object' ? /** @type {Record<string, unknown>} */ (manifest.scripts) : null;
+  if (!scripts) return [];
+  /** @type {Array<{ key: string; value: string }>} */
+  const out = [];
+  for (const key of Object.keys(scripts).sort()) {
+    if (!/^test($|:)/.test(key)) continue;
+    const value = scripts[key];
+    if (typeof value === 'string' && value.trim() !== '') out.push({ key, value });
   }
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    const abs = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (isIgnoredDir(entry.name)) continue;
-      collectConfigArtifacts(abs, repoRoot, out, failures);
-    } else if (entry.isFile() && CONFIG_FILENAMES.has(entry.name.toLowerCase())) {
-      out.push(toRepoFile(abs, repoRoot));
-    }
+  return out;
+}
+
+/**
+ * Parse a JSON configuration artifact; unparseable artifacts are recorded
+ * (S3F-F04 — they withhold absence conclusions, never fabricate facts).
+ * @param {string} content
+ * @param {string} repoFile
+ * @param {string[]} malformed
+ * @returns {{ scripts?: unknown } | null} the parsed manifest, or null.
+ */
+function parseJsonManifest(content, repoFile, malformed) {
+  try {
+    return /** @type {{ scripts?: unknown }} */ (JSON.parse(content));
+  } catch {
+    malformed.push(`${repoFile} (unparseable)`);
+    return null;
   }
 }
 
 /**
  * Bounded display-only test-run configuration disclosures (S3F Objective).
- * Positive configuration facts are reported from successfully inspected
- * artifacts; absence conclusions require complete inspection; guidance is
- * investigation-first and never establishes runnability or verification.
+ * Positive facts are reported from successfully inspected artifacts; absence
+ * requires complete inspection; guidance is keyed to observed unassessed
+ * commands (S3F-R04) and never establishes runnability or verification.
  * @param {RunContext} ctx
- * @param {boolean} testFilesPresent — whether the tests provider admitted any
- *   test source files (drives the investigation-first guidance line only).
+ * @param {boolean} testFilesPresent — drives the guidance lines only.
+ * @param {string[]} artifacts — configuration artifact paths from the shared
+ *   discovery walk.
+ * @param {string[]} failures — unlistable directories from the same walk.
  * @returns {string[]} bounded disclosure lines (display-only).
  */
-export function testConfigDisclosures(ctx, testFilesPresent) {
+export function testConfigDisclosures(ctx, testFilesPresent, artifacts, failures) {
   const MAX_LINES = 10;
   const MAX_LINE_CHARS = 600;
   const MAX_LISTED_PATHS = 8;
   /** @type {string[]} */
   const lines = [];
   /** @type {string[]} */
-  const failures = [];
-  /** @type {string[]} */
-  const artifacts = [];
-  for (const target of ctx.targets.filter((target) => existsSync(target))) {
-    collectConfigArtifacts(target, ctx.repoRoot, artifacts, failures);
-  }
-  /** @type {string[]} */
   const malformed = [];
+  /** @type {string[]} */
+  const unassessed = [];
   let recognizedCount = 0;
+  let omitted = false;
 
-  /** Cap one disclosure line; truncation is disclosed.
-   * @param {string} text
-   */
-  const pushLine = (text) => {
-    if (lines.length >= MAX_LINES) return;
-    const truncated = text.length > MAX_LINE_CHARS ? `${text.slice(0, MAX_LINE_CHARS - 14)} … (truncated)` : text;
-    lines.push(truncated);
-  };
   /** Cap a path listing; truncated listings are disclosed.
    * @param {string[]} items
    * @returns {string}
    */
   const listItems = (items) =>
     items.length > MAX_LISTED_PATHS ? `${items.slice(0, MAX_LISTED_PATHS).join(', ')}, … +${items.length - MAX_LISTED_PATHS} more` : items.join(', ');
+  /** One OPTIONAL observation line: bounded, truncation disclosed.
+   * @param {string} text
+   */
+  const pushLine = (text) => {
+    if (lines.length >= MAX_LINES) {
+      omitted = true;
+      return;
+    }
+    lines.push(text.length > MAX_LINE_CHARS ? `${text.slice(0, MAX_LINE_CHARS - 14)} … (truncated)` : text);
+  };
+  /** One ESSENTIAL line: always survives the bounds (S3F-R03).
+   * @param {string} text
+   */
+  const pushEssential = (text) => {
+    lines.push(text.length > MAX_LINE_CHARS ? `${text.slice(0, MAX_LINE_CHARS - 14)} … (truncated)` : text);
+  };
 
   for (const repoFile of [...new Set(artifacts)].sort()) {
     const abs = join(ctx.repoRoot, repoFile);
@@ -239,32 +243,22 @@ export function testConfigDisclosures(ctx, testFilesPresent) {
     }
     const base = repoFile.split(/[\\/]/).pop() ?? '';
 
-    if (base === 'package.json') {
-      /** @type {{ scripts?: unknown }} */
-      let pkg;
-      try {
-        pkg = /** @type {{ scripts?: unknown }} */ (JSON.parse(content));
-      } catch {
-        malformed.push(`${repoFile} (unparseable)`);
-        continue;
-      }
-      const scripts = pkg && typeof pkg === 'object' && pkg.scripts && typeof pkg.scripts === 'object' ? /** @type {Record<string, unknown>} */ (pkg.scripts) : null;
-      if (scripts) {
-        for (const key of Object.keys(scripts).sort()) {
-          if (!/^test($|:)/.test(key)) continue;
-          const value = scripts[key];
-          if (typeof value !== 'string' || value.trim() === '') continue;
-          const runner = NODE_RUNNER_RE.exec(value);
-          if (runner) {
-            recognizedCount += 1;
-            pushLine(
-              `recognized test-runner invocation declared in ${repoFile} (script \`${key}\`, runner ${runner[1].replace(/\s+/g, ' ').trim()}) — declaration presence only (test selection, participation and execution are not established)`,
-            );
-          } else {
-            pushLine(
-              `declared test command in ${repoFile} (script \`${key}\`) — command not a recognized runner invocation; not assessed (no runnability or verification conclusion)`,
-            );
-          }
+    if (base === 'package.json' || base === 'composer.json') {
+      const manifest = parseJsonManifest(content, repoFile, malformed);
+      if (!manifest) continue;
+      const isComposer = base === 'composer.json';
+      for (const { key, value } of testScriptEntries(manifest)) {
+        const runner = isComposer ? (PHPUNIT_INVOCATION_RE.test(value) ? 'phpunit' : null) : NODE_RUNNER_RE.exec(value)?.[1]?.replace(/\s+/g, ' ').trim() ?? null;
+        if (runner) {
+          recognizedCount += 1;
+          pushLine(
+            `recognized test-runner invocation declared in ${repoFile} (script \`${key}\`, runner ${runner}) — declaration presence only (test selection, participation and execution are not established)`,
+          );
+        } else {
+          unassessed.push(repoFile);
+          pushLine(
+            `declared test command in ${repoFile} (script \`${key}\`) — command not a recognized runner invocation; not assessed (no runnability or verification conclusion)`,
+          );
         }
       }
       continue;
@@ -273,7 +267,7 @@ export function testConfigDisclosures(ctx, testFilesPresent) {
     if (base === 'go.mod') {
       recognizedCount += 1;
       pushLine(
-        `Go module context established at ${repoFile} — \`go test\` is the language-convention invocation; no declared test command is established by a go.mod (module context only)`,
+        `Go module file present at ${repoFile} — file presence only (module semantics not assessed); \`go test\` is the language-convention invocation; no declared test command is established`,
       );
       continue;
     }
@@ -285,9 +279,18 @@ export function testConfigDisclosures(ctx, testFilesPresent) {
       }
       continue;
     }
-    if (base === 'pytest.ini' || base === 'tox.ini') {
+    if (base === 'pytest.ini') {
       recognizedCount += 1;
-      pushLine(`recognized pytest configuration file at ${repoFile} — configuration presence only (test participation and execution are not established)`);
+      pushLine(`pytest configuration file present at ${repoFile} — documented filename convention only (configuration validity not assessed)`);
+      continue;
+    }
+    if (base === 'tox.ini') {
+      if (TOX_PYTEST_RE.test(content)) {
+        recognizedCount += 1;
+        pushLine(`recognized pytest configuration section in ${repoFile} — configuration presence only (test participation and execution are not established)`);
+      } else {
+        pushLine(`tox configuration present at ${repoFile} without a [pytest] section — not treated as pytest configuration`);
+      }
       continue;
     }
     if (base === 'setup.cfg') {
@@ -299,55 +302,38 @@ export function testConfigDisclosures(ctx, testFilesPresent) {
     }
     if (base === 'phpunit.xml' || base === 'phpunit.xml.dist') {
       recognizedCount += 1;
-      pushLine(`recognized PHPUnit configuration file at ${repoFile} — configuration presence only (test participation and execution are not established)`);
-      continue;
-    }
-    if (base === 'composer.json') {
-      /** @type {{ scripts?: unknown }} */
-      let composer;
-      try {
-        composer = /** @type {{ scripts?: unknown }} */ (JSON.parse(content));
-      } catch {
-        malformed.push(`${repoFile} (unparseable)`);
-        continue;
-      }
-      const scripts = composer && typeof composer === 'object' && composer.scripts && typeof composer.scripts === 'object' ? /** @type {Record<string, unknown>} */ (composer.scripts) : null;
-      if (scripts) {
-        for (const key of Object.keys(scripts).sort()) {
-          if (!/^test($|:)/.test(key)) continue;
-          const value = scripts[key];
-          if (typeof value !== 'string' || value.trim() === '') continue;
-          if (PHPUNIT_INVOCATION_RE.test(value)) {
-            recognizedCount += 1;
-            pushLine(`recognized PHPUnit invocation declared in ${repoFile} (script \`${key}\`) — declaration presence only (test participation and execution are not established)`);
-          } else {
-            pushLine(`declared test command in ${repoFile} (script \`${key}\`) — command not a recognized runner invocation; not assessed (no runnability or verification conclusion)`);
-          }
-        }
-      }
+      pushLine(`PHPUnit configuration file present at ${repoFile} — documented filename convention only (configuration validity not assessed)`);
       continue;
     }
   }
 
-  if (lines.length >= MAX_LINES) {
-    lines.push('additional test-run configuration observations omitted (bounded disclosure)');
+  if (omitted) {
+    pushEssential('additional test-run configuration observations omitted (bounded disclosure)');
   }
 
   const complete = failures.length === 0 && malformed.length === 0;
   if (!complete) {
-    pushLine(
+    // S3F-R03: the incomplete-inspection disclosure is ESSENTIAL — it must
+    // survive saturation of the optional observation lines.
+    pushEssential(
       `test-run configuration inspection incomplete — ${failures.length} director${failures.length === 1 ? 'y' : 'ies'} could not be listed${malformed.length > 0 ? `; ${malformed.length} configuration artifact(s) unreadable or unparseable (${listItems(malformed)})` : ''}; configuration-absence conclusions withheld`,
     );
     return lines;
   }
-  if (recognizedCount === 0) {
+  if (testFilesPresent && unassessed.length > 0) {
+    // S3F-R04: guidance is keyed to the OBSERVED unassessed commands — it is
+    // never suppressed by unrelated recognized evidence elsewhere.
+    pushEssential(
+      `declared test command(s) in ${listItems([...new Set(unassessed)])} are not recognized runner invocations — verify how the tests associated with those commands are selected and executed; if no reproducible invocation exists, establish one using the project's existing framework, and confirm that the invocation selects the intended tests and propagates failures (investigation-first — no runnability or verification conclusion is established)`,
+    );
+  } else if (recognizedCount === 0) {
     if (lines.length === 0) {
-      pushLine(
+      pushEssential(
         'no recognized test-run configuration or invocation convention found among the inspected configuration artifacts — this does not establish that tests are dead or unrunnable',
       );
     }
     if (testFilesPresent) {
-      pushLine(
+      pushEssential(
         "verify how the existing tests are selected and executed; if no reproducible invocation exists, establish one using the project's existing framework, and confirm that the invocation selects the intended tests and propagates failures (investigation-first — no runnability or verification conclusion is established)",
       );
     }
@@ -380,13 +366,17 @@ export const testsProvider = {
 
     /** @type {string[]} */
     const seen = [];
+    /** @type {string[]} */
+    const seenConfig = [];
+    /** @type {string[]} */
+    const discoveryFailures = [];
     for (const target of targets) {
-      collectFiles(target, ctx.repoRoot, seen);
+      collectFiles(target, ctx.repoRoot, seen, seenConfig, discoveryFailures);
     }
     const testFiles = [...new Set(seen)].filter(isTestFile);
     // S3F: display-only configuration disclosures — never a finding, never a
     // score or readiness contribution, never a completion-status input.
-    const configDisclosures = testConfigDisclosures(ctx, testFiles.length > 0);
+    const configDisclosures = testConfigDisclosures(ctx, testFiles.length > 0, seenConfig, discoveryFailures);
 
     if (testFiles.length === 0) {
       ctx.log('  no test files found');
@@ -478,16 +468,23 @@ function isTestMainOnly(content) {
 
 /**
  * Recursively collect repo-relative file paths under `dir`, skipping junk dirs
- * (node_modules, dist, …) and data/docs files.
+ * and data/docs files. S3F-R05 consolidation: the SAME walk collects the
+ * pinned configuration artifacts (configOut) and accounts unlistable
+ * directories (failures) — one provider-local traversal.
  * @param {string} dir — absolute directory.
  * @param {string} repoRoot
- * @param {string[]} out — accumulates repo-relative paths.
+ * @param {string[]} out — accumulates repo-relative source paths.
+ * @param {string[] | null} [configOut=null] - accumulates configuration
+ *   artifact paths (pinned filenames, not subject to the non-code filter).
+ * @param {string[] | null} [failures=null] - accumulates absolute paths of
+ *   unlistable directories.
  */
-function collectFiles(dir, repoRoot, out) {
+function collectFiles(dir, repoRoot, out, configOut = null, failures = null) {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
+    if (failures) failures.push(dir);
     return;
   }
   for (const entry of entries) {
@@ -495,9 +492,10 @@ function collectFiles(dir, repoRoot, out) {
     const abs = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (isIgnoredDir(entry.name)) continue;
-      collectFiles(abs, repoRoot, out);
+      collectFiles(abs, repoRoot, out, configOut, failures);
     } else if (entry.isFile()) {
       const repoFile = toRepoFile(abs, repoRoot);
+      if (configOut && CONFIG_FILENAMES.has(entry.name.toLowerCase())) configOut.push(repoFile);
       if (isIgnoredDir(repoFile) || hasNonCodeExt(repoFile)) continue;
       out.push(repoFile);
     }
