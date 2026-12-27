@@ -567,6 +567,11 @@ export const rlsProvider = {
       );
     }
 
+    // S3D-A-F04/F05 — bounded factual migration-artifact comparison
+    // disclosures (neutral, capped, investigation-recommendation only;
+    // never attached to individual findings and never a scoring change).
+    limitations.push(...migrationInventoryDisclosures(files));
+
     if (findings.length > 0) {
       return limitations.length > 0
         ? { findings, status: 'partially-completed', reason: 'RLS findings retained; inspection incomplete or partially disclosed', limitations, counts }
@@ -594,6 +599,124 @@ export const rlsProvider = {
     return { findings: [], limitations: limitations.length > 0 ? limitations : undefined, counts };
   },
 };
+
+/**
+ * S3D-A-F04/F05 — bounded factual migration-artifact comparison.
+ * Computes ONLY the observations the qualified contract authorizes:
+ *   1. Two admitted pg-dialect artifacts share the supported numeric prefix
+ *      AND have identical content → factual content-match disclosure.
+ *   2. Two migration inventories (component scopes where EVERY collected
+ *      artifact is readable, PostgreSQL-dialect and carries a unique
+ *      supported numeric prefix) contain different prefix populations →
+ *      factual inventory-difference disclosure; a strict subset additionally
+ *      carries the investigation recommendation.
+ * Neutral scope descriptions only: NO canonical/embedded/stale/copied/
+ * deployment-authoritative wording and NO lineage/ownership/deployment
+ * inference. Comparisons are withheld where discovery is incomplete
+ * (unreadable artifacts), dialects differ, or prefixes are ambiguous or
+ * duplicated — positive content equality alone is never a definitive
+ * subset claim. Deterministic and bounded: one pass over already-collected
+ * file contents, fixed disclosure caps, sorted output.
+ * @param {RlsFile[]} files — ALL collected artifacts (any dialect/readability).
+ * @returns {string[]} bounded disclosure lines (surfaced via provider limitations).
+ */
+export function migrationInventoryDisclosures(files) {
+  /** @type {string[]} */
+  const lines = [];
+  const MAX_LINES = 12;
+
+  // 1) Content matches — same supported prefix AND identical content, in
+  //    DIFFERENT migration scopes (same-scope duplicate prefixes are
+  //    already disclosed as an ordering problem).
+  /** @type {Map<number, Map<string, RlsFile[]>>} */
+  const byPrefix = new Map();
+  for (const file of files) {
+    if (file.dialect !== 'pg' || file.content === null || file.orderIndex === null) continue;
+    let byHash = byPrefix.get(file.orderIndex);
+    if (!byHash) {
+      byHash = new Map();
+      byPrefix.set(file.orderIndex, byHash);
+    }
+    const group = byHash.get(file.content) ?? [];
+    group.push(file);
+    byHash.set(file.content, group);
+  }
+  const contentPrefixes = [...byPrefix.keys()].sort((a, b) => a - b);
+  for (const prefix of contentPrefixes) {
+    const byHash = /** @type {Map<string, RlsFile[]>} */ (byPrefix.get(prefix));
+    const entries = [...byHash.entries()].sort((a, b) => a[1][0].name.localeCompare(b[1][0].name));
+    for (const [, group] of entries) {
+      if (group.length < 2) continue;
+      const scopes = new Set(group.map((file) => file.scope));
+      if (scopes.size < 2) continue; // same-scope duplicates are an ordering disclosure, not a content match
+      if (lines.length >= MAX_LINES) {
+        lines.push('additional migration-artifact comparison observations omitted (bounded disclosure)');
+        return lines;
+      }
+      const names = group.map((file) => file.name).sort();
+      lines.push(
+        `migration artifacts ${names.join(', ')} carry the same supported numeric prefix ${prefix} and have identical content — a factual content match only (no schema-lineage or deployment conclusion established); verify whether the duplicated migration content is intentional`,
+      );
+    }
+  }
+
+  // 2) Inventory comparisons — complete, comparable inventories only.
+  /** @type {Map<string, { prefixes: number[]; complete: boolean }>} */
+  const inventories = new Map();
+  for (const file of files) {
+    let inv = inventories.get(file.scope);
+    if (!inv) {
+      inv = { prefixes: [], complete: true };
+      inventories.set(file.scope, inv);
+    }
+    // A complete inventory requires every file in the scope to be readable,
+    // PostgreSQL-dialect and uniquely prefixed — anything else withholds
+    // definitive comparisons for that scope (S3D-A-F05).
+    if (file.content === null || file.dialect !== 'pg' || file.orderIndex === null) {
+      inv.complete = false;
+      continue;
+    }
+    inv.prefixes.push(file.orderIndex);
+  }
+  /** @type {Array<[string, { prefixes: number[]; complete: boolean }]>} */
+  const completeScopes = [];
+  for (const [scope, inv] of inventories) {
+    if (!inv.complete || inv.prefixes.length === 0) continue;
+    const unique = new Set(inv.prefixes);
+    if (unique.size !== inv.prefixes.length) continue; // duplicate prefix → not a valid sequence comparison
+    inv.prefixes = [...unique].sort((a, b) => a - b);
+    completeScopes.push([scope, inv]);
+  }
+  completeScopes.sort((a, b) => a[0].localeCompare(b[0]));
+  for (let i = 0; i < completeScopes.length; i += 1) {
+    for (let j = i + 1; j < completeScopes.length; j += 1) {
+      const [scopeA, invA] = completeScopes[i];
+      const [scopeB, invB] = completeScopes[j];
+      const setA = new Set(invA.prefixes);
+      const setB = new Set(invB.prefixes);
+      if (setA.size === setB.size && invA.prefixes.every((prefix) => setB.has(prefix))) continue; // identical populations
+      const aSubsetB = invA.prefixes.every((prefix) => setB.has(prefix));
+      const bSubsetA = invB.prefixes.every((prefix) => setA.has(prefix));
+      if (lines.length >= MAX_LINES) {
+        lines.push('additional migration-artifact comparison observations omitted (bounded disclosure)');
+        return lines;
+      }
+      if (aSubsetB || bSubsetA) {
+        const [subScope, subInv, superScope, superInv] = aSubsetB
+          ? [scopeA, invA, scopeB, invB]
+          : [scopeB, invB, scopeA, invA];
+        lines.push(
+          `migration inventory in scope '${subScope}' (supported prefixes ${subInv.prefixes.join(', ')}) is a strict subset of the inventory in scope '${superScope}' (${superInv.prefixes.join(', ')}) — a factual inventory comparison only (no schema-lineage or deployment conclusion established); investigate whether the differing inventories are intentional and whether actual execution paths apply different schema versions`,
+        );
+      } else {
+        lines.push(
+          `migration inventories in scope '${scopeA}' (supported prefixes ${invA.prefixes.join(', ')}) and scope '${scopeB}' (${invB.prefixes.join(', ')}) contain different supported prefix populations — a factual inventory comparison only (no schema-lineage or deployment conclusion established); investigate whether the differing inventories are intentional`,
+        );
+      }
+    }
+  }
+  return lines;
+}
 
 /**
  * Build the finding for a table whose RLS is off.

@@ -89,6 +89,34 @@ const VENDORED_TD_MAP = /** @type {Array<{ re: RegExp; teardownId: string }>} */
   { re: /tainted-url-host/i, teardownId: 'TD-057' }, // SSRF — user-controlled URL host (mode: taint)
 ]);
 
+/**
+ * S3D-A-F01/A07 — provider-authored recommendation content for the ONE
+ * experimentally qualified vendored taint rule. Accurate rule-contract
+ * wording (S3C-A-F01/F02): a modeled taint flow into SQL-shaped string
+ * construction does not independently establish database execution or
+ * injection. NO transfer to `tainted-exec`, `tainted-url-host` or other
+ * vendored rules — unqualified rule contracts keep the catalog fallback.
+ */
+const VENDORED_FIX_SUMMARIES = Object.freeze([
+  {
+    re: /tainted-sql-string/i,
+    fixSummary:
+      'The observation is a modeled taint flow into SQL-shaped string construction (semgrep tainted-sql-string) — database execution and injection are NOT established by the observation. Determine whether the constructed string reaches a database and whether request input can influence it; values must travel as placeholder arguments, identifiers require validated or quoted selection.',
+  },
+]);
+
+/**
+ * S3D-A-F01/A07 — qualified vendored recommendation content for one rule
+ * identity (test surface + the provider pipeline). Returns null for every
+ * unqualified rule contract.
+ * @param {string} ruleId
+ * @returns {string | null}
+ */
+export function vendoredFixSummaryForRule(ruleId) {
+  const matched = VENDORED_FIX_SUMMARIES.find((candidate) => candidate.re.test(ruleId));
+  return matched ? matched.fixSummary : null;
+}
+
 /** Map Semgrep's severity strings to our shared severity enum (fallback only). */
 const SEMGREP_SEVERITY = /** @type {Record<string, Severity>} */ ({
   ERROR: 'high',
@@ -773,6 +801,14 @@ export function createSemgrepProvider(deps = {}) {
             finding.teardownId = teardownId;
             finding.advisory = false;
           }
+        }
+        // S3D-A-F01/A07 (VENDORED_FIX_SUMMARIES): the qualified vendored
+        // taint rule only — applied AFTER promotion and BEFORE catalog
+        // enrichment so provider-authored text wins (REG-019 precedence).
+        const ruleIdentity = finding.source.ruleId;
+        const vendoredSummary = ruleIdentity !== null ? vendoredFixSummaryForRule(ruleIdentity) : null;
+        if (vendoredSummary !== null && finding.teardownId === 'TD-033') {
+          finding.fixSummary = vendoredSummary;
         }
         findings.push(finding);
       }

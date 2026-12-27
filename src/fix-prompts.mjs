@@ -295,9 +295,13 @@ export function renderFixPrompts(report) {
           return `- \`${pkg.package}\`${pkg.ecosystem ? ` [${pkg.ecosystem}]` : ''}${cves}`;
         }
         const loc = /** @type {{ file: string; line: number | null; note: string }} */ (location);
+        // S3D-A-F01/A01: never fabricate a location — findings without an
+        // established file/line render no location bullet.
+        if (!loc.file && loc.line == null) return '';
         const note = loc.note ? ` — ${loc.note}` : '';
         return `- \`${loc.file}${loc.line ? `:${loc.line}` : ''}\`${note}`;
       })
+      .filter((entry) => entry !== '')
       .join('\n');
 
     if (group.kind === 'dependency') {
@@ -311,9 +315,11 @@ export function renderFixPrompts(report) {
       );
       lines.push('');
     } else {
-      lines.push('**Locations:**');
-      lines.push(bullet);
-      lines.push('');
+      if (bullet !== '') {
+        lines.push('**Locations:**');
+        lines.push(bullet);
+        lines.push('');
+      }
       if (group.message) {
         lines.push('**What\'s wrong:**');
         lines.push(group.message);
@@ -354,6 +360,17 @@ function groupHeading(group) {
 }
 
 /**
+ * S3D-A-F01/A01: is this remediation group credential-classed on ESTABLISHED
+ * metadata (teardown TD-016 or the gosec G101 rule identity)? Only these
+ * groups may carry credential-specific investigation examples.
+ * @param {RemediationGroup} group
+ * @returns {boolean}
+ */
+function isCredentialGroup(group) {
+  return group.teardownId === 'TD-016' || group.ruleId === 'G101';
+}
+
+/**
  * Render the group's action directive. C1/C2: the MODE determines the whole
  * prompt structure — a catalog fixSummary is subordinate to the assessment and
  * is never rendered as a mandatory instruction outside fix mode.
@@ -369,14 +386,26 @@ function renderModeDirective(lines, group) {
       break;
     case 'investigate':
       // REG-008/B-03 + suspected credentials: evidence first, code later.
+      // S3D-A-F01/A01: the credential-specific example renders ONLY for
+      // credential-class groups (TD-016 / G101). Unrelated groups receive
+      // neutral investigation guidance — no leaked credential examples.
       lines.push('**Investigate:**');
-      lines.push(
-        'Establish whether the finding exists at each location BEFORE changing',
-        'code — e.g. confirm whether a credential-like value is a real secret',
-        'or a placeholder fixture. If you confirm a genuine defect or live',
-        'credential, remediate it and record the evidence; otherwise document',
-        'your conclusion and leave the location unchanged.',
-      );
+      if (isCredentialGroup(group)) {
+        lines.push(
+          'Establish whether the finding exists at each location BEFORE changing',
+          'code — e.g. confirm whether a credential-like value is a real secret',
+          'or a placeholder fixture. If you confirm a genuine defect or live',
+          'credential, remediate it and record the evidence; otherwise document',
+          'your conclusion and leave the location unchanged.',
+        );
+      } else {
+        lines.push(
+          'Establish whether the finding exists at each location BEFORE changing',
+          'code. If you confirm a genuine defect, remediate it and record the',
+          'evidence; otherwise document your conclusion and leave the location',
+          'unchanged.',
+        );
+      }
       renderRationale(lines, group);
       lines.push('');
       break;

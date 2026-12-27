@@ -134,15 +134,33 @@ const GOSEC_TD_MAP = /** @type {Record<string, string>} */ ({
 });
 
 /**
- * Go-specific fix summaries for the TDs gosec maps. These are authored for Go
- * (placeholder arguments, argument arrays) — the catalog's fix text is written
- * for other stacks and must NOT be inherited here (REG-019).
- * @type {Record<string, string>}
+ * Go-specific fix summaries authored for Go (REG-019) — S3D-A-F02/A06:
+ * per-rule contract-qualified, conditional, investigation-first wording.
+ * Rule contracts (gosec 2.30.0, pinned):
+ *  - G201 = SQL-string construction via a format string (pattern-based);
+ *  - G202 = SQL-string construction via concatenation (pattern-based);
+ *  - G701 = a database call using a non-constant query string (gosec taint
+ *    analysis).
+ * None of these establishes that the constructed string reaches database
+ * execution as attacker-controlled input; none authorizes unconditional
+ * corrective action (S3C-A-F01/F02). Identifiers and values are not
+ * distinguished by the observation — guidance is conditional on what the
+ * user establishes, never prescribed from the rule identity alone.
  */
+const GOSEC_SQL_CONSTRUCTION_GUIDANCE =
+  'database execution is not established by the observation. Determine how the constructed statement reaches the database. If the dynamic content is an ordinary value, pass it as a placeholder argument; if it is an identifier or another SQL fragment, verify constrained selection or appropriate identifier quoting before modifying code.';
+/** @type {Record<string, string>} */
 const GOSEC_FIX_SUMMARIES = Object.freeze({
-  'TD-033': 'Pass raw values as placeholder arguments — never concatenate input into the SQL string.',
+  'G201': `The observation is SQL-string construction via a format string (gosec G201) — ${GOSEC_SQL_CONSTRUCTION_GUIDANCE}`,
+  'G202': `The observation is SQL-string construction via concatenation (gosec G202) — ${GOSEC_SQL_CONSTRUCTION_GUIDANCE}`,
+  'G701':
+    'The observation is a database call using a non-constant query string (gosec G701 taint analysis) — it does not establish that the string is request-controlled or that injection succeeds. Determine whether the query string can be influenced by untrusted input; values must travel as placeholder arguments, identifiers require validated or quoted selection.',
+  // Teardown-level fallbacks (when no rule-specific wording applies).
+  'TD-033':
+    'Determine whether the dynamic SQL content is an ordinary value or an identifier/SQL fragment: values must travel as placeholder arguments; identifiers require validated or quoted selection.',
   'TD-042': 'Use an argument array — no shell, no metacharacter interpretation — and validate inputs against an allowlist.',
-  'TD-016': 'Move the secret to a server-side environment variable or secret store and rotate it.',
+  'TD-016':
+    'Establish whether the observed value is a real credential with actual exposure. Only if both are confirmed: move it to a server-side environment variable or secret store and rotate it.',
 });
 
 /**
@@ -1111,7 +1129,7 @@ function toFinding(item, repoRoot) {
     teardownId,
     title,
     message,
-    fixSummary: teardownId ? (GOSEC_FIX_SUMMARIES[teardownId] ?? null) : g402 ? GOSEC_G402_FIX_SUMMARY : null,
+    fixSummary: teardownId ? (GOSEC_FIX_SUMMARIES[ruleId] ?? GOSEC_FIX_SUMMARIES[teardownId] ?? null) : g402 ? GOSEC_G402_FIX_SUMMARY : null,
     source: { provider: 'gosec', ruleId },
     dependency: null,
     advisory: !teardownId && !g402,
@@ -1171,7 +1189,7 @@ function legacyToFinding(issue, repoRoot) {
     teardownId,
     title,
     message: teardownId ? null : `${title} (confidence: ${String(issue.confidence ?? '?')})`,
-    fixSummary: teardownId ? (GOSEC_FIX_SUMMARIES[teardownId] ?? null) : null,
+    fixSummary: teardownId ? (GOSEC_FIX_SUMMARIES[ruleId] ?? GOSEC_FIX_SUMMARIES[teardownId] ?? null) : null,
     source: { provider: 'gosec', ruleId },
     dependency: null,
     advisory: !teardownId,
