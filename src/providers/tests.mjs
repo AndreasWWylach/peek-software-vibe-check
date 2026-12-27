@@ -94,6 +94,267 @@ const TEST_DECL_RE =
 const GO_TEST_DECL_RE =
   /func\s+(?:\(\s*\w+\s+\*?[\w.]+\s*\)\s*)?Test\w+\s*\(/;
 
+// ---------------------------------------------------------------------------
+// S3F — bounded test-runner configuration recognition (S3F-F01/F02/F03/F04)
+//
+// Evidence boundary (S3F-F01): only TWO levels are within recognition scope:
+//   (1) test SOURCE presence, (2) test-runner CONFIGURATION or conventional
+//   invocation evidence. Test selection/participation, executability and
+//   behavioral verification are NEVER established here — a configuration file,
+//   module declaration or test-named script does not independently establish
+//   test participation, execution or meaningful verification, and an
+//   unrecognized configuration is NEVER described as proof of dead or
+//   unrunnable tests (S3F-F02: bounded documented shapes only; no arbitrary
+//   shell interpretation; no invented runner identity).
+//
+// S3F-F03 attribution: every evidence line carries its configuration file's
+//   repo-relative path (component scope). Repository-wide stack recognition is
+//   never used to transfer configuration evidence between components; mixed
+//   stacks and unrelated siblings each disclose their own facts.
+//
+// S3F-F04 completeness before absence: the configuration walk accounts
+//   unlistable directories and unreadable/unparseable configuration artifacts;
+//   configuration-ABSENCE conclusions are withheld while inspection is
+//   incomplete. (Recorded under C7-INV-01: the tests provider's existing
+//   TEST-SOURCE discovery `collectFiles` above still swallows readdir errors —
+//   a pre-existing shared-discovery limitation, NOT expanded into a new
+//   absence conclusion by this increment.)
+//
+// S3F-F05: disclosures only — no new finding, no new score contribution, no
+//   readiness consequence. Where configuration uncertainty warrants action,
+//   investigation-first guidance is included in the disclosure text.
+// ---------------------------------------------------------------------------
+
+/** Pinned configuration artifact filenames within the bounded recognition
+ * scope (S3F-F02 — documented shapes only). */
+const CONFIG_FILENAMES = new Set([
+  'package.json',
+  'go.mod',
+  'pyproject.toml',
+  'pytest.ini',
+  'tox.ini',
+  'setup.cfg',
+  'phpunit.xml',
+  'phpunit.xml.dist',
+  'composer.json',
+]);
+
+/**
+ * Recognized NodeJS/TS test-runner invocation shapes (S3F-F02 — conservative
+ * documented set; the script value must START with an optional package-manager
+ * prefix followed by a known runner). `echo OK`, custom scripts and arbitrary
+ * shell programs do NOT match — they are disclosed as declared-but-unassessed.
+ */
+const NODE_RUNNER_RE =
+  /^\s*(?:npx\s+|pnpm\s+(?:exec\s+)?|yarn\s+|bunx?\s+)?(vitest|jest|mocha|ava|tap|playwright\s+test|cypress\s+(?:run|open)|node\s+--test|tsx\s+--test)\b/;
+
+/** PHPUnit invocation evidence inside a composer script value — the documented
+ * `phpunit` binary name (bounded token match, never interpreted as execution). */
+const PHPUNIT_INVOCATION_RE = /(?:^|[\s@&;])phpunit\b/i;
+
+/** pytest section evidence in pyproject.toml (`[tool.pytest...]`). */
+const PYPROJECT_PYTEST_RE = /^\s*\[tool\.pytest[^\]]*\]/m;
+
+/** pytest section evidence in setup.cfg (`[tool:pytest]`). */
+const SETUPCFG_PYTEST_RE = /^\s*\[tool:pytest\]/m;
+
+/**
+ * Recursively collect the pinned configuration artifacts under `dir`,
+ * accounting unlistable directories (S3F-F04).
+ * @param {string} dir — absolute directory.
+ * @param {string} repoRoot
+ * @param {string[]} out — accumulates repo-relative paths.
+ * @param {string[]} failures — accumulates absolute paths of unlistable dirs.
+ */
+function collectConfigArtifacts(dir, repoRoot, out, failures) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    failures.push(dir);
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const abs = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (isIgnoredDir(entry.name)) continue;
+      collectConfigArtifacts(abs, repoRoot, out, failures);
+    } else if (entry.isFile() && CONFIG_FILENAMES.has(entry.name.toLowerCase())) {
+      out.push(toRepoFile(abs, repoRoot));
+    }
+  }
+}
+
+/**
+ * Bounded display-only test-run configuration disclosures (S3F Objective).
+ * Positive configuration facts are reported from successfully inspected
+ * artifacts; absence conclusions require complete inspection; guidance is
+ * investigation-first and never establishes runnability or verification.
+ * @param {RunContext} ctx
+ * @param {boolean} testFilesPresent — whether the tests provider admitted any
+ *   test source files (drives the investigation-first guidance line only).
+ * @returns {string[]} bounded disclosure lines (display-only).
+ */
+export function testConfigDisclosures(ctx, testFilesPresent) {
+  const MAX_LINES = 10;
+  const MAX_LINE_CHARS = 600;
+  const MAX_LISTED_PATHS = 8;
+  /** @type {string[]} */
+  const lines = [];
+  /** @type {string[]} */
+  const failures = [];
+  /** @type {string[]} */
+  const artifacts = [];
+  for (const target of ctx.targets.filter((target) => existsSync(target))) {
+    collectConfigArtifacts(target, ctx.repoRoot, artifacts, failures);
+  }
+  /** @type {string[]} */
+  const malformed = [];
+  let recognizedCount = 0;
+
+  /** Cap one disclosure line; truncation is disclosed.
+   * @param {string} text
+   */
+  const pushLine = (text) => {
+    if (lines.length >= MAX_LINES) return;
+    const truncated = text.length > MAX_LINE_CHARS ? `${text.slice(0, MAX_LINE_CHARS - 14)} … (truncated)` : text;
+    lines.push(truncated);
+  };
+  /** Cap a path listing; truncated listings are disclosed.
+   * @param {string[]} items
+   * @returns {string}
+   */
+  const listItems = (items) =>
+    items.length > MAX_LISTED_PATHS ? `${items.slice(0, MAX_LISTED_PATHS).join(', ')}, … +${items.length - MAX_LISTED_PATHS} more` : items.join(', ');
+
+  for (const repoFile of [...new Set(artifacts)].sort()) {
+    const abs = join(ctx.repoRoot, repoFile);
+    let content = '';
+    try {
+      content = readFileSync(abs, 'utf8');
+    } catch {
+      malformed.push(`${repoFile} (unreadable)`);
+      continue;
+    }
+    const base = repoFile.split(/[\\/]/).pop() ?? '';
+
+    if (base === 'package.json') {
+      /** @type {{ scripts?: unknown }} */
+      let pkg;
+      try {
+        pkg = /** @type {{ scripts?: unknown }} */ (JSON.parse(content));
+      } catch {
+        malformed.push(`${repoFile} (unparseable)`);
+        continue;
+      }
+      const scripts = pkg && typeof pkg === 'object' && pkg.scripts && typeof pkg.scripts === 'object' ? /** @type {Record<string, unknown>} */ (pkg.scripts) : null;
+      if (scripts) {
+        for (const key of Object.keys(scripts).sort()) {
+          if (!/^test($|:)/.test(key)) continue;
+          const value = scripts[key];
+          if (typeof value !== 'string' || value.trim() === '') continue;
+          const runner = NODE_RUNNER_RE.exec(value);
+          if (runner) {
+            recognizedCount += 1;
+            pushLine(
+              `recognized test-runner invocation declared in ${repoFile} (script \`${key}\`, runner ${runner[1].replace(/\s+/g, ' ').trim()}) — declaration presence only (test selection, participation and execution are not established)`,
+            );
+          } else {
+            pushLine(
+              `declared test command in ${repoFile} (script \`${key}\`) — command not a recognized runner invocation; not assessed (no runnability or verification conclusion)`,
+            );
+          }
+        }
+      }
+      continue;
+    }
+
+    if (base === 'go.mod') {
+      recognizedCount += 1;
+      pushLine(
+        `Go module context established at ${repoFile} — \`go test\` is the language-convention invocation; no declared test command is established by a go.mod (module context only)`,
+      );
+      continue;
+    }
+
+    if (base === 'pyproject.toml') {
+      if (PYPROJECT_PYTEST_RE.test(content)) {
+        recognizedCount += 1;
+        pushLine(`recognized pytest configuration section in ${repoFile} — configuration presence only (test participation and execution are not established)`);
+      }
+      continue;
+    }
+    if (base === 'pytest.ini' || base === 'tox.ini') {
+      recognizedCount += 1;
+      pushLine(`recognized pytest configuration file at ${repoFile} — configuration presence only (test participation and execution are not established)`);
+      continue;
+    }
+    if (base === 'setup.cfg') {
+      if (SETUPCFG_PYTEST_RE.test(content)) {
+        recognizedCount += 1;
+        pushLine(`recognized pytest configuration section in ${repoFile} — configuration presence only (test participation and execution are not established)`);
+      }
+      continue;
+    }
+    if (base === 'phpunit.xml' || base === 'phpunit.xml.dist') {
+      recognizedCount += 1;
+      pushLine(`recognized PHPUnit configuration file at ${repoFile} — configuration presence only (test participation and execution are not established)`);
+      continue;
+    }
+    if (base === 'composer.json') {
+      /** @type {{ scripts?: unknown }} */
+      let composer;
+      try {
+        composer = /** @type {{ scripts?: unknown }} */ (JSON.parse(content));
+      } catch {
+        malformed.push(`${repoFile} (unparseable)`);
+        continue;
+      }
+      const scripts = composer && typeof composer === 'object' && composer.scripts && typeof composer.scripts === 'object' ? /** @type {Record<string, unknown>} */ (composer.scripts) : null;
+      if (scripts) {
+        for (const key of Object.keys(scripts).sort()) {
+          if (!/^test($|:)/.test(key)) continue;
+          const value = scripts[key];
+          if (typeof value !== 'string' || value.trim() === '') continue;
+          if (PHPUNIT_INVOCATION_RE.test(value)) {
+            recognizedCount += 1;
+            pushLine(`recognized PHPUnit invocation declared in ${repoFile} (script \`${key}\`) — declaration presence only (test participation and execution are not established)`);
+          } else {
+            pushLine(`declared test command in ${repoFile} (script \`${key}\`) — command not a recognized runner invocation; not assessed (no runnability or verification conclusion)`);
+          }
+        }
+      }
+      continue;
+    }
+  }
+
+  if (lines.length >= MAX_LINES) {
+    lines.push('additional test-run configuration observations omitted (bounded disclosure)');
+  }
+
+  const complete = failures.length === 0 && malformed.length === 0;
+  if (!complete) {
+    pushLine(
+      `test-run configuration inspection incomplete — ${failures.length} director${failures.length === 1 ? 'y' : 'ies'} could not be listed${malformed.length > 0 ? `; ${malformed.length} configuration artifact(s) unreadable or unparseable (${listItems(malformed)})` : ''}; configuration-absence conclusions withheld`,
+    );
+    return lines;
+  }
+  if (recognizedCount === 0) {
+    if (lines.length === 0) {
+      pushLine(
+        'no recognized test-run configuration or invocation convention found among the inspected configuration artifacts — this does not establish that tests are dead or unrunnable',
+      );
+    }
+    if (testFilesPresent) {
+      pushLine(
+        "verify how the existing tests are selected and executed; if no reproducible invocation exists, establish one using the project's existing framework, and confirm that the invocation selects the intended tests and propagates failures (investigation-first — no runnability or verification conclusion is established)",
+      );
+    }
+  }
+  return lines;
+}
+
 /** @type {Provider} */
 export const testsProvider = {
   id: 'tests',
@@ -123,10 +384,13 @@ export const testsProvider = {
       collectFiles(target, ctx.repoRoot, seen);
     }
     const testFiles = [...new Set(seen)].filter(isTestFile);
+    // S3F: display-only configuration disclosures — never a finding, never a
+    // score or readiness contribution, never a completion-status input.
+    const configDisclosures = testConfigDisclosures(ctx, testFiles.length > 0);
 
     if (testFiles.length === 0) {
       ctx.log('  no test files found');
-      return [noTestsFinding(ctx)];
+      return /** @type {any} */ ({ findings: [noTestsFinding(ctx)], limitations: configDisclosures.length > 0 ? configDisclosures : undefined });
     }
 
     /** @type {Finding[]} */
@@ -182,6 +446,7 @@ export const testsProvider = {
         analyzedFiles: judged,
         skippedFiles: skippedHarness + skippedArtifact,
       },
+      limitations: configDisclosures.length > 0 ? configDisclosures : undefined,
     });
   },
 };
