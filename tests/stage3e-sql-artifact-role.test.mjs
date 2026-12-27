@@ -88,17 +88,20 @@ test('S3E-A1: admission disclosure lists admitted artifacts and disclaims operat
   const lines = admissionTransparencyDisclosures([
     rlsFile({ name: 'db/migrations/0001_users.up.sql', content: TABLE_NO_RLS, orderIndex: 1 }),
     rlsFile({ name: 'db/queries/recent-orders.sql', content: 'SELECT data::jsonb FROM t;\n', orderIndex: null }),
-    rlsFile({ name: 'db/001_clients.sql', content: 'CREATE TABLE clients (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB;\n', dialect: 'mysql', orderIndex: 1 }),
-    rlsFile({ name: 'db/opaque.sql', content: 'some opaque SQL', dialect: 'unknown', orderIndex: 2 }),
   ]);
   assert.equal(lines.length, 2, 'admitted population disclosure only — no Supabase scope line');
   assert.match(lines[0], /RLS inspection admitted 2 PostgreSQL-dialect SQL artifact\(s\)/);
-  assert.match(lines[0], /db\/migrations\/0001_users\.up\.sql/);
-  assert.match(lines[0], /db\/queries\/recent-orders\.sql/);
+  assert.match(lines[0], /admission follows dialect signal and readability only/);
+  // S3E-R02: the essential qualification precedes the optional path examples.
+  assert.ok(
+    lines[0].indexOf('NOT established by admission') < lines[0].indexOf('admitted artifacts:'),
+    'essential qualification precedes optional path examples',
+  );
+  assert.match(lines[0], /\(admitted artifacts: db\/migrations\/0001_users\.up\.sql, db\/queries\/recent-orders\.sql\)/);
   assert.doesNotMatch(lines[0], /established migration|deployment participation is established/);
-  assert.match(lines[0], /operational artifact role and deployment participation are NOT established by admission/);
   assert.match(lines[1], /1 carry the supported numeric filename prefix and 1 do not/);
-  assert.match(lines[1], /recent-orders\.sql/);
+  assert.match(lines[1], /the numeric filename convention neither establishes nor excludes a migration execution role/);
+  assert.match(lines[1], /\(no numeric prefix: db\/queries\/recent-orders\.sql\)/);
 });
 
 test('S3E-A2: recognized Supabase layout scope is disclosed without access claims', () => {
@@ -106,19 +109,36 @@ test('S3E-A2: recognized Supabase layout scope is disclosed without access claim
     rlsFile({ name: 'supabase/migrations/001_init.sql', content: TABLE_NO_RLS, orderIndex: 1 }),
   ]);
   assert.equal(lines.length, 3);
-  assert.match(lines[2], /recognized Supabase project-layout scope\(s\) \(supabase\/migrations\)/);
+  assert.ok(
+    lines[2].indexOf('not demonstrated SDK access') < lines[2].indexOf('scope(s):'),
+    'essential qualification precedes the optional scope examples',
+  );
+  assert.match(lines[2], /recognized Supabase project-layout scope\(s\)/);
+  assert.match(lines[2], /\(scope\(s\): supabase\/migrations\)/);
   assert.doesNotMatch(lines[2], /SDK access is demonstrated|client access is demonstrated|demonstrated client/);
 });
 
 test('S3E-A3: no admission disclosure when no artifact is admitted', () => {
   assert.deepEqual(admissionTransparencyDisclosures([]), []);
-  assert.deepEqual(
-    admissionTransparencyDisclosures([
-      rlsFile({ name: 'db/001_clients.sql', content: 'ENGINE=InnoDB', dialect: 'mysql' }),
-      rlsFile({ name: 'db/opaque.sql', content: 'opaque', dialect: 'unknown' }),
-    ]),
-    [],
-  );
+});
+
+test('S3E-A7: essential qualifications survive the 600-character cap — only path examples truncate', () => {
+  const longName = `svc-${'a'.repeat(80)}/migrations/${'0'.repeat(80)}_${'very-long-table-name-'.repeat(15)}.up.sql`;
+  const lines = admissionTransparencyDisclosures([
+    rlsFile({ name: longName, content: TABLE_NO_RLS, orderIndex: 1 }),
+  ]);
+  assert.equal(lines.length, 2);
+  assert.ok(lines[0].length >= 586, 'line 1 hits the character cap');
+  assert.match(lines[0], /RLS inspection admitted 1 PostgreSQL-dialect SQL artifact\(s\)/);
+  assert.match(lines[0], /NOT established by admission/, 'essential qualification survives truncation');
+  assert.match(lines[0], /\(truncated\)/, 'truncation disclosed');
+  const longScope = `supabase/${'d'.repeat(700)}`;
+  const scopeLines = admissionTransparencyDisclosures([
+    rlsFile({ name: `${longScope}/001_init.sql`, content: TABLE_NO_RLS, orderIndex: 1 }),
+  ]);
+  assert.equal(scopeLines.length, 3);
+  assert.match(scopeLines[2], /not demonstrated SDK access/, 'essential Supabase qualification survives truncation');
+  assert.match(scopeLines[2], /\(truncated\)/, 'scope truncation disclosed');
 });
 
 test('S3E-A4: seed/query/test naming never establishes an artifact role', () => {
@@ -194,6 +214,7 @@ test('S3E-C1: inert-policy message keeps established PostgreSQL semantics, never
   const [finding] = result.findings ?? [];
   assert.equal(finding.severity, 'critical', 'REG-004 inert-policy severity preserved');
   assert.match(finding.message ?? '', /never runs/);
+  assert.match(finding.message ?? '', /in the inspected SQL artifacts/);
   assert.match(finding.message ?? '', /Postgres does not enforce row-level security policies/);
   assert.match(finding.message ?? '', /no row-level protection/);
   assert.doesNotMatch(finding.message ?? '', /readable and writable|every row is readable/);
@@ -211,6 +232,7 @@ test('S3E-C2: client-direct message distinguishes observed dependency/layout fro
   const [finding] = result.findings ?? [];
   assert.equal(finding.severity, 'critical', 'REG-004 client-direct severity preserved (MC02 scope attribution unchanged)');
   assert.match(finding.message ?? '', /Supabase JS client is a dependency/);
+  assert.match(finding.message ?? '', /in the inspected SQL artifacts/);
   assert.doesNotMatch(finding.message ?? '', /can read and write every row/);
   assert.match(finding.message ?? '', /not established by this observation/);
 });
@@ -226,18 +248,24 @@ test('S3E-C3: missing-RLS message qualifies the inspected scope and requires ver
   assert.match(fix, /Investigate/);
   assert.match(fix, /participates in the deployed schema/);
   assert.match(fix, /access paths and relevant privileges/);
+  assert.match(fix, /only if the investigation establishes that the hardening is appropriate/, 'S3E-R03: corrective change conditional on the investigation');
   assert.match(fix, /ACTUAL ownership column/);
   assert.match(fix, /ENABLE ROW LEVEL SECURITY/);
   assert.doesNotMatch(fix, /tenant_id/, 'no invented tenant column');
 });
 
-test('S3E-C4: inert-policy fixSummary preserves the ENABLE directive and take-effect semantics', async () => {
+test('S3E-C4: inert-policy fixSummary preserves ENABLE semantics with conditional verification prerequisites', async () => {
   const result = await runRlsProvider({
     '001_posts.sql': PG_MARKED('CREATE TABLE posts (id BIGINT PRIMARY KEY);\nCREATE POLICY "read" ON posts USING (true);\n'),
   });
   const [finding] = result.findings ?? [];
-  assert.match(finding.fixSummary ?? '', /ENABLE ROW LEVEL SECURITY/);
-  assert.match(finding.fixSummary ?? '', /policies take effect/);
+  const fix = finding.fixSummary ?? '';
+  assert.match(fix, /ENABLE ROW LEVEL SECURITY/);
+  assert.match(fix, /policies take effect/);
+  assert.match(fix, /intended deployed schema/, 'S3E-R03: artifact participation verification');
+  assert.match(fix, /intended access model/, 'S3E-R03: policy-intent verification');
+  assert.match(fix, /without breaking legitimate access/, 'S3E-R03: legitimate access preserved');
+  assert.match(fix, /relevant privileges and application access paths/, 'S3E-R03: privileges and access paths verified');
 });
 
 // ---------------------------------------------------------------------------

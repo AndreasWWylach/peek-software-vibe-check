@@ -610,10 +610,12 @@ export const rlsProvider = {
     }
     // S3E Objective A: admission-transparency lines are display-only factual
     // disclosures — they join the S3D-B-F01 disclosure channel and never
-    // influence provider completion status.
+    // influence provider completion status. S3E-R02: the helper reuses the
+    // already admitted pgFiles population — the admission predicate is not
+    // reconstructed independently.
     const disclosures = [
       ...migrationInventoryDisclosures(files, { discoveryIncomplete }),
-      ...admissionTransparencyDisclosures(files),
+      ...admissionTransparencyDisclosures(pgFiles),
     ];
 
     if (findings.length > 0) {
@@ -825,30 +827,31 @@ export function migrationInventoryDisclosures(files, options = { discoveryIncomp
 
 /**
  * S3E Objective A — factual artifact-role transparency.
- * Bounded display-only disclosure of the ADMITTED PostgreSQL population,
- * computed from the already collected artifact records (no new classifier,
- * no new per-file representation):
+ * Bounded display-only disclosure of the ADMITTED PostgreSQL population.
+ * S3E-R02: the helper receives the ALREADY admitted population (the
+ * provider's `pgFiles`) — the admission predicate is not reconstructed
+ * independently, so the disclosed population reconciles with the admitted
+ * population by construction. No new classifier, no per-file
+ * representation:
  *
- *   1. The PostgreSQL-dialect artifacts admitted for RLS inspection (dialect
- *      signal + readability only).
+ *   1. The admitted population count plus the essential qualification —
+ *      admission follows dialect signal + readability only; operational
+ *      artifact role and deployment participation are NOT established.
  *   2. Presence or absence of the supported numeric filename convention.
  *   3. Recognized Supabase project-layout scopes, where present.
  *
- * The disclosure states explicitly that admission is NOT an established
- * operational artifact role: no seed/query/test/generated/rollback/
- * production/migration role is inferred from names, directory conventions
- * or numeric prefixes. Population statements reconcile with the actual
- * admitted PostgreSQL population (same predicate as the provider's
- * `pgFiles`). Bounded: path listings are capped, every line length-capped,
- * deterministic.
- * @param {RlsFile[]} files — ALL collected artifacts (any dialect/readability).
+ * S3E-R02 truncation contract: every line states the ESSENTIAL population
+ * fact and qualification FIRST; optional path/scope EXAMPLES come last, so
+ * the 600-character cap can only truncate examples — and truncation is
+ * always disclosed. Deterministic and bounded.
+ * @param {RlsFile[]} admitted — the already admitted PostgreSQL-dialect
+ *   artifacts (readable, own-dialect signals) from the provider run.
  * @returns {string[]} bounded disclosure lines (display-only, never
  *   completion-status inputs).
  */
-export function admissionTransparencyDisclosures(files) {
+export function admissionTransparencyDisclosures(admitted) {
   const MAX_LISTED_PATHS = 8;
   const MAX_LINE_CHARS = 600;
-  const admitted = files.filter((file) => file.dialect === 'pg' && file.content !== null);
   if (admitted.length === 0) return [];
   /** Cap a path listing; truncated listings are disclosed.
    * @param {string[]} items
@@ -868,21 +871,21 @@ export function admissionTransparencyDisclosures(files) {
   const lines = [];
   lines.push(
     pushLine(
-      `RLS inspection admitted ${admitted.length} PostgreSQL-dialect SQL artifact(s) (${listItems(admitted.map((file) => file.name))}) — admission follows dialect signal and readability only; operational artifact role and deployment participation are NOT established by admission`,
+      `RLS inspection admitted ${admitted.length} PostgreSQL-dialect SQL artifact(s) — admission follows dialect signal and readability only; operational artifact role and deployment participation are NOT established by admission (admitted artifacts: ${listItems(admitted.map((file) => file.name))})`,
     ),
   );
   const withPrefix = admitted.filter((file) => file.orderIndex !== null);
   const withoutPrefix = admitted.filter((file) => file.orderIndex === null);
   lines.push(
     pushLine(
-      `of the admitted artifacts, ${withPrefix.length} carry the supported numeric filename prefix and ${withoutPrefix.length} do not${withoutPrefix.length > 0 ? ` (${listItems(withoutPrefix.map((file) => file.name))})` : ''} — the numeric filename convention neither establishes nor excludes a migration execution role`,
+      `of the admitted artifacts, ${withPrefix.length} carry the supported numeric filename prefix and ${withoutPrefix.length} do not — the numeric filename convention neither establishes nor excludes a migration execution role${withoutPrefix.length > 0 ? ` (no numeric prefix: ${listItems(withoutPrefix.map((file) => file.name))})` : ''}`,
     ),
   );
   const supabaseScopes = [...new Set(admitted.map((file) => file.scope))].filter((scope) => scope === 'supabase' || scope.startsWith('supabase/')).sort();
   if (supabaseScopes.length > 0) {
     lines.push(
       pushLine(
-        `recognized Supabase project-layout scope(s) (${listItems(supabaseScopes)}) — path-layout recognition is not demonstrated SDK access, deployment evidence or client configuration`,
+        `recognized Supabase project-layout scope(s) — path-layout recognition is not demonstrated SDK access, deployment evidence or client configuration (scope(s): ${listItems(supabaseScopes)})`,
       ),
     );
   }
@@ -920,19 +923,22 @@ function unprotectedTableFinding(table, clientDirect) {
   // configuration and application access paths, which this provider does not
   // observe — it is never claimed.
   const message = hasPolicies
-    ? `${policyWord} ${table.policies === 1 ? 'references' : 'reference'} \`${displayName}\`, but \`ALTER TABLE ${displayName} ENABLE ROW LEVEL SECURITY\` never runs — while row-level security is disabled, Postgres does not enforce row-level security policies, so the declared policies provide no row-level protection. Actual row exposure is not established: it depends on database privileges, client configuration and application access paths.`
+    ? `${policyWord} ${table.policies === 1 ? 'references' : 'reference'} \`${displayName}\`, but \`ALTER TABLE ${displayName} ENABLE ROW LEVEL SECURITY\` never runs in the inspected SQL artifacts — while row-level security is disabled, Postgres does not enforce row-level security policies, so the declared policies provide no row-level protection. Actual row exposure is not established: it depends on database privileges, client configuration and application access paths.`
     : clientDirect
-      ? `The Supabase JS client is a dependency and the component sits in the recognized Supabase project layout, but \`${displayName}\` has row-level security disabled — with RLS off, the table has no row-level policy protection on any access path. Actual row exposure depends on database privileges, client configuration and application access paths, which are not established by this observation.`
+      ? `The Supabase JS client is a dependency and the component sits in the recognized Supabase project layout, but \`${displayName}\` has row-level security disabled in the inspected SQL artifacts — with RLS off, the table has no row-level policy protection on any access path. Actual row exposure depends on database privileges, client configuration and application access paths, which are not established by this observation.`
       : `\`${displayName}\` never has row-level security enabled in the inspected SQL artifacts. Whether that matters depends on how the application accesses the table — a server-only query path with an ownership filter can be equivalent protection. The deployed database state is not independently established — verify that the inspected artifact participates in the deployed schema. Treat this as a defense-in-depth gap: verify the access paths, actual table ownership and relevant privileges, and enable RLS if the table is tenant-scoped.`;
 
   const fixSummary = hasPolicies
-    ? `Add a migration that runs \`ALTER TABLE ${displayName} ENABLE ROW LEVEL SECURITY;\` so the existing policies take effect.`
+    // S3E-R03: enabling the existing policies is CONDITIONAL — verification
+    // prerequisites come first; enabling RLS is never universally appropriate.
+    ? `Verify that the inspected SQL artifact participates in the intended deployed schema, that the existing policies express the intended access model, and that relevant privileges and application access paths allow enabling RLS without breaking legitimate access; then add a migration that runs \`ALTER TABLE ${displayName} ENABLE ROW LEVEL SECURITY;\` so the existing policies take effect.`
     // REG-001/REG-014: investigation-first — the engine does not know this
     // table's ownership column (or whether it is tenant-scoped at all), so it
     // must never generate a policy with an invented `tenant_id` column.
-    // S3E-F03: artifact participation, access paths and privileges are
-    // verification prerequisites before any corrective change.
-    : `Investigate whether \`${displayName}\` is tenant-scoped (or deliberately global / single-tenant), verify that the inspected SQL artifact participates in the deployed schema, and confirm the actual access paths and relevant privileges before any corrective change; then add a migration that runs \`ALTER TABLE ${displayName} ENABLE ROW LEVEL SECURITY;\` and a policy on the table's ACTUAL ownership column from this schema — never apply a copy-paste policy with an unverified column name.`;
+    // S3E-F03/S3E-R03: artifact participation, access paths and privileges
+    // are verification prerequisites; the corrective change is conditional
+    // on the investigation establishing that hardening is appropriate.
+    : `Investigate whether \`${displayName}\` is tenant-scoped (or deliberately global / single-tenant), verify that the inspected SQL artifact participates in the deployed schema, and confirm the actual access paths and relevant privileges before any corrective change; only if the investigation establishes that the hardening is appropriate, add a migration that runs \`ALTER TABLE ${displayName} ENABLE ROW LEVEL SECURITY;\` and a policy on the table's ACTUAL ownership column from this schema — never apply a copy-paste policy with an unverified column name.`;
 
   return {
     id: `rls:${table.file}:${table.identity}`,
