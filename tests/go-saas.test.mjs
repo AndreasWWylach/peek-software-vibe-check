@@ -35,6 +35,13 @@ test('go-saas: every expected defect is detected end-to-end', { skip }, async ()
   const expected = JSON.parse(
     await readFile(join(FIXTURE, 'expected-findings.json'), 'utf8'),
   ).expected;
+  // Stage 3V-C: the TD-008 entry is a structural SQL candidate — the
+  // aggregate-root topology alone no longer authorizes the materialized Go
+  // tenant rule, so TD-008 is WITHDRAWN as not statically verifiable
+  // instead of detected via the unsupported premise. The remaining entries
+  // retain the positive end-to-end detection contract.
+  const td008Expectation = expected.find((entry) => entry.teardownId === 'TD-008');
+  const expectedDetected = expected.filter((entry) => entry !== td008Expectation);
   const outDir = await mkdtemp(join(tmpdir(), 'vibe-go-saas-'));
   const report = /** @type {Report} */ (
     await run(join(FIXTURE, 'peek-config.json'), { repoRoot: FIXTURE, outDir, quiet: true })
@@ -43,7 +50,7 @@ test('go-saas: every expected defect is detected end-to-end', { skip }, async ()
   assert.equal(report.stack?.go, true, 'expected the go stack marker');
   const teardowns = report.findings.filter((finding) => finding.kind === 'teardown');
 
-  for (const entry of expected) {
+  for (const entry of expectedDetected) {
     const matches = teardowns.filter(
       (finding) => finding.teardownId === entry.teardownId && finding.file === entry.file,
     );
@@ -52,6 +59,23 @@ test('go-saas: every expected defect is detected end-to-end', { skip }, async ()
       `${entry.teardownId} must be detected in ${entry.file} (${entry.defect})`,
     );
   }
+
+  // Stage 3V-C contract: TD-008 is withheld visibly, never silently clean.
+  assert.ok(
+    report.notStaticallyVerifiable.some((item) => item.teardownId === 'TD-008'),
+    'TD-008 must be reported as not statically verifiable (tenant premise withheld)',
+  );
+  assert.ok(
+    report.notStaticallyVerifiable.some(
+      (item) => item.teardownId === 'TD-008' && /withheld/.test(item.guidance ?? '') && /organizations/.test(item.guidance ?? ''),
+    ),
+    'the withholding names the structural candidate and states the premise is withheld',
+  );
+  assert.deepEqual(
+    report.findings.filter((finding) => finding.teardownId === 'TD-008'),
+    [],
+    'no TD-008 findings may be manufactured from the unestablished premise',
+  );
 
   // The scored pipeline must not be silent on the fixture: findings exist and
   // the remediation companion was written.
@@ -64,10 +88,10 @@ test('go-saas: every expected defect is detected end-to-end', { skip }, async ()
   // optional advisory groups), each grounded in the actual evidence (file)
   // with a fix strategy, never generic or cross-stack wording (REG-019).
   assert.ok(
-    (report.remediation?.promptCount ?? 0) >= expected.length,
-    'at least one prompt group per introduced defect',
+    (report.remediation?.promptCount ?? 0) >= expectedDetected.length,
+    'at least one prompt group per detected defect',
   );
-  for (const entry of expected) {
+  for (const entry of expectedDetected) {
     assert.ok(
       fixPrompts.includes(`${entry.teardownId}:`),
       `${entry.teardownId} must have a prompt group`,
@@ -82,8 +106,8 @@ test('go-saas: every expected defect is detected end-to-end', { skip }, async ()
   // correction. Each introduced defect must have an Investigate block and
   // NONE may render a Fix block (no defect confirmation exists).
   assert.ok(
-    (fixPrompts.match(/^\*\*Investigate:\*\*/gm) ?? []).length >= expected.length,
-    'every introduced defect has an investigate block',
+    (fixPrompts.match(/^\*\*Investigate:\*\*/gm) ?? []).length >= expectedDetected.length,
+    'every detected defect has an investigate block',
   );
   assert.ok(
     !fixPrompts.includes('**Fix:**'),

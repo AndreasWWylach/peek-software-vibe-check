@@ -23,6 +23,11 @@
  *   (their data access must filter by a scope column). `null` = unknown.
  * @property {string[] | null} globalEntities — models with no tenant FK (never
  *   flag them). `null` = unknown.
+ * @property {'structural-candidate' | 'explicit'} premiseAuthority — whether the
+ *   tenant semantics are established by evidence. `structural-candidate` (the
+ *   parsers' default): graph topology only — MUST NOT authorize tenant-specific
+ *   rule materialization. `explicit`: declared by explicit evidence (e.g. the
+ *   config's `ruleParams.tenantColumn`) — may authorize materialization.
  */
 
 /** Safe identifier shape for a column/model name (prevents YAML/pattern injection). */
@@ -33,7 +38,7 @@ export const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * descriptor is unusable (null) without a valid entity and at least one scope
  * column.
  *
- * @param {{ tenantEntity: string, scopeColumns: string[], scopedEntities?: string[] | null, globalEntities?: string[] | null }} input
+ * @param {{ tenantEntity: string, scopeColumns: string[], scopedEntities?: string[] | null, globalEntities?: string[] | null, premiseAuthority?: 'structural-candidate' | 'explicit' }} input
  * @returns {import('./descriptor.mjs').TenantDescriptor | null}
  */
 export function makeDescriptor(input) {
@@ -53,6 +58,7 @@ export function makeDescriptor(input) {
 
   return {
     mechanism: 'column',
+    premiseAuthority: input.premiseAuthority === 'explicit' ? 'explicit' : 'structural-candidate',
     tenantEntity,
     scopeColumns,
     scopedEntities: clean(input.scopedEntities),

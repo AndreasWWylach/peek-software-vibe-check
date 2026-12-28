@@ -172,6 +172,9 @@ CREATE TABLE request_logs (id BIGINT PRIMARY KEY, client_id BIGINT REFERENCES cl
   assert.deepEqual([...(descriptor?.scopeColumns ?? [])].sort(), ['client_id']);
 });
 
-test('guidanceFor names the discovered SQL tenant', () => {
-  assert.ok(guidanceFor('sql-not-checkable', 'clients').includes('clients'));
+test('guidanceFor names the discovered candidate and states the withholding', () => {
+  const guidance = guidanceFor('tenant-premise-unestablished', 'clients');
+  assert.ok(guidance.includes('clients'));
+  assert.ok(/withheld/.test(guidance), 'withholding must be stated');
+  assert.ok(guidance.includes('ruleParams.tenantColumn'), 'explicit declaration path offered');
 });

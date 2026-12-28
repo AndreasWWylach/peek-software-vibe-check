@@ -436,7 +436,7 @@ function declaredLanguagesDetailed(file) {
  * change; R-C4-19 uses the injected seam).
  * @param {ScanConfig} config
  * @param {RunContext} ctx
- * @param {{ discoverPeek?: (config: ScanConfig) => SemgrepDiscovery; discoverHygiene?: (config: ScanConfig) => SemgrepDiscovery; discoverVendored?: (config: ScanConfig, ctx: RunContext) => SemgrepDiscovery; inspectTarget?: (abs: string) => { ok: boolean; kind?: 'file' | 'directory'; reason?: string }; materializeTenant?: (columnOrColumns: string | string[], scopedEntities?: string[] | null, dir?: string) => string }} [deps]
+ * @param {{ discoverPeek?: (config: ScanConfig) => SemgrepDiscovery; discoverHygiene?: (config: ScanConfig) => SemgrepDiscovery; discoverVendored?: (config: ScanConfig, ctx: RunContext) => SemgrepDiscovery; inspectTarget?: (abs: string) => { ok: boolean; kind?: 'file' | 'directory'; reason?: string }; materializeTenant?: (columnOrColumns: string | string[], scopedEntities?: string[] | null, dir?: string) => string; discoverTenant?: typeof import('../tenant/discover.mjs').discoverTenant }} [deps]
  * @returns {SemgrepInvocationPlan}
  */
 export function planSemgrepInvocation(config, ctx, deps = {}) {
@@ -445,6 +445,7 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
   const discoverVendored = deps.discoverVendored ?? discoverVendoredPhpRules;
   const inspectTarget = deps.inspectTarget ?? defaultInspectTarget;
   const materializeTenant = deps.materializeTenant ?? materializeTenantRule;
+  const discoverTenantFn = deps.discoverTenant ?? discoverTenant;
 
   const peek = discoverPeek(config);
   const hygiene = discoverHygiene(config);
@@ -489,7 +490,7 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
     /** @type {ReturnType<typeof discoverTenant> | null} */
     let discovery = null;
     try {
-      discovery = explicitColumn ? null : discoverTenant(ctx);
+      discovery = explicitColumn ? null : discoverTenantFn(ctx);
     } catch {
       plan.failed.push({ target: 'TD-008 tenant discovery', reason: 'tenant discovery unsuccessful — generic TS variant retained' });
     }
@@ -511,39 +512,41 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
       }
     } else if (discovery?.descriptor) {
       const descriptor = discovery.descriptor;
-      // The materialized rule carries BOTH the Prisma (TS) variant and the
-      // database/sql + GORM (Go) variant. Raw SQL is checkable by the Go
-      // variant — so a Go app with SQL migrations gets the materialized
-      // rule; only non-Go SQL apps stay "not statically verifiable"
-      // (REG-009: honest disclosure where no checkable variant exists).
-      const isGo = (config.languages ?? []).some((language) => language.toLowerCase() === 'go');
-      const hasScopeColumns = (descriptor.scopeColumns?.length ?? 0) > 0;
-      if (discovery.dataLayer === 'sql' && (!isGo || !hasScopeColumns)) {
-        // Raw SQL is not yet checkable by the Prisma query rule — report the
-        // discovered tenant root honestly instead of pretending it was checked.
-        plan.discovered.peek = withoutGeneric;
-        ctx.noteNotVerifiable?.('TD-008', 'Query without tenant scope', guidanceFor('sql-not-checkable', descriptor.tenantEntity));
-        ctx.log(
-          `  TD-008: SQL tenant root ${descriptor.tenantEntity} detected — raw-SQL scoping not yet auto-checkable`,
-        );
-      } else {
+      // EVIDENCE AUTHORITY GATE (C02-B): only a descriptor whose tenant
+      // semantics are established by EXPLICIT evidence may authorize the
+      // tenant-specific rule. The structural parsers (Prisma relation graph /
+      // SQL FK graph) produce 'structural-candidate' descriptors — aggregate-
+      // root topology alone must not become a tenant-semantic assertion (the
+      // Documenso avatarImageId defect). Withholding reuses the established
+      // not-verifiable mechanism: the generic TS variant is removed and the
+      // gap is disclosed — never a silent conventional-vocabulary fallback
+      // (C02-E), never a clean tenant-verification claim (C02-D).
+      if (descriptor.premiseAuthority === 'explicit') {
         try {
           plan.discovered.tenant = [
             {
               abs: materializeTenant(descriptor.scopeColumns, descriptor.scopedEntities, process.env.VIBE_CHECK_RULE_DIR),
               kind: 'tenant',
-              provenance: `TD-008 auto-detected (${descriptor.tenantEntity})`,
+              provenance: `TD-008 explicit tenant descriptor (${descriptor.tenantEntity})`,
             },
           ];
           plan.discovered.peek = withoutGeneric;
           ctx.log(
-            `  TD-008 tenant scope: ${descriptor.tenantEntity} → ${descriptor.scopeColumns.join(', ')} (auto-detected; scoped ${descriptor.scopedEntities?.length ?? '?'} model(s))`,
+            `  TD-008 tenant scope: ${descriptor.tenantEntity} → ${descriptor.scopeColumns.join(', ')} (explicit descriptor; scoped ${descriptor.scopedEntities?.length ?? '?'} model(s))`,
           );
         } catch {
           plan.failed.push({ target: 'TD-008 tenant rule materialization', reason: 'materialization failed — generic TS variant retained' });
           plan.discovered.peek = originalPeek;
           ctx.log('  TD-008: tenant rule materialization failed — generic TS variant retained');
         }
+      } else {
+        // Structural candidate only: tenancy unestablished — withhold the
+        // tenant-specific premise visibly (coverage limitation, never clean).
+        plan.discovered.peek = withoutGeneric;
+        ctx.noteNotVerifiable?.('TD-008', 'Query without tenant scope', guidanceFor('tenant-premise-unestablished', descriptor.tenantEntity));
+        ctx.log(
+          `  TD-008: structural tenant candidate ${descriptor.tenantEntity} discovered — tenant semantics unestablished; tenant-specific rule withheld`,
+        );
       }
     } else {
       const reason = discovery?.notVerifiable ?? 'no-parseable-data-layer';
