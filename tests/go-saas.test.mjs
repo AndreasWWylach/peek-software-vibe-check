@@ -32,6 +32,7 @@ const gosecAvailable = await commandAvailable('gosec');
 const skip = semgrepAvailable && gosecAvailable ? false : 'semgrep/gosec not installed — go-saas end-to-end test skipped';
 
 test('go-saas: every expected defect is detected end-to-end', { skip }, async () => {
+  /** @type {Array<{ teardownId: string; file: string; defect: string }>} */
   const expected = JSON.parse(
     await readFile(join(FIXTURE, 'expected-findings.json'), 'utf8'),
   ).expected;
