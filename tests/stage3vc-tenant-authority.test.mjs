@@ -349,27 +349,90 @@ test('C03-10/12: explicit-evidence descriptor materializes (gate exercises the e
   }
 });
 
-test('C03-10: explicit-evidence materialization failure keeps the F07 behavior', () => {
-  const root = mkdtempSync(join(tmpdir(), 'v3c-10c-'));
+// --- MC01: exception-path authority consistency (3V-C closure) ---
+
+test('MC01-A: discovery exception → failure accounting + visible withholding, no generic fallback', () => {
+  const root = mkdtempSync(join(tmpdir(), 'v3c-mc1a-'));
   try {
-    const plan = planSemgrepInvocation(makeConfig({ enabledRules: ['TD-008'], languages: ['typescript'] }), makeCtx(root), {
-      materializeTenant: () => {
-        throw new Error('injected materialization failure');
+    /** @type {Array<{ teardownId: string; guidance: string }>} */
+    const notes = [];
+    const ctx = makeCtx(root, { noteNotVerifiable: (teardownId, _t, guidance) => notes.push({ teardownId, guidance }) });
+    const plan = planSemgrepInvocation(
+      makeConfig({ enabledRules: ['TD-008', 'TD-016'], languages: ['typescript'] }),
+      ctx,
+      {
+        materializeTenant: sentinelMaterializer,
+        discoverTenant: () => {
+          throw new Error('injected discovery failure');
+        },
       },
-      discoverTenant: () => ({
-        descriptor: structuralDescriptor({ premiseAuthority: 'explicit' }),
-        dataLayer: 'prisma',
-      }),
-    });
-    assert.ok(
-      plan.failed.some((f) => /materialization failed/.test(f.reason)),
-      'failure recorded',
+    );
+    assert.ok(plan.failed.some((f) => /tenant discovery unsuccessful/.test(f.reason)), 'failure accounting preserved');
+    assertWithheld(plan);
+    assert.equal(notes.length, 1, 'visible withholding recorded');
+    assert.equal(notes[0].teardownId, 'TD-008');
+    assert.ok(/withheld/.test(notes[0].guidance));
+    assertRuleFilesPreserved(plan, 'none');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('MC01-B: explicit-column materialization exception → failure + withholding, no generic fallback', () => {
+  const root = mkdtempSync(join(tmpdir(), 'v3c-mc1b-'));
+  try {
+    /** @type {Array<{ teardownId: string; guidance: string }>} */
+    const notes = [];
+    const ctx = makeCtx(root, { noteNotVerifiable: (teardownId, _t, guidance) => notes.push({ teardownId, guidance }) });
+    const plan = planSemgrepInvocation(
+      makeConfig({ enabledRules: ['TD-008', 'TD-016'], languages: ['typescript'], ruleParams: { tenantColumn: 'organizationId' } }),
+      ctx,
+      {
+        materializeTenant: () => {
+          throw new Error('injected materialization failure');
+        },
+      },
     );
     assert.ok(
-      plan.discovered.peek.some((file) => file.abs.endsWith(join('TD-008', 'typescript.yaml'))),
-      'generic TS variant retained on materialization failure (F07)',
+      plan.failed.some((f) => /materialization failed — TD-008 tenant analysis withheld/.test(f.reason)),
+      'failure accounting preserved with the withholding diagnostic',
     );
-    assert.equal(plan.discovered.tenant.length, 0);
+    assertWithheld(plan);
+    assert.equal(notes.length, 1, 'visible withholding recorded');
+    assert.ok(/withheld/.test(notes[0].guidance));
+    assertRuleFilesPreserved(plan, 'none');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('MC01-C: explicit-descriptor materialization exception → failure + withholding, no generic fallback', () => {
+  const root = mkdtempSync(join(tmpdir(), 'v3c-mc1c-'));
+  try {
+    /** @type {Array<{ teardownId: string; guidance: string }>} */
+    const notes = [];
+    const ctx = makeCtx(root, { noteNotVerifiable: (teardownId, _t, guidance) => notes.push({ teardownId, guidance }) });
+    const plan = planSemgrepInvocation(
+      makeConfig({ enabledRules: ['TD-008', 'TD-016'], languages: ['typescript'] }),
+      ctx,
+      {
+        materializeTenant: () => {
+          throw new Error('injected materialization failure');
+        },
+        discoverTenant: () => ({
+          descriptor: structuralDescriptor({ premiseAuthority: 'explicit' }),
+          dataLayer: 'prisma',
+        }),
+      },
+    );
+    assert.ok(
+      plan.failed.some((f) => /materialization failed — TD-008 tenant analysis withheld/.test(f.reason)),
+      'failure accounting preserved with the withholding diagnostic',
+    );
+    assertWithheld(plan);
+    assert.equal(notes.length, 1, 'visible withholding recorded');
+    assert.ok(/withheld/.test(notes[0].guidance));
+    assertRuleFilesPreserved(plan, 'none');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

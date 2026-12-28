@@ -70,6 +70,10 @@ export function guidanceFor(reason, tenantName) {
       return 'Tenant data may be present in the SQL schema but no tenant table could be identified (no table referenced by two or more others). Review data-access paths manually, or set ruleParams.tenantColumn to check a specific column.';
     case 'tenant-premise-unestablished':
       return `A structural tenant candidate${tenantName ? ` (${tenantName})` : ''} was discovered in the data layer, but schema structure alone does not establish tenant identity or ownership. The tenant-specific TD-008 rule was withheld — tenant isolation was not automatically verified. Review data-access paths manually, or set ruleParams.tenantColumn to declare the tenant scope column explicitly.`;
+    case 'tenant-discovery-failed':
+      return 'Tenant discovery could not be completed (recorded as a provider failure), so the tenant-specific TD-008 rule was withheld — no generic tenant-scope rule was substituted. Resolve the recorded failure and re-run, or set ruleParams.tenantColumn to declare the tenant scope column explicitly.';
+    case 'tenant-materialization-failed':
+      return 'The tenant-specific TD-008 rule could not be materialized (recorded as a provider failure), so tenant analysis was withheld — no generic tenant-scope rule was substituted. Resolve the recorded failure and re-run, or review data-access paths manually.';
     case 'firestore-rule-query-cross-check':
       return 'Firestore access control is checked by the Firebase rules provider: open rules, missing auth, and a rule/query scope cross-check when `firestore.rules` and the client SDK live in the same repo. Tenant isolation across a shared Firebase project (rules maintained in a sibling repo) is not statically verifiable - review the fenced per-product rules sections manually.';
     case 'no-parseable-data-layer':

@@ -477,10 +477,12 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
   // go-only config language-filters the TS variant out, but the materialized
   // rule carries its own Go variant. SEMANTICS PRESERVED VERBATIM (G02) —
   // only failure RECORDING was added (C4-B §4.1).
-  // F07: on materialization failure the ORIGINAL peek set (INCLUDING the
-  // generic TS variant) is retained — the recorded diagnostic
-  // "generic TS variant retained" is therefore accurate.
-  const originalPeek = plan.discovered.peek;
+  // MC01 (3V-C closure): the generic TS variant asserts a conventional
+  // vocabulary premise (organizationId / tenantId / userId) that is NOT
+  // independently justified as a substitution for the app-specific premise.
+  // EVERY failure/withholding path therefore removes it from the submitted
+  // configuration set and records visible withholding — the failure stays a
+  // recorded provider blocker, never a clean or substituted analysis.
   const hasTd008 = plan.requestedRules.includes('TD-008');
   if (hasTd008) {
     const withoutGeneric = plan.discovered.peek.filter(
@@ -492,7 +494,13 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
     try {
       discovery = explicitColumn ? null : discoverTenantFn(ctx);
     } catch {
-      plan.failed.push({ target: 'TD-008 tenant discovery', reason: 'tenant discovery unsuccessful — generic TS variant retained' });
+      // Discovery failure cannot authorize an unsupported tenant premise:
+      // keep the failure accounting and route through the established
+      // not-verifiable channel (single visible withholding record) — the
+      // generic conventional-vocabulary rule is never substituted.
+      plan.failed.push({ target: 'TD-008 tenant discovery', reason: 'tenant discovery unsuccessful — TD-008 tenant analysis withheld (no generic variant substituted)' });
+      discovery = { notVerifiable: 'tenant-discovery-failed' };
+      ctx.log('  TD-008: tenant discovery unsuccessful — tenant analysis withheld (no generic variant substituted)');
     }
     if (explicitColumn) {
       try {
@@ -506,9 +514,13 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
         plan.discovered.peek = withoutGeneric;
         ctx.log(`  TD-008 tenant scope: ${explicitColumn} (from config)`);
       } catch {
-        plan.failed.push({ target: 'TD-008 tenant rule materialization', reason: 'materialization failed — generic TS variant retained' });
-        plan.discovered.peek = originalPeek;
-        ctx.log('  TD-008: tenant rule materialization failed — generic TS variant retained');
+        // Explicit-column materialization failure cannot authorize a
+        // DIFFERENT (generic conventional-vocabulary) premise: withhold
+        // visibly, keep the failure accounting.
+        plan.failed.push({ target: 'TD-008 tenant rule materialization', reason: 'materialization failed — TD-008 tenant analysis withheld (no generic variant substituted)' });
+        plan.discovered.peek = withoutGeneric;
+        ctx.noteNotVerifiable?.('TD-008', 'Query without tenant scope', guidanceFor('tenant-materialization-failed'));
+        ctx.log('  TD-008: tenant rule materialization failed — tenant analysis withheld (no generic variant substituted)');
       }
     } else if (discovery?.descriptor) {
       const descriptor = discovery.descriptor;
@@ -535,9 +547,12 @@ export function planSemgrepInvocation(config, ctx, deps = {}) {
             `  TD-008 tenant scope: ${descriptor.tenantEntity} → ${descriptor.scopeColumns.join(', ')} (explicit descriptor; scoped ${descriptor.scopedEntities?.length ?? '?'} model(s))`,
           );
         } catch {
-          plan.failed.push({ target: 'TD-008 tenant rule materialization', reason: 'materialization failed — generic TS variant retained' });
-          plan.discovered.peek = originalPeek;
-          ctx.log('  TD-008: tenant rule materialization failed — generic TS variant retained');
+          // Explicit-descriptor materialization failure: same MC01 contract —
+          // withhold visibly, keep the failure accounting, never substitute.
+          plan.failed.push({ target: 'TD-008 tenant rule materialization', reason: 'materialization failed — TD-008 tenant analysis withheld (no generic variant substituted)' });
+          plan.discovered.peek = withoutGeneric;
+          ctx.noteNotVerifiable?.('TD-008', 'Query without tenant scope', guidanceFor('tenant-materialization-failed'));
+          ctx.log('  TD-008: tenant rule materialization failed — tenant analysis withheld (no generic variant substituted)');
         }
       } else {
         // Structural candidate only: tenancy unestablished — withhold the

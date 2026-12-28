@@ -76,7 +76,7 @@ function makeConfig(overrides = {}) {
 
 /**
  * @param {string} root
- * @param {{ targets?: string[]; stack?: Record<string, boolean> }} [options]
+ * @param {{ targets?: string[]; stack?: Record<string, boolean>; noteNotVerifiable?: (teardownId: string, title: string, guidance: string) => void }} [options]
  * @returns {RunContext}
  */
 function makeCtx(root, options = {}) {
@@ -87,7 +87,7 @@ function makeCtx(root, options = {}) {
     stack: options.stack ?? {},
     log: () => {},
     noteDisabled: () => {},
-    noteNotVerifiable: () => {},
+    noteNotVerifiable: options.noteNotVerifiable ?? (() => {}),
   });
 }
 
@@ -1339,42 +1339,57 @@ test('F06: title and fixSummary representation bounds are enforced and disclosed
   assert.ok(limitations.some((l) => /fix summary\(ies\) bounded to 1000/.test(l)), 'fix-summary bound disclosed');
 });
 
-test('F07: TD-008 materialization failure retains the generic TS variant (diagnostic now accurate)', async () => {
+test('F07 (MC01-corrected): TD-008 materialization failure withholds — the generic TS variant is never retained', async () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-s-f07-'));
   try {
     mkdirSync(join(root, 'src'), { recursive: true });
     writeFileSync(join(root, 'src', 'app.ts'), 'x\n', 'utf8');
-    const config = makeConfig({ enabledRules: ['TD-008'], languages: ['typescript'], ruleParams: { tenantColumn: 'organizationId' } });
-    const plan = planSemgrepInvocation(config, makeCtx(root), {
-      materializeTenant: () => {
-        throw new Error('materialization failure (injected)');
+    const config = makeConfig({ enabledRules: ['TD-008', 'TD-016'], languages: ['typescript'], ruleParams: { tenantColumn: 'organizationId' } });
+    /** @type {Array<{ teardownId: string; guidance: string }>} */
+    const notes = [];
+    const plan = planSemgrepInvocation(
+      config,
+      makeCtx(root, { noteNotVerifiable: (teardownId, _title, guidance) => notes.push({ teardownId, guidance }) }),
+      {
+        materializeTenant: () => {
+          throw new Error('materialization failure (injected)');
+        },
       },
-    });
-    assert.ok(
-      plan.failed.some((f) => /materialization failed — generic TS variant retained/.test(f.reason)),
-      'failure recorded with the retained-variant diagnostic',
     );
     assert.ok(
-      plan.discovered.peek.some((file) => file.abs.endsWith(join('TD-008', 'typescript.yaml'))),
-      'the generic TS variant is actually retained (F07)',
+      plan.failed.some((f) => /materialization failed — TD-008 tenant analysis withheld/.test(f.reason)),
+      'failure recorded with the withholding diagnostic (failure accounting preserved)',
+    );
+    assert.ok(
+      !plan.discovered.peek.some((file) => file.abs.endsWith(join('TD-008', 'typescript.yaml'))),
+      'the generic TS variant is removed — a failed materialization must not authorize a generic premise (MC01)',
     );
     assert.equal(plan.discovered.tenant.length, 0, 'no materialized tenant rule');
     assert.ok(
-      plan.configFiles.some((file) => file.abs.endsWith(join('TD-008', 'typescript.yaml'))),
-      'the generic variant is submitted',
+      !plan.configFiles.some((file) => file.abs.endsWith(join('TD-008', 'typescript.yaml'))),
+      'the generic variant is not submitted',
     );
+    assert.ok(
+      plan.configFiles.some((file) => file.abs.endsWith(join('TD-016', 'typescript.yaml'))),
+      'unrelated rule configurations preserved',
+    );
+    assert.equal(notes.length, 1, 'visible withholding recorded through the not-verifiable mechanism');
+    assert.equal(notes[0].teardownId, 'TD-008');
+    assert.ok(/withheld/.test(notes[0].guidance), 'withholding stated — never clean');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('F07 provider: materialization failure with usable configs → partially-completed, generic variant submitted', async () => {
+test('F07 provider (MC01-corrected): materialization failure → partially-completed, generic variant withheld', async () => {
   const root = mkdtempSync(join(tmpdir(), 'vibe-s-f07p-'));
   try {
     mkdirSync(join(root, 'src'), { recursive: true });
     writeFileSync(join(root, 'src', 'app.ts'), 'x\n', 'utf8');
     /** @type {string[][]} */
     const submitted = [];
+    /** @type {Array<{ teardownId: string; guidance: string }>} */
+    const notes = [];
     const provider = createSemgrepProvider({
       available: () => true,
       attemptRunner: async (_c, args) => {
@@ -1387,13 +1402,18 @@ test('F07 provider: materialization failure with usable configs → partially-co
         },
       },
     });
-    const ctx = makeCtx(root);
+    const ctx = makeCtx(root, { noteNotVerifiable: (teardownId, _title, guidance) => notes.push({ teardownId, guidance }) });
     const config = makeConfig({ enabledRules: ['TD-008'], languages: ['typescript'], ruleParams: { tenantColumn: 'organizationId' } });
     const result = /** @type {SemgrepResultRecord} */ (/** @type {unknown} */ (await provider.run(config, ctx)));
-    assert.equal(submitted.length, 1, 'invocation proceeds with the generic variant');
-    assert.ok(submitted[0].some((arg) => arg.endsWith(join('TD-008', 'typescript.yaml'))), 'generic TS variant in the invocation args');
-    assert.equal(result.status, 'partially-completed', 'recorded materialization failure is a blocker');
+    assert.equal(submitted.length, 1, 'invocation proceeds with the remaining rule set');
+    assert.ok(
+      !submitted[0].some((arg) => arg.endsWith(join('TD-008', 'typescript.yaml'))),
+      'the generic TS variant is NOT submitted (MC01)',
+    );
+    assert.equal(result.status, 'partially-completed', 'recorded materialization failure remains a blocker');
     assert.ok((result.limitations ?? []).some((l) => /rule-discovery\/preparation failure/.test(l)));
+    assert.equal(notes.length, 1, 'withholding surfaced through the note channel');
+    assert.ok(/withheld/.test(notes[0].guidance), 'withheld — not presented as clean');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
