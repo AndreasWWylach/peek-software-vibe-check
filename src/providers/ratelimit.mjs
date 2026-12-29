@@ -19,7 +19,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { isIgnoredDir } from '../ignore.mjs';
-import { detectServerFrameworks } from '../stack.mjs';
+import { detectServerFrameworks, pyprojectPackageNames } from '../stack.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').RunContext} RunContext */
@@ -66,9 +66,23 @@ export const rateLimitProvider = {
   available: () => Promise.resolve(true),
   applicable: () => true,
   async run(_config, ctx) {
-    const files = collectAll(ctx.repoRoot, ctx.targets);
+    /** @type {string[]} */
+    const discoveryFailures = [];
+    const files = collectAll(ctx.repoRoot, ctx.targets, discoveryFailures);
+    const discoveryIncomplete = discoveryFailures.length > 0;
+    const discoveryLimitations = discoveryFailures.map((f) => `directory ${f} could not be listed — its inputs were not inspected`);
     if (files.length === 0) {
       ctx.log('  no readable inputs — nothing to scan');
+      if (discoveryIncomplete) {
+        // I3-03 / C7-INV-01: zero eligible inputs NEVER establish positive
+        // non-applicability when discovery itself is incomplete.
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'discovery incomplete — inputs could not be enumerated; no applicable-inputs conclusion',
+          limitations: discoveryLimitations,
+        };
+      }
       // C6A-R03: no inspection population was measured — counts stay unknown.
       return {
         findings: [],
@@ -77,7 +91,7 @@ export const rateLimitProvider = {
       };
     }
 
-    const { frameworks, incomplete: frameworkIncomplete, limitations: frameworkLimitations } = detectServerFrameworks(ctx.repoRoot, files);
+    const { frameworks, incomplete: frameworkIncomplete, limitations: frameworkLimitations } = detectServerFrameworks(ctx.repoRoot, files, { composer: true });
     if (frameworks.size === 0) {
       if (frameworkIncomplete) {
         // C6-F04: framework absence is NOT established while framework
@@ -121,14 +135,29 @@ export const rateLimitProvider = {
     // portion; usable supported evidence keeps partial, no usable evidence
     // never manufactures partial.
     const goContext = ctx.stack?.['go'] === true;
-    const merged = goContext
-      ? [...frameworkLimitations, ...evidence.limitations, 'Go application context recognized (Go module); Go-specific rate-limiting inspection is not supported — supported-framework inspection does not cover the Go portion']
-      : [...frameworkLimitations, ...evidence.limitations];
+    const merged = [
+      ...frameworkLimitations,
+      ...evidence.limitations,
+      ...discoveryLimitations,
+      ...(goContext
+        ? ['Go application context recognized (Go module); Go-specific rate-limiting inspection is not supported — supported-framework inspection does not cover the Go portion']
+        : []),
+    ];
 
     // S2C-F01-B (M01/M02): zero eligible inputs — framework recognition alone
     // is NOT usable inspection evidence (S2A-Q04). No absence finding over an
     // uninspected population, never a partial or completed basis.
     if (evidence.eligible === 0 && evidence.analyzed === 0 && evidence.readFailures === 0) {
+      if (discoveryIncomplete) {
+        // I3-03 / C7-INV-01: incomplete discovery cannot authorize the
+        // clean non-applicability conclusion.
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'discovery incomplete — no eligible-inputs conclusion',
+          limitations: merged,
+        };
+      }
       return goContext
         ? {
             findings: [],
@@ -148,7 +177,7 @@ export const rateLimitProvider = {
       // termination is preserved, but failures observed before it remain
       // visible and keep the status partial. Counts are omitted (a prefix of
       // the population was visited — C6A-R03).
-      const positives = [`rate-limiting evidence detected (${[...frameworks].join(', ')}) — nothing to flag`];
+      const positives = [`rate-limiting evidence detected (recognized frameworks: ${[...frameworks].join(', ')}) — nothing to flag`];
       return merged.length > 0
         ? { findings: [], status: 'partially-completed', reason: 'positive rate-limiting evidence retained; inspection incomplete (disclosed)', limitations: [...positives, ...merged] }
         : { findings: [], limitations: positives };
@@ -171,6 +200,17 @@ export const rateLimitProvider = {
         findings: [],
         status: 'partially-completed',
         reason: 'rate-limiting absence not established — incomplete inspection',
+        limitations: merged,
+        counts: evidence.counts,
+      };
+    }
+    // I3-03 / C7-INV-01: incomplete DISCOVERY also withholds the absence
+    // finding — inputs beyond the enumerated population are not inspected.
+    if (discoveryIncomplete) {
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'rate-limiting absence not established — discovery incomplete',
         limitations: merged,
         counts: evidence.counts,
       };
@@ -320,8 +360,11 @@ function collectPyDeps(abs, out) {
       out.add(trimmed.split(/[<>=~!*[\s#]/)[0].trim().toLowerCase());
     }
   } else {
-    for (const dep of PY_RATELIMIT_DEPS) {
-      if (new RegExp(`(^|\\s)${dep}\\s*(=|>|<)`, 'i').test(content)) out.add(dep);
+    // I3-01: uv-format pyproject arrays (`[dependency-groups]` with quoted
+    // entries) are parsed with the shared helper — the former line-based
+    // regex could not see them.
+    for (const dep of pyprojectPackageNames(content)) {
+      if (PY_RATELIMIT_DEPS.has(dep)) out.add(dep);
     }
   }
   return true;
@@ -345,7 +388,9 @@ function noRateLimitingFinding(frameworks, ctx) {
     pillar: 'security',
     teardownId: null,
     title: 'No rate limiting detected',
-    message: `A web server (${[...frameworks].join(', ')}) was detected, but no rate-limiting evidence (express-rate-limit, rate-limiter-flexible, flask-limiter, slowapi, django-ratelimit, an nginx limit_req, or a recognizable limiter pattern) was found in the repo. Rate limits may be enforced at a gateway outside the repo (Cloudflare, AWS WAF, API Gateway) — if so, this is a false positive.`,
+    // I3-01: recognition is not established application usage — the finding
+    // names manifest-recognized framework dependencies.
+    message: `Web-server framework dependencies were recognized from manifest evidence (${[...frameworks].join(', ')}), but no rate-limiting evidence (express-rate-limit, rate-limiter-flexible, flask-limiter, slowapi, django-ratelimit, an nginx limit_req, or a recognizable limiter pattern) was found in the repo. Rate limits may be enforced at a gateway outside the repo (Cloudflare, AWS WAF, API Gateway) — if so, this is a false positive.`,
     fixSummary: 'Add express-rate-limit / @nestjs/throttler (Node) or flask-limiter / slowapi / django-ratelimit (Python) on auth and expensive endpoints, or enforce limits at the reverse proxy (nginx limit_req).',
     source: { provider: 'ratelimit', ruleId: 'no-rate-limiting' },
     dependency: null,
@@ -355,19 +400,22 @@ function noRateLimitingFinding(frameworks, ctx) {
 }
 
 /**
- * Recursively collect repo-relative file paths under targets + root manifests.
+ * Recursively collect repo-relative file paths under targets + root manifests
+ * and root-level reverse-proxy configs.
+ * I3-03: unlistable directories are RECORDED (never silently skipped).
  * @param {string} repoRoot
  * @param {string[]} targets — absolute target paths.
+ * @param {string[]} [failures] - receives repo-relative unlistable entries.
  * @returns {string[]} repo-relative paths (deduplicated).
  */
-function collectAll(repoRoot, targets) {
+function collectAll(repoRoot, targets, failures = []) {
   /** @type {string[]} */
   const out = [];
   /** @type {Set<string>} */
   const seen = new Set();
-  for (const target of targets) walk(target, repoRoot, out, seen);
+  for (const target of targets) walk(target, repoRoot, out, seen, failures);
   // Root manifests are outside targets but declare the server framework.
-  for (const base of ['package.json', 'requirements.txt', 'pyproject.toml']) {
+  for (const base of ['package.json', 'requirements.txt', 'pyproject.toml', 'composer.json']) {
     if (existsSync(join(repoRoot, base)) && !seen.has(base)) out.push(base);
   }
   // Root-level reverse-proxy configs carry the gateway-side evidence.
@@ -377,6 +425,7 @@ function collectAll(repoRoot, targets) {
     entries = readdirSync(repoRoot, { withFileTypes: true });
   } catch {
     entries = [];
+    failures.push('.');
   }
   for (const entry of entries) {
     if (entry.isFile() && CONF_EXTS.has(entry.name.slice(entry.name.lastIndexOf('.')).toLowerCase()) && !seen.has(entry.name)) {
@@ -392,12 +441,14 @@ function collectAll(repoRoot, targets) {
  * @param {string} repoRoot
  * @param {string[]} out
  * @param {Set<string>} seen
+ * @param {string[]} [failures] - receives repo-relative unlistable entries.
  */
-function walk(dir, repoRoot, out, seen) {
+function walk(dir, repoRoot, out, seen, failures = []) {
   let stat;
   try {
     stat = statSync(dir);
   } catch {
+    failures.push(relative(repoRoot, dir).replace(/^[/\\]+/, '') || '.');
     return;
   }
   if (stat.isFile()) {
@@ -412,11 +463,12 @@ function walk(dir, repoRoot, out, seen) {
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
+    failures.push(relative(repoRoot, dir).replace(/^[/\\]+/, '') || '.');
     return;
   }
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory() && isIgnoredDir(entry.name)) continue;
-    walk(join(dir, entry.name), repoRoot, out, seen);
+    walk(join(dir, entry.name), repoRoot, out, seen, failures);
   }
 }

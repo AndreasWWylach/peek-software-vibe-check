@@ -23,6 +23,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { IGNORED_DIRS } from '../ignore.mjs';
+import { pyprojectPackageNames } from '../stack.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').RunContext} RunContext */
@@ -103,9 +104,23 @@ export const csrfProvider = {
   available: () => Promise.resolve(true),
   applicable: () => true,
   async run(_config, ctx) {
-    const files = collectAll(ctx.repoRoot, ctx.targets);
+    /** @type {string[]} */
+    const discoveryFailures = [];
+    const files = collectAll(ctx.repoRoot, ctx.targets, discoveryFailures);
+    const discoveryIncomplete = discoveryFailures.length > 0;
+    const discoveryLimitations = discoveryFailures.map((f) => `directory ${f} could not be listed — its inputs were not inspected`);
     if (files.length === 0) {
       ctx.log('  no readable inputs — nothing to scan');
+      if (discoveryIncomplete) {
+        // I3-03 / C7-INV-01: zero eligible inputs NEVER establish positive
+        // non-applicability when discovery itself is incomplete.
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'discovery incomplete — inputs could not be enumerated; no applicable-inputs conclusion',
+          limitations: discoveryLimitations,
+        };
+      }
       // C6A-R03: no inspection population was measured — counts stay unknown.
       return {
         findings: [],
@@ -116,7 +131,18 @@ export const csrfProvider = {
 
     const auth = detectCookieAuth(ctx.repoRoot, files);
     if (auth.kind === 'none') {
-      if (auth.incomplete) {
+      if (auth.incomplete || discoveryIncomplete) {
+        // I3-03 / C7-INV-01: incomplete DISCOVERY also withholds the clean
+        // non-applicability conclusion — cookie-auth inputs may exist beyond
+        // the enumerated population.
+        if (discoveryIncomplete && !auth.incomplete) {
+          return {
+            findings: [],
+            status: 'partially-completed',
+            reason: 'cookie-based-authentication absence not established — discovery incomplete',
+            limitations: [...auth.limitations, ...discoveryLimitations],
+          };
+        }
         // C6-F04: cookie-auth absence is NOT established while auth evidence
         // could not be fully read or lies beyond an inspection bound — never
         // a typed non-applicability.
@@ -178,9 +204,12 @@ export const csrfProvider = {
     // C6A-R02: auth-phase and evidence-phase failures are both retained —
     // positive evidence never erases an observed failure. S2C-F01: the Go
     // limitation is disclosed alongside usable supported evidence.
-    const merged = goContext
-      ? [...auth.limitations, ...evidence.limitations, goLimitation]
-      : [...auth.limitations, ...evidence.limitations];
+    const merged = [
+      ...auth.limitations,
+      ...evidence.limitations,
+      ...discoveryLimitations,
+      ...(goContext ? [goLimitation] : []),
+    ];
 
     // S2C-F01-B (M01/M02): zero eligible evidence inputs — cookie-auth
     // recognition alone is NOT usable protection evidence (S2A-Q04). No
@@ -232,6 +261,17 @@ export const csrfProvider = {
         findings: [],
         status: 'partially-completed',
         reason: 'CSRF-protection absence not established — incomplete inspection',
+        limitations: merged,
+        counts: evidence.counts,
+      };
+    }
+    if (discoveryIncomplete) {
+      // I3-03 / C7-INV-01: incomplete DISCOVERY withholds the absence
+      // finding — inputs beyond the enumerated population are not inspected.
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'CSRF-protection absence not established — discovery incomplete',
         limitations: merged,
         counts: evidence.counts,
       };
@@ -292,6 +332,23 @@ export function detectCookieAuth(repoRoot, files) {
         continue;
       }
       for (const pkg of pkgs) {
+        if (PY_COOKIE_AUTH.has(pkg)) cookieAuth.add(pkg);
+        if (PY_CSRF_DEPS.has(pkg)) builtin.add(pkg);
+      }
+    } else if (base === 'pyproject.toml') {
+      // I3-01: uv-format pyproject arrays (`[dependency-groups]` with quoted
+      // entries) carry the Python cookie-auth/CSRF dependencies — the former
+      // detector only read requirements.txt, so a Django app with only a
+      // pyproject.toml read as "no cookie-based authentication".
+      let content = '';
+      try {
+        content = readFileSync(join(repoRoot, file), 'utf8');
+      } catch {
+        incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its cookie-auth/CSRF dependencies were not inspected`);
+        continue;
+      }
+      for (const pkg of pyprojectPackageNames(content)) {
         if (PY_COOKIE_AUTH.has(pkg)) cookieAuth.add(pkg);
         if (PY_CSRF_DEPS.has(pkg)) builtin.add(pkg);
       }
@@ -511,14 +568,15 @@ function readRequirements(file) {
  * Recursively collect repo-relative file paths under targets + root manifests.
  * @param {string} repoRoot
  * @param {string[]} targets — absolute target paths.
+ * @param {string[]} [failures] - receives repo-relative unlistable entries.
  * @returns {string[]} repo-relative paths (deduplicated).
  */
-function collectAll(repoRoot, targets) {
+function collectAll(repoRoot, targets, failures = []) {
   /** @type {string[]} */
   const out = [];
   /** @type {Set<string>} */
   const seen = new Set();
-  for (const target of targets) walk(target, repoRoot, out, seen);
+  for (const target of targets) walk(target, repoRoot, out, seen, failures);
   for (const base of ['package.json', 'requirements.txt', 'pyproject.toml', 'composer.json', 'composer.lock']) {
     if (existsSync(join(repoRoot, base)) && !seen.has(base)) out.push(base);
   }
@@ -527,16 +585,19 @@ function collectAll(repoRoot, targets) {
 
 /**
  * Walk a directory (or single file target), collecting repo-relative paths.
+ * I3-03: unlistable directories are RECORDED (never silently skipped).
  * @param {string} dir
  * @param {string} repoRoot
  * @param {string[]} out
  * @param {Set<string>} seen
+ * @param {string[]} [failures]
  */
-function walk(dir, repoRoot, out, seen) {
+function walk(dir, repoRoot, out, seen, failures = []) {
   let stat;
   try {
     stat = statSync(dir);
   } catch {
+    failures.push(toRepoFile(dir, repoRoot) || '.');
     return;
   }
   if (stat.isFile()) {
@@ -551,6 +612,7 @@ function walk(dir, repoRoot, out, seen) {
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
+    failures.push(toRepoFile(dir, repoRoot) || '.');
     return;
   }
   for (const entry of entries) {
@@ -558,7 +620,7 @@ function walk(dir, repoRoot, out, seen) {
     const abs = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (IGNORED_DIRS.has(entry.name)) continue;
-      walk(abs, repoRoot, out, seen);
+      walk(abs, repoRoot, out, seen, failures);
     } else {
       const repoFile = toRepoFile(abs, repoRoot);
       if (!seen.has(repoFile)) {

@@ -63,9 +63,23 @@ export const corsProvider = {
   available: () => Promise.resolve(true),
   applicable: () => true,
   async run(_config, ctx) {
-    const files = collectAll(ctx.repoRoot, ctx.targets);
+    /** @type {string[]} */
+    const discoveryFailures = [];
+    const files = collectAll(ctx.repoRoot, ctx.targets, discoveryFailures);
+    const discoveryIncomplete = discoveryFailures.length > 0;
+    const discoveryLimitations = discoveryFailures.map((f) => `directory ${f} could not be listed — its inputs were not inspected`);
     if (files.length === 0) {
       ctx.log('  no readable inputs — nothing to scan');
+      if (discoveryIncomplete) {
+        // I3-03 / C7-INV-01: zero eligible inputs NEVER establish positive
+        // non-applicability when discovery itself is incomplete.
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'discovery incomplete — inputs could not be enumerated; no applicable-inputs conclusion',
+          limitations: discoveryLimitations,
+        };
+      }
       // C6A-R03: no inspection population was measured — counts stay unknown.
       return {
         findings: [],
@@ -116,7 +130,7 @@ export const corsProvider = {
     // successful applicability observation never manufactures complete
     // inspection coverage.
     /** @type {string[]} */
-    const limitations = [...frameworkLimitations];
+    const limitations = [...frameworkLimitations, ...discoveryLimitations];
     // S2C-F01: a recognized Go context alongside supported inspection must be
     // DISCLOSED — supported-framework inspection does not cover the Go
     // portion. Usable supported evidence stays; the Go limitation keeps the
@@ -162,6 +176,16 @@ export const corsProvider = {
     // finding, never a partially-completed or completed observation basis;
     // the Go limitation stays disclosed when a Go context exists.
     if (eligible === 0 && analyzed === 0 && readFailures === 0 && boundExceeded === 0) {
+      if (discoveryIncomplete) {
+        // I3-03 / C7-INV-01: incomplete discovery cannot authorize the
+        // clean non-applicability conclusion.
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'discovery incomplete — no eligible-inputs conclusion',
+          limitations,
+        };
+      }
       return goContext
         ? {
             findings: [],
@@ -188,6 +212,18 @@ export const corsProvider = {
         findings: [],
         status: 'failed',
         reason: `all ${eligible} scannable source file(s) could not be read — no usable CORS inspection evidence`,
+        limitations,
+        counts,
+      };
+    }
+    if (discoveryIncomplete) {
+      // I3-03 / C7-INV-01: incomplete DISCOVERY withholds the clean absence
+      // conclusion — inputs beyond the enumerated population are not
+      // inspected.
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'wildcard-CORS absence not established — discovery incomplete',
         limitations,
         counts,
       };
@@ -306,14 +342,15 @@ function detectServerFrameworks(repoRoot, files) {
  * Recursively collect repo-relative file paths under targets + root manifests.
  * @param {string} repoRoot
  * @param {string[]} targets — absolute target paths.
+ * @param {string[]} [failures] - receives repo-relative unlistable entries.
  * @returns {string[]} repo-relative paths (deduplicated).
  */
-function collectAll(repoRoot, targets) {
+function collectAll(repoRoot, targets, failures = []) {
   /** @type {string[]} */
   const out = [];
   /** @type {Set<string>} */
   const seen = new Set();
-  for (const target of targets) walk(target, repoRoot, out, seen);
+  for (const target of targets) walk(target, repoRoot, out, seen, failures);
   for (const base of ['package.json', 'requirements.txt', 'pyproject.toml', 'composer.json', 'nginx.conf', '.htaccess', 'Caddyfile', '_headers', 'netlify.toml']) {
     if (existsSync(join(repoRoot, base)) && !seen.has(base)) out.push(base);
   }
@@ -322,16 +359,19 @@ function collectAll(repoRoot, targets) {
 
 /**
  * Walk a directory (or single file target), collecting repo-relative paths.
+ * I3-03: unlistable directories are RECORDED (never silently skipped).
  * @param {string} dir
  * @param {string} repoRoot
  * @param {string[]} out
  * @param {Set<string>} seen
+ * @param {string[]} [failures]
  */
-function walk(dir, repoRoot, out, seen) {
+function walk(dir, repoRoot, out, seen, failures = []) {
   let stat;
   try {
     stat = statSync(dir);
   } catch {
+    failures.push(toRepoFile(dir, repoRoot) || '.');
     return;
   }
   if (stat.isFile()) {
@@ -346,6 +386,7 @@ function walk(dir, repoRoot, out, seen) {
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
+    failures.push(toRepoFile(dir, repoRoot) || '.');
     return;
   }
   for (const entry of entries) {
@@ -353,7 +394,7 @@ function walk(dir, repoRoot, out, seen) {
     const abs = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (IGNORED_DIRS.has(entry.name)) continue;
-      walk(abs, repoRoot, out, seen);
+      walk(abs, repoRoot, out, seen, failures);
     } else {
       const repoFile = toRepoFile(abs, repoRoot);
       if (!seen.has(repoFile)) {

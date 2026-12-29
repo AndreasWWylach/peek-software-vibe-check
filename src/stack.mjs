@@ -149,6 +149,71 @@ const NPM_SERVER_DEPS = new Set(['express', 'next', 'koa', 'fastify', '@nestjs/c
 const PY_SERVER_DEPS = new Set(['flask', 'fastapi', 'django', 'starlette', 'aiohttp', 'sanic', 'tornado']);
 
 /**
+ * composer.json runtime `require` names that imply a web server framework
+ * (I3-01): only the demonstrated Laravel marker is mapped — no broad PHP
+ * framework coverage is introduced.
+ */
+const COMPOSER_SERVER_FRAMEWORKS = /** @type {Record<string, string>} */ (
+  Object.freeze({ 'laravel/framework': 'laravel' })
+);
+
+/**
+ * Recognized web-server framework → language family (I3-01). Providers use
+ * this to represent unsupported inspection truthfully: a recognized
+ * framework whose family has no supported inspection must never degrade to
+ * "no server framework detected".
+ */
+export const SERVER_FRAMEWORK_FAMILIES = /** @type {Record<string, 'js' | 'py' | 'php'>} */ (
+  Object.freeze({
+    express: 'js',
+    next: 'js',
+    koa: 'js',
+    fastify: 'js',
+    '@nestjs/core': 'js',
+    hono: 'js',
+    sveltekit: 'js',
+    flask: 'py',
+    fastapi: 'py',
+    django: 'py',
+    starlette: 'py',
+    aiohttp: 'py',
+    sanic: 'py',
+    tornado: 'py',
+    laravel: 'php',
+  })
+);
+
+/**
+ * Extract Python package names from pyproject.toml content (I3-01). Handles
+ * both PEP-621 inline (`dependencies = ["django>=5.0"]` on one line) and the
+ * uv multi-line array form (`[dependency-groups]` blocks with one quoted
+ * entry per line, `"django[argon2]==5.2.*"`), which the former line-based
+ * regex could not see. A quoted token only counts when the package name
+ * starts the token (classifier strings like "Framework :: Django" are not
+ * dependency entries). Returns lowercase names.
+ * @param {string} content
+ * @returns {Set<string>}
+ */
+export function pyprojectPackageNames(content) {
+  /** @type {Set<string>} */
+  const names = new Set();
+  // Quoted dependency tokens: `"django"`, `"django[argon2]==5.2.*"`,
+  // `'tornado'` — the package name starts the token, extras/versions follow
+  // up to the closing quote.
+  const quoted = /["']([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\[[^\]]*\])?[^"']*["']/g;
+  let match;
+  while ((match = quoted.exec(content)) !== null) {
+    names.add(match[1].toLowerCase());
+  }
+  // Bare inline form: `django>=5.0` / `tornado==6.4` at a token boundary.
+  const bare = /(^|\s)([a-zA-Z][a-zA-Z0-9._-]*)\s*(?:==|>=|<=|>|<|~=)/g;
+  while ((match = bare.exec(content)) !== null) {
+    names.add(match[2].toLowerCase());
+  }
+  return names;
+}
+
+/**
  * Shared manifest-based web-server framework recognition (C7-B1 consolidation).
  * Detects web-server frameworks from package manifests (package.json
  * dependencies/devDependencies/peerDependencies, requirements.txt,
@@ -162,13 +227,18 @@ const PY_SERVER_DEPS = new Set(['flask', 'fastapi', 'django', 'starlette', 'aioh
  *
  * @param {string} repoRoot
  * @param {string[]} files — repo-relative paths (the caller's collection).
- * @param {{ pyproject?: boolean }} [options] pyproject: false omits pyproject.toml
- *   recognition (cors: its accepted evidence domain excludes pyproject signals
- *   — no semantic expansion).
+ * @param {{ pyproject?: boolean, composer?: boolean }} [options]
+ *   pyproject: false omits pyproject.toml recognition (cors: its accepted
+ *   evidence domain excludes pyproject signals — no semantic expansion);
+ *   composer: true adds composer.json `require` recognition (I3-01: headers/
+ *   ratelimit opt in so a Laravel app is recognized instead of reading as
+ *   "no server framework detected"; default false keeps existing callers
+ *   unchanged).
  * @returns {{ frameworks: Set<string>; incomplete: boolean; limitations: string[] }}
  */
 export function detectServerFrameworks(repoRoot, files, options = {}) {
   const includePyproject = options.pyproject !== false;
+  const includeComposer = options.composer === true;
   /** @type {Set<string>} */
   const frameworks = new Set();
   let incomplete = false;
@@ -186,6 +256,11 @@ export function detectServerFrameworks(repoRoot, files, options = {}) {
         limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
         continue;
       }
+      // All three sections are recorded: the dependency membership is
+      // MANIFEST-recognition evidence only (I3-01 — recognition is not
+      // inspection; dev/peer membership is development/peer context, and a
+      // tooling manifest can carry a server dependency). Providers must not
+      // present this recognition as an established application framework.
       for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
         const deps = /** @type {Record<string, unknown> | undefined} */ (data?.[key]);
         if (!deps || typeof deps !== 'object') continue;
@@ -217,8 +292,23 @@ export function detectServerFrameworks(repoRoot, files, options = {}) {
         limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
         continue;
       }
-      for (const pkg of PY_SERVER_DEPS) {
-        if (new RegExp(`(^|\\s)${pkg}\\s*(=|>|<)`, 'i').test(content)) frameworks.add(pkg);
+      for (const pkg of pyprojectPackageNames(content)) {
+        if (PY_SERVER_DEPS.has(pkg)) frameworks.add(pkg);
+      }
+    } else if (includeComposer && base === 'composer.json') {
+      let data;
+      try {
+        data = JSON.parse(readFileSync(join(repoRoot, file), 'utf8'));
+      } catch {
+        incomplete = true;
+        limitations.push(`manifest ${file} could not be read — its server-framework dependencies were not inspected`);
+        continue;
+      }
+      const require = /** @type {Record<string, unknown> | undefined} */ (data?.require);
+      if (require && typeof require === 'object') {
+        for (const name of Object.keys(require)) {
+          if (COMPOSER_SERVER_FRAMEWORKS[name] !== undefined) frameworks.add(COMPOSER_SERVER_FRAMEWORKS[name]);
+        }
       }
     }
   }

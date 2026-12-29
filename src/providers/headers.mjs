@@ -17,7 +17,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { isIgnoredDir } from '../ignore.mjs';
-import { detectServerFrameworks } from '../stack.mjs';
+import { detectServerFrameworks, SERVER_FRAMEWORK_FAMILIES } from '../stack.mjs';
 
 /** @typedef {import('../types.mjs').Provider} Provider */
 /** @typedef {import('../types.mjs').RunContext} RunContext */
@@ -31,9 +31,27 @@ import { detectServerFrameworks } from '../stack.mjs';
 /** Source file extensions whose text is scanned for header evidence. */
 const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py']);
 
-/** Evidence that security headers are configured in application code/config. */
-const HEADER_EVIDENCE_RE =
-  /Content-Security-Policy|Strict-Transport-Security|X-Frame-Options|X-Content-Type-Options|Referrer-Policy|Permissions-Policy|\bhelmet\b|django-csp|Talisman|SECURE_HSTS_SECONDS|SECURE_SSL_REDIRECT|SECURE_CONTENT_TYPE_NOSNIFF|X_FRAME_OPTIONS/;
+/**
+ * I3-01: evidence patterns are attributed per language family. `helmet` is a
+ * NODE package — a `.py` file mentioning "helmet" (demonstrated: an emoji
+ * shortcode `:helmet:` in Zulip's `tools/setup/emoji/emoji_names.py`) is not
+ * header-configuration evidence for a Python application. Django-style
+ * settings (SECURE_*, Talisman, django-csp, X_FRAME_OPTIONS) are Python
+ * evidence only. The generic header NAMES count in any inspected language
+ * (custom middleware can set them anywhere).
+ */
+const JS_HEADER_EVIDENCE_RE =
+  /Content-Security-Policy|Strict-Transport-Security|X-Frame-Options|X-Content-Type-Options|Referrer-Policy|Permissions-Policy|\bhelmet\b/;
+const PY_HEADER_EVIDENCE_RE =
+  /Content-Security-Policy|Strict-Transport-Security|X-Frame-Options|X-Content-Type-Options|Referrer-Policy|Permissions-Policy|django-csp|Talisman|SECURE_HSTS_SECONDS|SECURE_SSL_REDIRECT|SECURE_CONTENT_TYPE_NOSNIFF|X_FRAME_OPTIONS/;
+
+/**
+ * Language families whose code headers inspection can scan (I3-01). A
+ * recognized framework from any OTHER family has no supported header
+ * inspection — represented truthfully as 'unsupported', never as
+ * "no server framework detected".
+ */
+const SUPPORTED_HEADER_FAMILIES = new Set(['js', 'py']);
 
 /** @type {Provider} */
 export const headersProvider = {
@@ -42,9 +60,23 @@ export const headersProvider = {
   available: () => Promise.resolve(true),
   applicable: () => true,
   async run(_config, ctx) {
-    const files = collectAll(ctx.repoRoot, ctx.targets);
+    /** @type {string[]} */
+    const discoveryFailures = [];
+    const files = collectAll(ctx.repoRoot, ctx.targets, discoveryFailures);
+    const discoveryIncomplete = discoveryFailures.length > 0;
+    const discoveryLimitations = discoveryFailures.map((f) => `directory ${f} could not be listed — its inputs were not inspected`);
     if (files.length === 0) {
       ctx.log('  no readable inputs — nothing to scan');
+      if (discoveryIncomplete) {
+        // I3-03 / C7-INV-01: zero eligible inputs NEVER establish positive
+        // non-applicability when discovery itself is incomplete.
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'discovery incomplete — inputs could not be enumerated; no applicable-inputs conclusion',
+          limitations: discoveryLimitations,
+        };
+      }
       // C6A-R03: no inspection population was measured — counts stay unknown.
       return {
         findings: [],
@@ -53,7 +85,7 @@ export const headersProvider = {
       };
     }
 
-    const { frameworks, incomplete: frameworkIncomplete, limitations: frameworkLimitations } = detectServerFrameworks(ctx.repoRoot, files);
+    const { frameworks, incomplete: frameworkIncomplete, limitations: frameworkLimitations } = detectServerFrameworks(ctx.repoRoot, files, { composer: true });
     if (frameworks.size === 0) {
       if (frameworkIncomplete) {
         // C6-F04: framework absence is NOT established while framework
@@ -87,6 +119,27 @@ export const headersProvider = {
       };
     }
 
+    // I3-01: recognized frameworks WITHOUT supported header inspection are
+    // represented truthfully. A Laravel app (recognized via composer.json)
+    // must never read as "no server framework detected" — typed 'unsupported'
+    // with the recognized framework named; absence is not established.
+    const unsupportedFrameworks = [...frameworks].filter((f) => !SUPPORTED_HEADER_FAMILIES.has(SERVER_FRAMEWORK_FAMILIES[f] ?? ''));
+    if (unsupportedFrameworks.length > 0 && unsupportedFrameworks.length === frameworks.size) {
+      return {
+        findings: [],
+        status: 'unsupported',
+        reason: `server framework(s) recognized (${unsupportedFrameworks.join(', ')}) — security-header inspection is not supported for their language family; header absence not established`,
+        limitations: [
+          `server framework(s) recognized from manifest evidence (${unsupportedFrameworks.join(', ')}) — security-header inspection is not supported for their language family; header absence not established`,
+          ...frameworkLimitations,
+        ],
+      };
+    }
+    const mixedUnsupported =
+      unsupportedFrameworks.length > 0
+        ? [`server framework(s) recognized but not inspectable for security headers (${unsupportedFrameworks.join(', ')}) — supported-framework inspection does not cover their portion`]
+        : [];
+
     const evidence = findHeaderEvidence(ctx.repoRoot, files);
     ctx.log(`  server(s): ${[...frameworks].join(', ')}; header evidence: ${evidence.found ? 'yes' : 'no'}`);
 
@@ -95,16 +148,33 @@ export const headersProvider = {
     // S2C-F01: a recognized Go context alongside supported inspection is
     // DISCLOSED — supported-framework inspection does not cover the Go
     // portion; usable supported evidence keeps partial, no usable evidence
-    // never manufactures partial.
+    // never manufactures partial. I3-01: mixed unsupported-framework
+    // portions are disclosed the same way.
     const goContext = ctx.stack?.['go'] === true;
-    const merged = goContext
-      ? [...frameworkLimitations, ...evidence.limitations, 'Go application context recognized (Go module); Go-specific security-header inspection is not supported — supported-framework inspection does not cover the Go portion']
-      : [...frameworkLimitations, ...evidence.limitations];
+    const merged = [
+      ...frameworkLimitations,
+      ...evidence.limitations,
+      ...discoveryLimitations,
+      ...(goContext
+        ? ['Go application context recognized (Go module); Go-specific security-header inspection is not supported — supported-framework inspection does not cover the Go portion']
+        : []),
+      ...mixedUnsupported,
+    ];
 
     // S2C-F01-B (M01/M02): zero eligible inputs — framework recognition alone
     // is NOT usable inspection evidence (S2A-Q04). No absence finding over an
     // uninspected population, never a partial or completed basis.
     if (evidence.eligible === 0 && evidence.analyzed === 0 && evidence.readFailures === 0) {
+      if (discoveryIncomplete) {
+        // I3-03 / C7-INV-01: incomplete discovery cannot authorize the
+        // clean non-applicability conclusion.
+        return {
+          findings: [],
+          status: 'partially-completed',
+          reason: 'discovery incomplete — no eligible-inputs conclusion',
+          limitations: merged,
+        };
+      }
       return goContext
         ? {
             findings: [],
@@ -124,8 +194,9 @@ export const headersProvider = {
       // are independent facts — failures observed before the legitimate early
       // termination remain visible and keep the status partial. Counts are
       // omitted (early termination visited only a prefix of the population —
-      // C6A-R03).
-      const positives = [`security-header evidence detected (${[...frameworks].join(', ')}) — nothing to flag`];
+      // C6A-R03). I3-01: the positive names the RECOGNIZED frameworks from
+      // manifest evidence — recognition is not established application usage.
+      const positives = [`security-header evidence detected (recognized frameworks: ${[...frameworks].join(', ')}) — nothing to flag`];
       return merged.length > 0
         ? { findings: [], status: 'partially-completed', reason: 'positive security-header evidence retained; inspection incomplete (disclosed)', limitations: [...positives, ...merged] }
         : { findings: [], limitations: positives };
@@ -152,6 +223,17 @@ export const headersProvider = {
         counts: evidence.counts,
       };
     }
+    // I3-03 / C7-INV-01: incomplete DISCOVERY also withholds the absence
+    // finding — inputs beyond the enumerated population are not inspected.
+    if (discoveryIncomplete) {
+      return {
+        findings: [],
+        status: 'partially-completed',
+        reason: 'security-header absence not established — discovery incomplete',
+        limitations: merged,
+        counts: evidence.counts,
+      };
+    }
     // C6A-R01/R02: the absence finding is supported by the complete code scan;
     // a framework-DETECTION failure (applicability already established) keeps
     // the finding but is disclosed and keeps the status partial.
@@ -171,12 +253,17 @@ export const headersProvider = {
             limitations: merged,
             counts: evidence.counts,
           }
-        : { findings: [noHeadersFinding(frameworks, ctx)], counts: evidence.counts };
+        : { findings: [noHeadersFinding(frameworks, ctx)], limitations: merged.length > 0 ? merged : undefined, counts: evidence.counts };
   },
 };
 
 /**
  * Does any source file contain security-header configuration evidence?
+ *
+ * I3-01: evidence patterns are attributed per language family — `helmet` is
+ * JS-only evidence, the Django SECURE settings / Talisman / django-csp are
+ * Python-only evidence; the generic header names count in any inspected
+ * language.
  *
  * C6-F04: read failures are distinguished from genuine absence — evidence
  * absence is only established when every eligible file was fully read.
@@ -203,7 +290,8 @@ function findHeaderEvidence(repoRoot, files) {
       continue;
     }
     analyzed += 1;
-    if (HEADER_EVIDENCE_RE.test(content)) {
+    const isPy = ext === '.py';
+    if ((isPy ? PY_HEADER_EVIDENCE_RE : JS_HEADER_EVIDENCE_RE).test(content)) {
       found = true;
       break;
     }
@@ -237,7 +325,10 @@ function noHeadersFinding(frameworks, ctx) {
     pillar: 'security',
     teardownId: null,
     title: 'No security headers (CSP/HSTS/X-Frame-Options) detected',
-    message: `A web server (${[...frameworks].join(', ')}) was detected, but no evidence of security headers (Content-Security-Policy, Strict-Transport-Security, X-Frame-Options, X-Content-Type-Options) was found in application code. Headers may be set at a reverse proxy — if so, this is a false positive.`,
+    // I3-01: recognition is not established application usage — the finding
+    // names manifest-recognized framework dependencies, not "a detected web
+    // server".
+    message: `Web-server framework dependencies were recognized from manifest evidence (${[...frameworks].join(', ')}), but no evidence of security headers (Content-Security-Policy, Strict-Transport-Security, X-Frame-Options, X-Content-Type-Options) was found in inspected code. Headers may be set at a reverse proxy — if so, this is a false positive.`,
     fixSummary: 'Set CSP, HSTS and X-Frame-Options via helmet() (Express), headers() in next.config.js, or Talisman/django-csp (Python).',
     source: { provider: 'headers', ruleId: 'no-security-headers' },
     dependency: null,
@@ -248,18 +339,21 @@ function noHeadersFinding(frameworks, ctx) {
 
 /**
  * Recursively collect repo-relative file paths under targets + root manifests.
+ * I3-03: unlistable directories are RECORDED (never silently skipped) so a
+ * zero-input outcome can never be mistaken for positive non-applicability.
  * @param {string} repoRoot
  * @param {string[]} targets — absolute target paths.
+ * @param {string[]} [failures] - receives repo-relative unlistable entries.
  * @returns {string[]} repo-relative paths (deduplicated).
  */
-function collectAll(repoRoot, targets) {
+function collectAll(repoRoot, targets, failures = []) {
   /** @type {string[]} */
   const out = [];
   /** @type {Set<string>} */
   const seen = new Set();
-  for (const target of targets) walk(target, repoRoot, out, seen);
+  for (const target of targets) walk(target, repoRoot, out, seen, failures);
   // Root manifests are outside targets but declare the server framework.
-  for (const base of ['package.json', 'requirements.txt', 'pyproject.toml']) {
+  for (const base of ['package.json', 'requirements.txt', 'pyproject.toml', 'composer.json']) {
     if (existsSync(join(repoRoot, base))) out.push(base);
   }
   return out;
@@ -271,12 +365,14 @@ function collectAll(repoRoot, targets) {
  * @param {string} repoRoot
  * @param {string[]} out
  * @param {Set<string>} seen
+ * @param {string[]} [failures]
  */
-function walk(dir, repoRoot, out, seen) {
+function walk(dir, repoRoot, out, seen, failures = []) {
   let stat;
   try {
     stat = statSync(dir);
   } catch {
+    failures.push(toRepoFile(dir, repoRoot));
     return;
   }
   if (stat.isFile()) {
@@ -291,6 +387,7 @@ function walk(dir, repoRoot, out, seen) {
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
+    failures.push(toRepoFile(dir, repoRoot));
     return;
   }
   for (const entry of entries) {
@@ -298,7 +395,7 @@ function walk(dir, repoRoot, out, seen) {
     const abs = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (isIgnoredDir(entry.name)) continue;
-      walk(abs, repoRoot, out, seen);
+      walk(abs, repoRoot, out, seen, failures);
     } else {
       const repoFile = toRepoFile(abs, repoRoot);
       if (isIgnoredDir(repoFile)) continue;

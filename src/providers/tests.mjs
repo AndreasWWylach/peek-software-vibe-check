@@ -17,7 +17,7 @@
  * Both are heuristics (path conventions + a small assertion-call whitelist),
  * so they are scored low/medium, never critical, and are worded as signals.
  */
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { hasNonCodeExt, isIgnoredDir, isTestFile } from '../ignore.mjs';
 
@@ -148,6 +148,59 @@ const SETUPCFG_PYTEST_RE = /^\s*\[tool:pytest\]/m;
 const TOX_PYTEST_RE = /^\s*\[pytest\]/m;
 
 /**
+ * I3-02 — test-runner invocation evidence inside a referenced script
+ * (STATIC text evidence only; the script is never executed). A project-local
+ * wrapper whose content carries any of these establishes a CONFIGURED test
+ * invocation — execution and behavior remain unestablished.
+ */
+const WRAPPER_RUNNER_RE =
+  /\b(pytest|unittest|django\.test|get_runner|vitest|jest|mocha|ava|phpunit)\b|manage\.py\s+test|(?:npm|yarn|pnpm|bunx?)\s+test|\bgo\s+test\b|\bcargo\s+test\b/i;
+
+/**
+ * I3-02 — bounded project-local test-wrapper recognition.
+ *
+ * Scans command text (a CI config or a manifest script value) for
+ * repo-relative command tokens whose basename contains `test`, RESOLVES each
+ * candidate against existing repo files (bounded filesystem lookup), and
+ * reads the referenced file to check for a test-runner invocation
+ * (WRAPPER_RUNNER_RE). A match establishes a CONFIGURED INVOCATION only —
+ * execution and behavior remain unestablished. A referenced script WITHOUT
+ * runner evidence is NOT recognized (an unrelated script with a test-like
+ * name). No execution, no shell interpretation, no recursive resolution.
+ *
+ * @param {string} repoRoot
+ * @param {string} text — command text to scan.
+ * @returns {{ wrapper: string } | null} the recognized repo-relative wrapper, or null.
+ */
+export function recognizeProjectTestWrapper(repoRoot, text) {
+  const tokens = text.match(/\.{0,2}\/[A-Za-z0-9_.\/-]*test[A-Za-z0-9_.\/-]*/g) ?? [];
+  /** @type {Set<string>} */
+  const seen = new Set();
+  for (const token of tokens) {
+    const cleaned = token.replace(/^\.{0,2}\//, '').replace(/[^A-Za-z0-9_.\/-]+$/, '');
+    if (!cleaned || cleaned.endsWith('/') || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    const abs = join(repoRoot, cleaned);
+    if (!existsSync(abs)) continue;
+    let stat;
+    try {
+      stat = statSync(abs);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    let content = '';
+    try {
+      content = readFileSync(abs, 'utf8');
+    } catch {
+      continue;
+    }
+    if (WRAPPER_RUNNER_RE.test(content)) return { wrapper: cleaned };
+  }
+  return null;
+}
+
+/**
  * Bounded extraction of test-script entries from a JSON manifest
  * (package.json / composer.json share this exact responsibility — S3F-R05).
  * @param {{ scripts?: unknown }} manifest — parsed JSON object.
@@ -255,10 +308,22 @@ export function testConfigDisclosures(ctx, testFilesPresent, artifacts, failures
             `recognized test-runner invocation declared in ${repoFile} (script \`${key}\`, runner ${runner}) — declaration presence only (test selection, participation and execution are not established)`,
           );
         } else {
-          unassessed.push(repoFile);
-          pushLine(
-            `declared test command in ${repoFile} (script \`${key}\`) — command not a recognized runner invocation; not assessed (no runnability or verification conclusion)`,
-          );
+          // I3-02: a script value referencing an existing repo file whose
+          // content carries a test-runner invocation is a RECOGNIZED
+          // project-local test wrapper — a configured invocation, with
+          // execution and behavior explicitly unestablished.
+          const wrapper = recognizeProjectTestWrapper(ctx.repoRoot, value);
+          if (wrapper) {
+            recognizedCount += 1;
+            pushLine(
+              `project-local test wrapper recognized in ${repoFile} (script \`${key}\` references ${wrapper.wrapper}, which carries a test-runner invocation) — a CONFIGURED invocation is established; execution and behavior remain unestablished`,
+            );
+          } else {
+            unassessed.push(repoFile);
+            pushLine(
+              `declared test command in ${repoFile} (script \`${key}\`) — command not a recognized runner invocation; not assessed (no runnability or verification conclusion)`,
+            );
+          }
         }
       }
       continue;
