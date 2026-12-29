@@ -12,9 +12,12 @@
  * so mixed repos (TS/JS + Python helpers) get Bandit only on their Python.
  *
  * Finding mapping: known Bandit ids map to teardowns (B608 → TD-033 SQLi,
- * B60x shell → TD-042 command injection, B105/106 → TD-016 hardcoded secret)
- * so they dedup + corroborate with semgrep/gitleaks by teardownId+file:line;
- * everything else is a hygiene advisory.
+ * B60x shell → TD-042 command injection) so they dedup + corroborate with
+ * semgrep/gitleaks by teardownId+file:line; everything else is a hygiene
+ * advisory. I2-02: B105/B106/B107 password-shaped observations are NOT
+ * mapped to TD-016 (credential-shaped syntax cannot establish a hardcoded
+ * credential — S3A-F01) and stay advisories with the analyzer's bounded
+ * wording.
  *
  * WP1-C5-B1 execution-integrity adoption (empirical contract, bandit 1.9.4):
  * - Findings-bearing exit is 1 with a JSON payload `{errors[], metrics,
@@ -82,8 +85,21 @@ const BANDIT_TD_MAP = /** @type {Record<string, string>} */ ({
   B605: 'TD-042', // os.system / shell process
   B606: 'TD-042',
   B607: 'TD-042',
-  B105: 'TD-016', // hardcoded password string
-  B106: 'TD-016',
+  // I2-02: B105 (hardcoded password STRING — a password-NAMED comparison
+  // against a literal) and B106 (hardcoded password FUNCARG — a default
+  // password-named argument) are deliberately NOT mapped to TD-016.
+  // The analyzer's own observation establishes credential-shaped SYNTAX
+  // only — it cannot establish that the observed value is a real, active
+  // credential (S3A-F01: syntactic shape is not semantic proof; no
+  // non-defect inference from naming conventions). Demonstrations: the
+  // Zulip replay produced 366 TD-016 findings ALL from B105/B106
+  // (overwhelmingly test fixtures), and the I2-05 adversarial control
+  // shows an unrelated password-named comparison in a test promoting to
+  // a critical hardcoded-credential finding. Both rules stay reported as
+  // ADVISORY hygiene with the analyzer's own bounded wording and no
+  // unconditional corrective instruction (truthful uncertainty).
+  // B107 (hardcoded password funcarg on imported functions) was never
+  // mapped and stays advisory.
 });
 
 /** Bandit ids that are pure noise (assert usage, try/except-pass) — skipped. */

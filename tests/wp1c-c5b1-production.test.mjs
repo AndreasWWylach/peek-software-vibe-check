@@ -68,10 +68,15 @@ test('C5-B1 production chain: bandit + gosec + madge findings survive orchestrat
     const errors = validate(createValidator(), await loadSchema(REPORT_SCHEMA_V2_PATH), JSON.parse(JSON.stringify(report)));
     assert.equal(errors.length, 0, `report schema-validates: ${errors.map((e) => JSON.stringify(e)).join('; ')}`);
 
-    // Bandit: findings retained, teardown mapping preserved.
+    // Bandit: findings retained. I2-02: B105/B106 password-shaped
+    // observations are NOT promoted to TD-016 (credential-shaped syntax
+    // cannot establish a hardcoded credential — S3A-F01); they stay
+    // advisories with the analyzer's own bounded wording.
     const banditFindings = report.findings.filter((f) => f.source.provider === 'bandit');
     assert.ok(banditFindings.length >= 1, 'bandit findings present');
-    assert.ok(banditFindings.some((f) => f.teardownId === 'TD-016'), 'TD-016 mapping preserved');
+    const passwordShaped = banditFindings.filter((f) => f.source.ruleId === 'B105' || f.source.ruleId === 'B106' || f.source.ruleId === 'B107');
+    assert.ok(passwordShaped.length >= 1, 'B105/B106/B107 observations present');
+    assert.ok(passwordShaped.every((f) => f.advisory === true && f.teardownId === null), 'password-shaped observations stay advisory (I2-02)');
 
     // Gosec: advisory G204 retained; declared analyzedFiles persisted.
     const gosecFindings = report.findings.filter((f) => f.source.provider === 'gosec');

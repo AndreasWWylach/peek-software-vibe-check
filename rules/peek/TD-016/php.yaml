@@ -6,14 +6,14 @@ rules:
     languages:
       - php
     severity: ERROR
-    message: Hardcoded API key / secret literal.
+    message: Credential-shaped literal — the matched pattern does not establish that the value is a real, active credential or that it is exposed; establish the value's role and validity before treating it as a hardcoded secret.
     metadata:
       peek:
         teardownId: TD-016
         pillar: security
         severity: critical
-        title: Hardcoded API key / secret
-        fixSummary: Move the secret to the server; read it from the environment.
+        title: Credential-shaped literal without established role
+        fixSummary: 'Establish whether the matched value is a real, active credential and whether it is exposed in this location. If confirmed: remove it, move it to an appropriate secret-management mechanism, and rotate it.'
       category: security
     patterns:
       - pattern-regex: '(sk_live_[0-9A-Za-z]+|sk_test_[0-9A-Za-z]+|ghp_[0-9A-Za-z]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)'

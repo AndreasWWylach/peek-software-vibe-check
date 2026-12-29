@@ -7,14 +7,14 @@ rules:
       - typescript
       - javascript
     severity: ERROR
-    message: Hardcoded API key / secret literal — ship it to the browser and anyone can read it.
+    message: Credential-shaped literal — the matched pattern does not establish that the value is a real, active credential or that this code path exposes it; establish the value's role, validity and reachable surface before treating it as a hardcoded secret.
     metadata:
       peek:
         teardownId: TD-016
         pillar: security
         severity: critical
-        title: Hardcoded API key / secret
-        fixSummary: Move the secret to the server; never ship the key to the browser.
+        title: Credential-shaped literal without established role
+        fixSummary: 'Establish whether the matched value is a real, active credential and whether this code reaches end users. If confirmed: move it server-side, use an appropriate secret-management mechanism, and rotate it.'
       category: security
     patterns:
       - pattern-regex: '(sk_live_[0-9A-Za-z]+|sk_test_[0-9A-Za-z]+|ghp_[0-9A-Za-z]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)'
@@ -23,14 +23,14 @@ rules:
       - typescript
       - javascript
     severity: ERROR
-    message: Sensitive env var with a hardcoded fallback — the fallback ships a dev secret into production.
+    message: A secret-named environment variable has a hardcoded fallback literal — the observation does not establish that the fallback value is a real credential or that it can be served to users; establish the value's role and reachable surface before treating it as an exposed dev secret.
     metadata:
       peek:
         teardownId: TD-016
         pillar: security
         severity: critical
-        title: Hardcoded fallback secret
-        fixSummary: Fail fast at startup when a required secret is missing; never fall back to a literal.
+        title: Fallback literal for a secret-named variable
+        fixSummary: 'Establish whether the fallback value is a real, active credential. If it is: fail fast at startup when the required secret is missing instead of falling back to a literal, and rotate the fallback value.'
       category: security
     patterns:
       - pattern-either:

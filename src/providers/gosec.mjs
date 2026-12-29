@@ -17,9 +17,12 @@
  * in legitimate Go code (sendmail, ffmpeg wrappers, syscall passthroughs) to
  * score — it stays an advisory. G101 ("potential hardcoded credentials") is
  * name-pattern based and flags OAuth client IDs, middleware names, and struct
- * literals — it becomes TD-016 only when a nearby line assigns a quoted
- * literal to a secret-named field (`clientSecret = "…"`), otherwise advisory.
- * gitleaks/trivy remain the real secret hunters (TD-016 corroboration).
+ * literals — I2-02: it becomes TD-016 only when a quoted literal is assigned
+ * to a secret-named field INSIDE the analyzer's own reported line/span
+ * (`clientSecret = "…"`); nearby syntax outside the reported span can no
+ * longer promote an observation, and every other G101 shape stays advisory
+ * with the analyzer's bounded wording. gitleaks/trivy remain the real secret
+ * hunters (TD-016 corroboration).
  *
  * Stage 1D final bounded withdrawal (W01/W02): G402
  * (`TLS InsecureSkipVerify`) observations remain UNRESOLVED — the G402
@@ -177,9 +180,10 @@ const GOSEC_G402_FIX_SUMMARY =
   'Establish whether normal TLS server-certificate verification is disabled in this configuration. If it is: set InsecureSkipVerify to false (or remove the field) so verification stays enabled — if a private certificate authority is legitimately required, add its CA certificate to the client trust store instead of disabling verification. Verify: after the change, the client must reject a server presenting an untrusted certificate (TLS handshake failure).';
 
 /**
- * A quoted literal assigned to a secret-named field on the same line — the
- * only G101 shape treated as a real hardcoded credential (TD-016). OAuth
- * client IDs, middleware-name constants and field assignments from settings
+ * A quoted literal assigned to a secret-named field — the only G101 shape
+ * treated as a real hardcoded credential (TD-016). Attribution is bounded
+ * to the analyzer's reported line/span (I2-02); OAuth client IDs,
+ * middleware-name constants and field assignments from settings
  * (`ClientSecret: o.clientSecret`) stay advisory.
  */
 const HARDCODED_SECRET_LINE_RE =
@@ -322,9 +326,12 @@ function selectRelevantModules(modules, repoRoot, targets) {
  * @property {string} severityText
  * @property {string} details
  * @property {string} file — repo-relative attributed path.
- * @property {string} absFile — the ORIGINAL absolute path (G101 window evidence).
+ * @property {string} absFile — the ORIGINAL absolute path (G101 attribution evidence).
  * @property {string} confidenceText — the analyzer's declared confidence.
- * @property {number | null} line
+ * @property {number | null} line — the admitted coordinate (span start for span-form observations).
+ * @property {number | null} lineEnd — the admitted span END for span-form observations
+ *   (equal to `line` for scalar observations). I2-02: G101 attribution is
+ *   bounded to the analyzer's own reported line/span — never a surrounding window.
  * @property {number | null} column
  */
 
@@ -561,7 +568,8 @@ export function analyzeGosecOutput(stdout, repoRoot, opts = {}) {
 
     // B02: span admission is an attribute of the admitted observation —
     // counted for disclosure, never a malformed entry, never a separate
-    // exclusion population. The persisted line is the span START line.
+    // exclusion population. The persisted line is the span START line; the
+    // span END is retained for I2-02 attribution-bounded G101 classification.
     if (lineAdmission.span) analysis.span += 1;
 
     analysis.retained.push({
@@ -572,6 +580,7 @@ export function analyzeGosecOutput(stdout, repoRoot, opts = {}) {
       absFile: issue.file,
       confidenceText,
       line: lineAdmission.line,
+      lineEnd: lineAdmission.end,
       column: columnNum,
     });
   }
@@ -621,7 +630,7 @@ function coordinateValue(value) {
  * never represented. Malformed, reversed, equal-endpoint, zero, negative,
  * excessive-length and ambiguous representations are rejected (null).
  * @param {unknown} value
- * @returns {{ line: number, span: boolean } | null}
+ * @returns {{ line: number, end: number, span: boolean } | null}
  */
 function admitLineCoordinate(value) {
   if (typeof value === 'string') {
@@ -630,13 +639,13 @@ function admitLineCoordinate(value) {
       const start = Number.parseInt(spanMatch[1], 10);
       const end = Number.parseInt(spanMatch[2], 10);
       if (Number.isSafeInteger(start) && start > 0 && Number.isSafeInteger(end) && end > start) {
-        return { line: start, span: true };
+        return { line: start, end, span: true };
       }
       return null;
     }
   }
   const scalar = coordinateValue(value);
-  return scalar === null ? null : { line: scalar, span: false };
+  return scalar === null ? null : { line: scalar, end: scalar, span: false };
 }
 
 /**
@@ -1107,7 +1116,7 @@ function toFinding(item, repoRoot) {
   const teardownId =
     mappedSeverity === undefined
       ? null
-      : (GOSEC_TD_MAP[ruleId] ?? (ruleId === 'G101' ? g101TeardownFromAbs(item.absFile, item.line ?? 0) : null));
+      : (GOSEC_TD_MAP[ruleId] ?? (ruleId === 'G101' ? g101TeardownFromAbs(item.absFile, item.line ?? 0, item.lineEnd ?? item.line ?? 0) : null));
   const kind = teardownId ? 'teardown' : 'hygiene';
   const rawMessage = g402
     ? 'The analyzer observed an InsecureSkipVerify field on a TLS client configuration. Whether certificate verification is disabled is not established from the observation alone — the assessment records what the application evidence establishes.'
@@ -1207,15 +1216,44 @@ function hasLanguage(config, language) {
 }
 
 /**
- * Decide whether a G101 issue is a real hardcoded secret from the ORIGINAL
- * absolute path (admitted-item path is repo-relative). Window semantics are
- * identical to the legacy `g101Teardown`.
- * @param {string} absFile
- * @param {number} line
- * @returns {string | null}
+ * I2-02 — ATTRIBUTION-BOUNDED G101 classification.
+ *
+ * Decide whether a G101 "potential hardcoded credentials" observation
+ * promotes to TD-016. The promotion predicate may only consult the lines
+ * INSIDE the analyzer's own reported line/span — the actual observation.
+ * A surrounding window is no longer scanned: nearby credential-shaped
+ * syntax (a struct tag `json:"password_hash"`, a sibling field
+ * `SecretRef: "ACME_OIDC_SECRET"`, an unrelated assignment) cannot
+ * independently establish a hardcoded credential (S3A-F01).
+ *
+ * Demonstrated Stage 2E window misclassification this corrects (the
+ * admitted coordinate was the span START and the window extended beyond
+ * the reported span): vergo `password_resets.sql.go:66` (span `66-68`, a
+ * parameterized sqlc raw-string constant promoted via the `json:"password_hash"`
+ * struct tag at line 72 — OUTSIDE the reported span).
+ *
+ * NOT corrected (binding: no mandatory demotion of historical findings;
+ * Stage 1B lexical-value rejection and Stage 3B producer withdrawal
+ * forbid a value-shape classifier): span-attributable and same-line
+ * category constants retain TD-016 with the analyzer's own bounded title
+ * and the conditional investigation-first guidance — unresolved authority,
+ * evaluated in the I2-03 family record. Demonstrated shapes:
+ * `ctxAPIKeyAuth = "api_key_auth"` (vergo auth.go:14),
+ * `kindAnyCredential authKind = "any_credential"` (platformkit httpx/auth.go:42),
+ * `MailSetPassword = "auth.set_password"` (platformkit contracts/auth.go:314),
+ * `SecretRef: "ACME_OIDC_SECRET"` inside reported span `70-73`
+ * (platformkit conformance.go:70 — the reference line lies WITHIN gosec's
+ * own span), generated screen-reference constants
+ * (platformkit references_generated.go:189–191, scalar same-line).
+ *
+ * @param {string} absFile — the ORIGINAL absolute path (attribution evidence).
+ * @param {number} line — admitted line (span start for span-form observations).
+ * @param {number} lineEnd — admitted span end (equal to `line` for scalar observations).
+ * @returns {string | null} TD-016 only when a secret-named quoted-literal
+ *   assignment sits INSIDE the analyzer's reported line/span.
  */
-function g101TeardownFromAbs(absFile, line) {
-  if (!absFile || !Number.isFinite(line) || line <= 0) return null;
+function g101TeardownFromAbs(absFile, line, lineEnd) {
+  if (!absFile || !Number.isFinite(line) || !Number.isFinite(lineEnd) || line <= 0 || lineEnd < line) return null;
   let text = '';
   try {
     text = readFileSync(absFile, 'utf8');
@@ -1223,28 +1261,27 @@ function g101TeardownFromAbs(absFile, line) {
     return null;
   }
   const lines = text.split('\n');
-  const from = Math.max(0, line - 2); // 0-based: line-1 index minus one more.
-  const to = Math.min(lines.length, line + 6);
-  for (let i = from; i < to; i += 1) {
+  const from = line - 1; // 0-based index of the admitted line.
+  const to = Math.min(lines.length - 1, lineEnd - 1);
+  if (from > to || from >= lines.length) return null;
+  for (let i = from; i <= to; i += 1) {
     if (HARDCODED_SECRET_LINE_RE.test(lines[i])) return 'TD-016';
   }
   return null;
 }
 
 /**
- * Decide whether a G101 "potential hardcoded credentials" issue is a real
- * hardcoded secret. gosec points at the composite-literal opening line, so a
- * small window around the reported line is scanned for a quoted literal
- * assigned to a secret-named field. Legacy delegation to the shared window
- * core (behavior-identical; the historical repoRoot parameter is unused).
+ * Legacy G101 classification over a raw gosec issue record: the raw `line`
+ * string is admitted with the SAME span predicate as the production
+ * admission, and attribution is bounded to the reported line/span (I2-02).
  * @param {Record<string, any>} issue
  * @param {string} repoRoot
- * @returns {string | null} TD-016 when the window shows a hardcoded secret.
+ * @returns {string | null}
  */
 function g101Teardown(issue, repoRoot) {
   void repoRoot;
   const absolutePath = String(issue.file ?? '');
-  const line = Number.parseInt(String(issue.line ?? ''), 10);
-  if (!Number.isFinite(line)) return null;
-  return g101TeardownFromAbs(absolutePath, line);
+  const admission = admitLineCoordinate(issue.line);
+  if (admission === null) return null;
+  return g101TeardownFromAbs(absolutePath, admission.line, admission.end);
 }

@@ -107,7 +107,9 @@ test('parseTrivyJson words config/env-file secrets as a committed-config advisor
   const codeSecret = findings.find((f) => f.file === 'backend/src/server.js');
   assert.ok(codeSecret);
   assert.equal(codeSecret.title, 'Generic API Key');
-  assert.equal(codeSecret.fixSummary, 'Remove the hardcoded secret; move it to a secrets manager and rotate it.');
+  // I2-04: an unresolved credential observation must not unconditionally
+  // instruct removal or rotation.
+  assert.equal(codeSecret.fixSummary, 'Establish whether the detected value is a real, active credential and whether it is exposed. If confirmed: remove it from the exposed location, use an appropriate secret-management mechanism, and rotate it.');
 });
 
 test('trivy provider skips with a TYPED non-execution record when the repo has no manifests', async () => {

@@ -135,8 +135,12 @@ test('B1 bandit: findings-bearing exit 1 is a NORMAL outcome — findings retain
   });
   assert.equal(result.status, undefined, 'normal findings-bearing exit is completed-with-findings, never partially-completed (B1-D02)');
   assert.equal(result.findings?.length, 1);
-  assert.equal(result.findings?.[0]?.teardownId, 'TD-016', 'TD mapping preserved');
-  assert.equal(result.findings?.[0]?.advisory, false);
+  // I2-02: B105/B106 password-shaped observations are NOT promoted to
+  // TD-016 (credential-shaped syntax cannot establish a hardcoded
+  // credential — S3A-F01). They remain advisories with the analyzer's
+  // own bounded wording and no unconditional corrective instruction.
+  assert.equal(result.findings?.[0]?.teardownId, null, 'no unsupported TD-016 promotion for B105');
+  assert.equal(result.findings?.[0]?.advisory, true);
   assert.equal(result.counts?.analyzedFiles, null, 'no manufactured counts');
   assert.equal(result.effectiveIdentity?.version, '1.9.4', 'declared identity');
 });
@@ -304,7 +308,10 @@ test('B1 bandit MT54 (R06): an unsupported severity NEVER acquires teardown auth
     responses: [{
       status: 1,
       signal: null,
-      stdout: banditDoc([{ test_id: 'B105', issue_severity: 'CRITICAL', issue_text: 'pwd', filename: '__ROOT__/src/a.py', line_number: 1, issue_confidence: 'HIGH' }]),
+      // B608 is STILL teardown-mapped (TD-033) — the I2-02 change removed
+      // B105/B106 from the map, so the permissive-severity fallback contract
+      // (MT54) is exercised with a still-mapped rule to stay detectable.
+      stdout: banditDoc([{ test_id: 'B608', issue_severity: 'CRITICAL', issue_text: 'SQL injection possible', filename: '__ROOT__/src/a.py', line_number: 1, issue_confidence: 'HIGH' }]),
     }],
   });
   assert.equal(result.findings?.[0]?.teardownId, null, 'no teardown authority from permissive severity fallback');

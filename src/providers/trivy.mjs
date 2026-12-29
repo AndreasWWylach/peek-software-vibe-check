@@ -595,9 +595,12 @@ function toSecretFinding(s) {
     teardownId: null,
     title: title.length > REPRESENTATION_BOUNDS.title ? title.slice(0, REPRESENTATION_BOUNDS.title) : title,
     message: `Trivy detected a ${s.category} secret (rule: ${s.ruleId}).`,
+    // I2-04: the observation does not establish that the value is a real,
+    // active credential — an unresolved observation must never
+    // unconditionally instruct removal or rotation.
     fixSummary: s.configFile
       ? 'Conventional secret placement — ensure the repo stays private (or gitignore this file) and rotate the value if the repo was ever public.'
-      : 'Remove the hardcoded secret; move it to a secrets manager and rotate it.',
+      : 'Establish whether the detected value is a real, active credential and whether it is exposed. If confirmed: remove it from the exposed location, use an appropriate secret-management mechanism, and rotate it.',
     source: { provider: 'trivy', ruleId: s.ruleId },
     dependency: null,
     // gitleaks is the scoring secret engine; trivy confirms (advisory).
@@ -711,7 +714,9 @@ function secretFinding(secret, file) {
     message: `Trivy detected a ${String(secret.Category ?? 'potential')} secret (rule: ${ruleId}).`,
     fixSummary: configFile
       ? 'Conventional secret placement — ensure the repo stays private (or gitignore this file) and rotate the value if the repo was ever public.'
-      : 'Remove the hardcoded secret; move it to a secrets manager and rotate it.',
+      // I2-04: an unresolved credential observation must not
+      // unconditionally instruct removal or rotation.
+      : 'Establish whether the detected value is a real, active credential and whether it is exposed. If confirmed: remove it from the exposed location, use an appropriate secret-management mechanism, and rotate it.',
     source: { provider: 'trivy', ruleId },
     dependency: null,
     // gitleaks is the scoring secret engine; trivy confirms (advisory).
