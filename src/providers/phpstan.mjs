@@ -81,6 +81,19 @@ const VENDORED_EXT_ROOT = fileURLToPath(new URL('../../rules/vendored/phpstan', 
 /** Identifiers that are the high-signal "hallucination" class (undefined X). */
 const PHPSTAN_KEEP_RE = /(method|class|function|property|constant|variable|trait|interface)\.(notFound|undefined)/;
 
+/**
+ * I4-01: the analyzer's own documented memory-limit recommendation
+ * (`--memory-limit=1G` — PHPStan's official docs recommend 1G for real
+ * applications; the ambient PHP memory_limit, 128M in the validation
+ * boundary, is BELOW that contract). The memory flag is a RECORDED
+ * execution parameter — it is NOT the resource-correctness correction
+ * (that is the vendor dependency-directory exclusion in the generated
+ * configuration): bounded boundary probes demonstrated that the memory
+ * flag alone still exhausts parallel workers while the dependency
+ * population is traversed.
+ */
+export const PHPSTAN_MEMORY_LIMIT = '1G';
+
 // ---------------------------------------------------------------------------
 // WP1-B — strict cumulative budget, bounded evidence, identity, retry (B01–B05, D-B01–D-B03, E01–E03)
 // ---------------------------------------------------------------------------
@@ -728,7 +741,18 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
     const excludes = (config.exclude ?? []).map((entry) => String(entry));
     const neon = writeNeon(ctx, includes, appRoot, plan.analysisPaths, excludes);
     /** @type {string[]} */
-    const args = ['analyse', '-c', neon, '--no-progress', '--no-ansi', '--error-format=json'];
+    const args = [
+      'analyse',
+      '-c',
+      neon,
+      '--no-progress',
+      '--no-ansi',
+      '--error-format=json',
+      // I4-01: recorded execution parameter — the analyzer's documented
+      // memory-limit recommendation (see PHPSTAN_MEMORY_LIMIT). The
+      // cumulative 300 s analysis budget is untouched.
+      `--memory-limit=${PHPSTAN_MEMORY_LIMIT}`,
+    ];
     if (autoloadFile) args.push('--autoload-file', autoloadFile);
     try {
       // --- Attempt 1 under the full cumulative budget (B01). ---
@@ -744,6 +768,7 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
         exitStatus: first.status,
         signal: first.signal,
         parsed: parsed1,
+        fatalStderr: first.stderr,
       });
       /** @type {ExecutionAttemptEvidence[]} */
       const attempts = [attemptRecord(1, first, PHPSTAN_TIMEOUT_MS)];
@@ -821,6 +846,7 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
               exitStatus: second.status,
               signal: second.signal,
               parsed: parsed2,
+              fatalStderr: second.stderr,
             });
             history.push(
               `phpstan truncation recovered by the bounded -v retry (${retryPlan.remainingMs} ms remaining budget).`,
@@ -1056,6 +1082,7 @@ export function attemptRecord(attempt, outcome, budgetMs) {
     exitStatus: outcome.status,
     signal: outcome.signal,
     parsed,
+    fatalStderr: outcome.stderr,
   });
   return {
     attempt,
@@ -1109,7 +1136,7 @@ function discloseMalformedSignalObservation(attemptNo, outcome, history) {
 async function runPhpstanAttempt({ args, appRoot, budgetMs, repoRoot, runner, measureElapsed }) {
   const started = performance.now();
   try {
-    const { status, stdout, signal } = await runner('phpstan', args, { cwd: appRoot, timeoutMs: budgetMs });
+    const { status, stdout, stderr, signal } = await runner('phpstan', args, { cwd: appRoot, timeoutMs: budgetMs });
     const elapsedMs = measureElapsed(started);
     return {
       outcome: /** @type {'captured'} */ ('captured'),
@@ -1118,6 +1145,10 @@ async function runPhpstanAttempt({ args, appRoot, budgetMs, repoRoot, runner, me
       signalRecognized: sanitizeSignalObservation(signal).recognized,
       elapsedMs,
       parsed: parsePhpstanRun(stdout, repoRoot),
+      // I4-01: bounded stderr is retained for the failure classification
+      // (resource exhaustion vs unrecognized output). The capture runner
+      // already bounds stderr to its independent byte budget.
+      stderr: String(stderr ?? ''),
     };
   } catch (err) {
     const elapsedMs = measureElapsed(started);
@@ -1127,6 +1158,7 @@ async function runPhpstanAttempt({ args, appRoot, budgetMs, repoRoot, runner, me
       signal: null,
       elapsedMs,
       parsed: null,
+      stderr: '',
       captureIntegrity: classifyCaptureFailure(err),
       error: err instanceof Error ? err.message : String(err),
     };
@@ -1134,14 +1166,32 @@ async function runPhpstanAttempt({ args, appRoot, budgetMs, repoRoot, runner, me
 }
 
 /**
+ * I4-01 bounded fatal-stderr classification: the only diagnostic text ever
+ * examined is the bounded capture of the analyzer's own stderr, and only
+ * when NO parseable output exists. Distinguishes the demonstrated
+ * exit-255 memory exhaustion from other fatal exits — resource exhaustion
+ * must never read as a generic unrecognized-output failure.
+ * @param {string | null | undefined} stderr
+ * @returns {'resource-exhaustion' | 'fatal-error' | 'configuration-error' | null}
+ */
+export function classifyFatalStderr(stderr) {
+  const head = String(stderr ?? '').slice(0, 1000);
+  if (head.trim().length === 0) return null;
+  if (/memory limit|Allowed memory size|memory_limit/i.test(head)) return 'resource-exhaustion';
+  if (/invalid configuration|config file at path|does not exist/i.test(head)) return 'configuration-error';
+  if (/fatal error|parse error|uncaught/i.test(head)) return 'fatal-error';
+  return null;
+}
+
+/**
  * The shared execution-integrity classifier (C02/D01): applied identically to
  * initial execution, retry execution, attempt recording, population selection
  * and replacement authority. Three independent dimensions; a successful
  * capture with analyzer failure is LEGITIMATE.
- * @param {{ captureOutcome: { outcome: 'captured' } | { outcome: 'failed'; captureIntegrity: CaptureIntegrity }; exitStatus: number | null; signal: string | null; parsed: ReturnType<typeof parsePhpstanRun> | null }} input
+ * @param {{ captureOutcome: { outcome: 'captured' } | { outcome: 'failed'; captureIntegrity: CaptureIntegrity }; exitStatus: number | null; signal: string | null; parsed: ReturnType<typeof parsePhpstanRun> | null; fatalStderr?: string | null }} input
  * @returns {{ captureIntegrity: CaptureIntegrity; executionStatus: 'ok' | 'tool-error' | 'analyzer-failure'; completeness: 'complete' | 'partial' | 'truncated' | 'unknown'; reason: string | null }}
  */
-export function classifyAttemptIntegrity({ captureOutcome, exitStatus, signal, parsed }) {
+export function classifyAttemptIntegrity({ captureOutcome, exitStatus, signal, parsed, fatalStderr = null }) {
   if (captureOutcome.outcome === 'failed') {
     return {
       captureIntegrity: captureOutcome.captureIntegrity,
@@ -1165,6 +1215,39 @@ export function classifyAttemptIntegrity({ captureOutcome, exitStatus, signal, p
       completeness: parsed && parsed.completeness === 'complete' ? 'partial' : (parsed?.completeness ?? 'unknown'),
       reason: recognized ? 'signal-terminated execution' : 'unrecognized signal observation — process termination cannot be excluded',
     };
+  }
+
+  // I4-01: when NO parseable output exists, the analyzer's own bounded
+  // stderr distinguishes resource exhaustion / fatal crash / configuration
+  // rejection from a generic unrecognized-output failure. Resource
+  // exhaustion must never read as an unrecognized output family (the
+  // Invoice Ninja exit-255 demonstration).
+  if (parsed === null) {
+    const kind = classifyFatalStderr(fatalStderr);
+    if (kind === 'resource-exhaustion') {
+      return {
+        captureIntegrity,
+        executionStatus: 'analyzer-failure',
+        completeness: 'unknown',
+        reason: 'resource exhaustion (PHP memory limit exceeded) — analyzer execution incomplete',
+      };
+    }
+    if (kind === 'fatal-error') {
+      return {
+        captureIntegrity,
+        executionStatus: 'analyzer-failure',
+        completeness: 'unknown',
+        reason: 'phpstan fatal error (analyzer crash)',
+      };
+    }
+    if (kind === 'configuration-error') {
+      return {
+        captureIntegrity,
+        executionStatus: 'analyzer-failure',
+        completeness: 'unknown',
+        reason: 'phpstan configuration error (generated configuration rejected)',
+      };
+    }
   }
 
   const contract = exitContractConform(parsed, exitStatus);
@@ -1242,6 +1325,7 @@ export function replacementAuthority(first, second) {
     exitStatus: second.status,
     signal: second.signal,
     parsed: parsed2,
+    fatalStderr: second.stderr,
   });
   if (classification.captureIntegrity !== 'ok' || classification.executionStatus !== 'ok') {
     return { ok: false, reason: classification.reason ?? 'retry execution integrity not established' };
@@ -1459,21 +1543,33 @@ export function buildNeonLines({ targets, includes, appRoot, excludes, stack, tm
   const lines = ['parameters:', '    level: 5', '    paths:'];
   for (const target of targets) lines.push(`        - ${target}`);
 
+  // I4-01: dependency directories are excluded from BOTH analysis and
+  // scanning (`analyseAndScan`) — dependency/type resolution stays available
+  // through the Composer autoloader (vendor/autoload.php). Without the
+  // exclusion the analyzer enumerates the entire dependency population
+  // (demonstrated FileFinder memory exhaustion on the Invoice Ninja
+  // specimen). Application analysis scope (`paths`) is unchanged.
+  /** @type {Set<string>} */
+  const exclusionPatterns = new Set([`*/vendor/*`, `${appRoot}/vendor/*`]);
+
   // Configured exclusions must reach the actual PHPStan execution. Config
   // `exclude` entries are repo-relative path prefixes (e.g. `vendor`); emit
   // the classic segment wildcard (matches at any depth, including nested
   // Composer apps) plus the absolute repo-root prefix. PHPStan matches
-  // excludePaths with fnmatch against the analysed file paths.
-  if (excludes.length > 0) {
-    lines.push('    excludePaths:');
-    for (const entry of excludes) {
-      const normalized = entry.replace(/^[/\\]+|[/\\]+$/g, '');
-      if (normalized) {
-        lines.push(`        - */${normalized}/*`);
-        lines.push(`        - ${join(appRoot, normalized)}/*`);
-      }
+  // excludePaths with fnmatch against the analysed file paths. Semantics
+  // preserved: config exclusions apply to analysis AND scanning (the
+  // historical bare-list behaviour).
+  for (const entry of excludes) {
+    const normalized = entry.replace(/^[/\\]+|[/\\]+$/g, '');
+    if (normalized) {
+      exclusionPatterns.add(`*/${normalized}/*`);
+      exclusionPatterns.add(`${join(appRoot, normalized)}/*`);
     }
   }
+  lines.push('    excludePaths:');
+  lines.push('        analyseAndScan:');
+  for (const pattern of exclusionPatterns) lines.push(`        - ${pattern}`);
+
   lines.push(`    tmpDir: ${tmpDir}`);
   lines.push('    reportUnmatchedIgnoredErrors: false');
 
@@ -1544,6 +1640,7 @@ function writeNeon(ctx, includes, appRoot, analysisPaths, excludes) {
  *   reportedDiagnostics: number | null; rawDiagnostics: number | null;
  *   retainedDiagnostics: number | null; excludedDiagnostics: number | null;
  *   malformedDiagnostics: number | null; toolErrors: number | null;
+ *   parseErrors: number;
  *   populationEnumerated: boolean;
  *   completeness: 'complete' | 'partial' | 'truncated' | 'unknown'; completenessReason: string | null }}
  */
@@ -1554,6 +1651,7 @@ export function parsePhpstanRun(stdout, repoRoot) {
    *   reportedDiagnostics: number | null; rawDiagnostics: number | null;
    *   retainedDiagnostics: number | null; excludedDiagnostics: number | null;
    *   malformedDiagnostics: number | null; toolErrors: number | null;
+   *   parseErrors: number;
    *   populationEnumerated: boolean;
    *   completeness: 'complete' | 'partial' | 'truncated' | 'unknown'; completenessReason: string | null }} */
   const base = {
@@ -1571,6 +1669,7 @@ export function parsePhpstanRun(stdout, repoRoot) {
     excludedDiagnostics: null,
     malformedDiagnostics: null,
     toolErrors: null,
+    parseErrors: 0,
     populationEnumerated: false,
     completeness: /** @type {'complete' | 'partial' | 'truncated' | 'unknown'} */ ('unknown'),
     completenessReason: null,
@@ -1616,6 +1715,7 @@ export function parsePhpstanRun(stdout, repoRoot) {
       base.retainedDiagnostics = account.enumerated ? account.retained : null;
       base.excludedDiagnostics = account.enumerated ? account.excluded : null;
       base.malformedDiagnostics = account.enumerated ? account.malformed : null;
+      base.parseErrors = account.enumerated ? account.parseErrors : 0;
       const files = buildClassicMessages(/** @type {Record<string, unknown>} */ (filesValue));
       base.findings = findingsFromFiles(files, repoRoot);
     } else {
@@ -1678,6 +1778,7 @@ export function parsePhpstanRun(stdout, repoRoot) {
       base.retainedDiagnostics = account.enumerated ? account.retained : null;
       base.excludedDiagnostics = account.enumerated ? account.excluded : null;
       base.malformedDiagnostics = account.enumerated ? account.malformed : null;
+      base.parseErrors = account.enumerated ? account.parseErrors : 0;
       const files = build24Messages(/** @type {Record<string, unknown>} */ (detailsValue));
       base.findings = findingsFromFiles(files, repoRoot);
     } else {
@@ -1842,22 +1943,30 @@ function isValidDiagnosticEntry(entry) {
  * excluded and malformed — counted BEFORE normalization (C06/D02). Malformed
  * entries inside an enumerable array do NOT prevent enumeration.
  * @param {unknown[]} messages
- * @returns {{ raw: number; retained: number; excluded: number; malformed: number }}
+ * @returns {{ raw: number; retained: number; excluded: number; malformed: number; parseErrors: number }}
  */
 function accountMessages(messages) {
   let retained = 0;
   let excluded = 0;
   let malformed = 0;
+  let parseErrors = 0;
   for (const entry of messages) {
     if (!isValidDiagnosticEntry(entry)) {
       malformed += 1;
       continue;
     }
-    const identifier = phpstanIdentifier(/** @type {Record<string, any>} */ (entry));
+    const e = /** @type {Record<string, any>} */ (entry);
+    const identifier = phpstanIdentifier(e);
+    // I4-01: PHPStan declares its result incomplete when files cannot be
+    // parsed (stderr: "Result is incomplete because of severe errors").
+    // Parse-error diagnostics carry that declaration INSIDE the JSON
+    // population — counted separately so completeness never claims a clean
+    // scan over unparseable sources.
+    if (identifier === 'phpstan.parse' || /^syntax error\b/i.test(String(e.message ?? ''))) parseErrors += 1;
     if (PHPSTAN_KEEP_RE.test(identifier)) retained += 1;
     else excluded += 1;
   }
-  return { raw: messages.length, retained, excluded, malformed };
+  return { raw: messages.length, retained, excluded, malformed, parseErrors };
 }
 
 /**
@@ -1865,48 +1974,52 @@ function accountMessages(messages) {
  * value is a plain object with an array `messages`. Malformed entries inside
  * a valid messages array are counted, not fatal.
  * @param {Record<string, unknown>} files
- * @returns {{ enumerated: boolean; raw: number; retained: number; excluded: number; malformed: number }}
+ * @returns {{ enumerated: boolean; raw: number; retained: number; excluded: number; malformed: number; parseErrors: number }}
  */
 function accountClassicFiles(files) {
   let raw = 0;
   let retained = 0;
   let excluded = 0;
   let malformed = 0;
+  let parseErrors = 0;
   for (const value of Object.values(files)) {
     if (!isPlainObject(value) || !Array.isArray(/** @type {Record<string, unknown>} */ (value).messages)) {
-      return { enumerated: false, raw: 0, retained: 0, excluded: 0, malformed: 0 };
+      return { enumerated: false, raw: 0, retained: 0, excluded: 0, malformed: 0, parseErrors: 0 };
     }
     const account = accountMessages(/** @type {unknown[]} */ (/** @type {Record<string, unknown>} */ (value).messages));
     raw += account.raw;
     retained += account.retained;
     excluded += account.excluded;
     malformed += account.malformed;
+    parseErrors += account.parseErrors;
   }
-  return { enumerated: true, raw, retained, excluded, malformed };
+  return { enumerated: true, raw, retained, excluded, malformed, parseErrors };
 }
 
 /**
  * 2.4 error_details accounting (D02): enumerable iff every value is an array
  * of diagnostic entries.
  * @param {Record<string, unknown>} details
- * @returns {{ enumerated: boolean; raw: number; retained: number; excluded: number; malformed: number }}
+ * @returns {{ enumerated: boolean; raw: number; retained: number; excluded: number; malformed: number; parseErrors: number }}
  */
 function account24Details(details) {
   let raw = 0;
   let retained = 0;
   let excluded = 0;
   let malformed = 0;
+  let parseErrors = 0;
   for (const value of Object.values(details)) {
     if (!Array.isArray(value)) {
-      return { enumerated: false, raw: 0, retained: 0, excluded: 0, malformed: 0 };
+      return { enumerated: false, raw: 0, retained: 0, excluded: 0, malformed: 0, parseErrors: 0 };
     }
     const account = accountMessages(value);
     raw += account.raw;
     retained += account.retained;
     excluded += account.excluded;
     malformed += account.malformed;
+    parseErrors += account.parseErrors;
   }
-  return { enumerated: true, raw, retained, excluded, malformed };
+  return { enumerated: true, raw, retained, excluded, malformed, parseErrors };
 }
 
 /**
@@ -1948,7 +2061,7 @@ function build24Messages(details) {
  * population, a safe-integer reported anchor, ZERO malformed entries, ZERO
  * tool-level errors and exact reported/raw reconciliation. Accounting
  * equality alone never establishes completeness.
- * @param {{ populationEnumerated: boolean; rawDiagnostics: number | null; reportedDiagnostics: number | null; malformedDiagnostics: number | null; toolErrors: number | null }} facts
+ * @param {{ populationEnumerated: boolean; rawDiagnostics: number | null; reportedDiagnostics: number | null; malformedDiagnostics: number | null; toolErrors: number | null; parseErrors?: number }} facts
  * @returns {{ completeness: 'complete' | 'partial' | 'unknown'; reason: string | null }}
  */
 function resolveCompleteness(facts) {
@@ -1970,6 +2083,14 @@ function resolveCompleteness(facts) {
   }
   if ((facts.malformedDiagnostics ?? 0) > 0) {
     return { completeness: 'partial', reason: 'malformed diagnostic entries present — structure invalid' };
+  }
+  // I4-01: PHPStan's own incompleteness declaration over unparseable
+  // sources — usable evidence retained, completeness withheld.
+  if ((facts.parseErrors ?? 0) > 0) {
+    return {
+      completeness: 'partial',
+      reason: `phpstan declared the result incomplete — ${facts.parseErrors} parse-error diagnostic(s) over unparseable source(s)`,
+    };
   }
   if (facts.reportedDiagnostics !== facts.rawDiagnostics) {
     return {

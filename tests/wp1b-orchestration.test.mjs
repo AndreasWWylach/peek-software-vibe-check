@@ -105,6 +105,9 @@ test('ORCH-01: valid complete zero-diagnostic run', async () => {
   assert.equal(calls.length, 1, 'exactly one analysis-attempt invocation');
   assert.equal(calls[0].command, 'phpstan');
   assert.ok(calls[0].args.includes('analyse'));
+  // I4-01: the analyzer's documented memory-limit recommendation is a
+  // recorded execution parameter (the cumulative 300 s budget is untouched).
+  assert.ok(calls[0].args.includes('--memory-limit=1G'), 'recorded memory-limit parameter present');
   assert.equal(calls[0].timeoutMs, 300_000, 'full cumulative budget for attempt 1');
   assert.equal(calls[0].cwd, root, 'F06: the observed cwd is the resolved application root');
   assert.equal(result.status, undefined, 'clean complete conclusion reaches the registry completed-* default');

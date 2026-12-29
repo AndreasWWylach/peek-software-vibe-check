@@ -10,13 +10,89 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { analysisPathsFor, buildNeonLines, discoverComposerApps, parsePhpstanRun, planPhpstanRun, phpstanProvider, phpstanIdentifier, parsePhpstanJson, resolveExtensions } from '../src/providers/phpstan.mjs';
+import { analysisPathsFor, buildNeonLines, classifyAttemptIntegrity, classifyFatalStderr, discoverComposerApps, parsePhpstanRun, planPhpstanRun, phpstanProvider, phpstanIdentifier, parsePhpstanJson, resolveExtensions } from '../src/providers/phpstan.mjs';
 
 test('phpstanIdentifier passes through the identifier field, else derives it', () => {
   assert.equal(phpstanIdentifier({ identifier: 'method.notFound', message: 'x' }), 'method.notFound');
   assert.equal(phpstanIdentifier({ message: 'Call to an undefined method Foo::bar().' }), 'method.notFound');
   assert.equal(phpstanIdentifier({ message: 'Access to an undefined property Foo::$bar.' }), 'property.notFound');
   assert.equal(phpstanIdentifier({ message: 'Class Bar not found.' }), 'class.notFound');
+});
+
+test('I4-01: fatal stderr is classified into bounded kinds (resource exhaustion never reads as unrecognized output)', () => {
+  assert.equal(classifyFatalStderr(''), null);
+  assert.equal(classifyFatalStderr(null), null);
+  assert.equal(
+    classifyFatalStderr('Fatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate 2101248 bytes) in phar:///opt/analyzers/bin/phpstan/src/File/FileFinder.php on line 69'),
+    'resource-exhaustion',
+  );
+  assert.equal(
+    classifyFatalStderr('PHPStan process crashed because it reached configured PHP memory limit: 128M'),
+    'resource-exhaustion',
+  );
+  assert.equal(classifyFatalStderr('Fatal error: Uncaught Error: Call to undefined function x()'), 'fatal-error');
+  assert.equal(classifyFatalStderr('Invalid configuration: Service X not found.'), 'configuration-error');
+  assert.equal(classifyFatalStderr('some unrelated warning text'), null);
+});
+
+test('I4-01: exit 255 with empty stdout and a memory-limit stderr is typed resource exhaustion, never unrecognized output family', () => {
+  const exhausted = classifyAttemptIntegrity({
+    captureOutcome: { outcome: 'captured' },
+    exitStatus: 255,
+    signal: null,
+    parsed: null,
+    fatalStderr: 'Fatal error: Allowed memory size of 134217728 bytes exhausted in phar:///opt/analyzers/bin/phpstan/src/File/FileFinder.php',
+  });
+  assert.equal(exhausted.executionStatus, 'analyzer-failure');
+  assert.match(exhausted.reason ?? '', /resource exhaustion/);
+  assert.match(exhausted.reason ?? '', /memory limit/);
+
+  const fatal = classifyAttemptIntegrity({
+    captureOutcome: { outcome: 'captured' },
+    exitStatus: 255,
+    signal: null,
+    parsed: null,
+    fatalStderr: 'Fatal error: Uncaught Error in phar:///opt/analyzers/bin/phpstan/src/X.php',
+  });
+  assert.match(fatal.reason ?? '', /phpstan fatal error/);
+
+  const noStderr = classifyAttemptIntegrity({
+    captureOutcome: { outcome: 'captured' },
+    exitStatus: 255,
+    signal: null,
+    parsed: null,
+    fatalStderr: '',
+  });
+  assert.match(noStderr.reason ?? '', /unrecognized output family/, 'no fabricated classification without stderr evidence');
+});
+
+test('I4-01: PHPStan-declared parse errors withhold completeness (result incomplete, never clean)', () => {
+  const out = parsePhpstanRun(
+    JSON.stringify({
+      totals: { errors: 0, file_errors: 2 },
+      files: {
+        '/repo/lang/he/emails/x.php': {
+          errors: 2,
+          messages: [
+            { message: "Syntax error, unexpected '>' on line 21", line: 21, ignorable: false, identifier: 'phpstan.parse' },
+            { message: 'Syntax error, unexpected T_STRING on line 21', line: 21, ignorable: false, identifier: 'phpstan.parse' },
+          ],
+        },
+      },
+      errors: [],
+    }),
+    '/repo',
+  );
+  assert.equal(out.ok, true, 'population is valid — parse errors are not malformed entries');
+  assert.equal(out.findings.length, 0);
+  assert.equal(out.parseErrors, 2, 'parse-error declaration counted');
+  assert.equal(out.completeness, 'partial', 'PHPStan declared the result incomplete — never a clean completion');
+  assert.match(out.completenessReason ?? '', /declared the result incomplete/);
+
+  // Zero parse errors: the established clean completion survives.
+  const clean = parsePhpstanRun(JSON.stringify({ totals: { errors: 0, file_errors: 0 }, files: {}, errors: [] }), '/repo');
+  assert.equal(clean.parseErrors, 0);
+  assert.equal(clean.completeness, 'complete');
 });
 
 test('parsePhpstanJson keeps the hallucination class and drops style/type noise', () => {
@@ -323,26 +399,34 @@ test('planPhpstanRun: mixed apps exclude the uninstalled application from analys
   }
 });
 
-test('buildNeonLines: analysis paths and configured exclusions reach the neon', () => {
+test('buildNeonLines: analysis paths, vendor dependency exclusion and configured exclusions reach the neon', () => {
   const lines = buildNeonLines({
     targets: ['/repo/api/src'],
     includes: [],
     appRoot: '/repo/api',
-    excludes: ['vendor'],
+    excludes: ['vendor', 'fixtures'],
     stack: {},
     tmpDir: '/tmp/cache',
   });
   assert.ok(lines.includes('        - /repo/api/src'), 'analysis path present');
   assert.ok(lines.includes('    excludePaths:'), 'excludePaths emitted');
+  assert.ok(lines.includes('        analyseAndScan:'), 'structured analyseAndScan section');
   assert.ok(lines.includes('        - */vendor/*'), 'segment wildcard covers nested vendor');
   assert.ok(lines.includes('        - /repo/api/vendor/*'), 'absolute app-vendor pattern emitted');
+  assert.ok(lines.includes('        - */fixtures/*'), 'config exclusion reaches PHPStan');
+  assert.equal(lines.filter((l) => l === '        - */vendor/*').length, 1, 'vendor pattern deduplicated against the config exclude');
   assert.ok(lines.includes('    tmpDir: /tmp/cache'), 'tmpDir inside the parameters section');
   assert.ok(!lines.includes('includes:'), 'no includes section when nothing to include');
   assert.ok(!lines.some((l) => l.includes('/repo/client')), 'disjoint target never appears');
   const withIncludes = buildNeonLines({ targets: ['/repo/api/src'], includes: ['/vendored/extension.neon'], appRoot: '/repo/api', excludes: [], stack: {}, tmpDir: '/tmp/cache' });
   assert.ok(withIncludes.indexOf('    tmpDir: /tmp/cache') < withIncludes.indexOf('includes:'), 'tmpDir precedes includes');
   const noExcludes = buildNeonLines({ targets: ['/repo/api'], includes: [], appRoot: '/repo/api', excludes: [], stack: {}, tmpDir: '/tmp/cache' });
-  assert.ok(!noExcludes.includes('    excludePaths:'), 'no excludePaths when nothing configured');
+  // I4-01: the vendor dependency-directory exclusion is UNCONDITIONAL (the
+  // analyzer never traverses the dependency population) — application
+  // analysis scope is unchanged.
+  assert.ok(noExcludes.includes('        - */vendor/*'), 'vendor dependency exclusion always emitted');
+  assert.ok(noExcludes.includes('        - /repo/api/vendor/*'), 'app-root vendor exclusion always emitted');
+  assert.ok(!noExcludes.some((l) => l.includes('fixtures')), 'no config-exclusion patterns when nothing configured');
 });
 
 // --- I-02: output integrity ---

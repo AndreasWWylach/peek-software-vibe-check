@@ -173,6 +173,7 @@ test('collectRepoLockfiles finds root + subdir lockfiles, skipping ignored dirs'
   try {
     writeFileSync(join(root, 'composer.lock'), '{}');
     writeFileSync(join(root, 'package-lock.json'), '{}');
+    writeFileSync(join(root, 'uv.lock'), 'version = 1');
     writeFileSync(join(root, 'README.md'), 'not a lockfile');
     mkdirSync(join(root, 'backend'), { recursive: true });
     writeFileSync(join(root, 'backend', 'package-lock.json'), '{}');
@@ -180,7 +181,7 @@ test('collectRepoLockfiles finds root + subdir lockfiles, skipping ignored dirs'
     writeFileSync(join(root, 'node_modules', 'pkg', 'package-lock.json'), '{}');
 
     const found = collectRepoLockfiles(root).map((file) => file.slice(root.length).replace(/^\//, '')).sort();
-    assert.deepEqual(found, ['backend/package-lock.json', 'composer.lock', 'package-lock.json']);
+    assert.deepEqual(found, ['backend/package-lock.json', 'composer.lock', 'package-lock.json', 'uv.lock']);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

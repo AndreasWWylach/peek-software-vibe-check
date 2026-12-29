@@ -23,7 +23,6 @@ import { isAbsolute, join } from 'node:path';
 import { createOsvProvider, analyzeOsvOutput } from '../src/providers/osv.mjs';
 import { createTrivyProvider, analyzeTrivyOutput } from '../src/providers/trivy.mjs';
 
-void analyzeOsvOutput;
 void analyzeTrivyOutput;
 
 /** @typedef {import('../src/types.mjs').RunContext} RunContext */
@@ -155,6 +154,30 @@ test('MT93 (B3): osv findings-bearing exit 1 with a JSON payload is a NORMAL out
   assert.equal(result.findings?.[0]?.dependency?.package, 'django');
   assert.equal(result.findings?.[0]?.severity, 'high', '8.2 CVSS numeric-string bucketed high (B3-F01)');
   assert.equal(result.effectiveIdentity?.version, '2.7.1');
+});
+
+test('I4-02: a submitted uv.lock result is admitted with its PyPI ecosystem (Zulip demonstration)', async () => {
+  const { result } = await runOsv({
+    probe: { status: 0, stdout: 'osv-scanner version: 2.7.1\n', signal: null },
+    create: ['src/a.py', 'uv.lock'],
+    createContent: { 'uv.lock': 'version = 1\n' },
+    responses: [{ status: 1, signal: null, stdout: osvDoc([{ path: '__ROOT__/uv.lock', packages: [osvPkg()] }]) }],
+  });
+  assert.equal(result.status, undefined, 'normal findings outcome');
+  assert.equal(result.findings?.length, 1);
+  assert.equal(result.findings?.[0]?.dependency?.package, 'django');
+  assert.equal(result.findings?.[0]?.dependency?.ecosystem, 'PyPI', 'uv.lock ecosystem attribution preserved');
+  assert.equal(result.findings?.[0]?.file, 'uv.lock', 'attributed to the submitted uv.lock');
+  // The pre-correction defect shape: the analyzer's uv.lock result is
+  // EXCLUDED when the lockfile is not part of the submitted scan set —
+  // never manufactured into findings (gate unchanged, participation fixed).
+  const outOfScope = analyzeOsvOutput(
+    osvDoc([{ path: '/repo/uv.lock', packages: [osvPkg()] }]),
+    '/repo',
+    ['/repo/src'],
+  );
+  assert.equal(outOfScope.retainedResults, 0, 'unsubmitted uv.lock result is excluded by the attribution gate');
+  assert.equal(outOfScope.outOfScope, 1, 'exclusion disclosed, never fabricated');
 });
 
 test('B3 osv: clean exit 0 with an empty results array is a clean recognized outcome', async () => {

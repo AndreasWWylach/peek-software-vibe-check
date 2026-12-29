@@ -1083,7 +1083,7 @@ test('F04: equivalence battery — completeRetrievalSatisfied(attemptRecord(...)
     const parsed = parsePhpstanRun(c.stdout, '/repo');
     const signal = c.signal ?? null;
     const classification = classifyAttemptIntegrity({ captureOutcome: { outcome: 'captured' }, exitStatus: c.exitStatus, signal, parsed });
-    const outcome = { outcome: /** @type {'captured'} */ ('captured'), status: c.exitStatus, signal, signalRecognized: true, elapsedMs: 0, parsed };
+    const outcome = { outcome: /** @type {'captured'} */ ('captured'), status: c.exitStatus, signal, signalRecognized: true, elapsedMs: 0, parsed, stderr: '' };
     const attempt = attemptRecord(1, outcome, 0);
     const expected = classification.completeness === 'complete' && classification.executionStatus === 'ok';
     assert.equal(completeRetrievalSatisfied(attempt), expected, `equivalence violation for ${c.name}`);
@@ -1460,16 +1460,16 @@ test('P01: attemptRecord marks observed-but-unrepresentable signals, never absen
     JSON.stringify({ totals: { errors: 1, file_errors: 1 }, files: { '/repo/a.php': { errors: 1, messages: [{ message: 'Undefined method x.', line: 1, identifier: 'method.notFound' }] } }, errors: [] }),
     '/repo',
   );
-  const malformed = attemptRecord(1, { outcome: 'captured', status: null, signal: 'SIG-1', signalRecognized: false, elapsedMs: 0, parsed }, 300_000);
+  const malformed = attemptRecord(1, { outcome: 'captured', status: null, signal: 'SIG-1', signalRecognized: false, elapsedMs: 0, parsed, stderr: '' }, 300_000);
   assert.equal(malformed.signal, null, 'the malformed value is bounded away');
   assert.equal(malformed.malformedSignalObserved, true, 'the observation is MARKED, never dropped');
   assert.equal(malformed.executionStatus, 'analyzer-failure', 'no successful execution from a malformed observation');
 
-  const conforming = attemptRecord(1, { outcome: 'captured', status: null, signal: 'SIGKILL', signalRecognized: true, elapsedMs: 0, parsed }, 300_000);
+  const conforming = attemptRecord(1, { outcome: 'captured', status: null, signal: 'SIGKILL', signalRecognized: true, elapsedMs: 0, parsed, stderr: '' }, 300_000);
   assert.equal(conforming.signal, 'SIGKILL', 'conforming labels persist verbatim');
   assert.equal(conforming.malformedSignalObserved, false, 'conforming labels are not marked');
 
-  const absent = attemptRecord(1, { outcome: 'captured', status: 1, signal: null, signalRecognized: true, elapsedMs: 0, parsed }, 300_000);
+  const absent = attemptRecord(1, { outcome: 'captured', status: 1, signal: null, signalRecognized: true, elapsedMs: 0, parsed, stderr: '' }, 300_000);
   assert.equal(absent.signal, null);
   assert.equal(absent.malformedSignalObserved, false, 'a genuinely absent observation is not marked');
 });

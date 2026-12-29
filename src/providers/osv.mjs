@@ -7,8 +7,8 @@
  *
  * Shells out to the `osv-scanner` binary (v2 CLI), which natively walks every
  * lockfile ecosystem (package-lock.json, requirements.txt, composer.lock,
- * go.sum, …). This is the only point in the engine that touches the network
- * (public OSV/ecosystem CVE lookups) — per the trust principles.
+ * uv.lock, go.sum, …). This is the only point in the engine that touches the
+ * network (public OSV/ecosystem CVE lookups) — per the trust principles.
  *
  * osv-scanner v2 exits NON-ZERO when it finds vulnerabilities, so stdout is
  * captured regardless of exit status. Severity is derived from the scanner's
@@ -73,6 +73,12 @@ const ROOT_LOCKFILES = [
   'requirements.txt',
   'Pipfile.lock',
   'poetry.lock',
+  // I4-02: uv.lock is a supported osv-scanner input (since v1.9; boundary
+  // 2.7.1 verified against the Zulip specimen — PyPI ecosystems admitted).
+  // Without this entry the analyzer's uv.lock result was produced but
+  // EXCLUDED by the submission-membership attribution gate ('outside the
+  // submitted scan set').
+  'uv.lock',
   'go.mod',
   'go.sum',
   'Cargo.lock',
