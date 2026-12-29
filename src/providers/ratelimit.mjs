@@ -74,12 +74,14 @@ export const rateLimitProvider = {
     if (files.length === 0) {
       ctx.log('  no readable inputs — nothing to scan');
       if (discoveryIncomplete) {
-        // I3-03 / C7-INV-01: zero eligible inputs NEVER establish positive
-        // non-applicability when discovery itself is incomplete.
+        // I3-F01 (C7-INV-01): zero ENUMERATED inputs mean nothing was
+        // inspected — no observation basis exists, so the established
+        // no-usable-evidence non-success ('failed') applies, never a
+        // partially-completed observation claim.
         return {
           findings: [],
-          status: 'partially-completed',
-          reason: 'discovery incomplete — inputs could not be enumerated; no applicable-inputs conclusion',
+          status: 'failed',
+          reason: 'discovery incomplete — inputs could not be enumerated; no inspection performed (no observation basis)',
           limitations: discoveryLimitations,
         };
       }
@@ -117,6 +119,17 @@ export const rateLimitProvider = {
           limitations: ['Go application context recognized (Go module); rate-limiting inspection is not supported for Go stacks — rate-limiting absence not established'],
         };
       }
+      if (discoveryIncomplete) {
+        // I3-F01 (C7-INV-01): no framework recognized while discovery was
+        // incomplete — the clean non-applicability conclusion is withheld;
+        // no observation basis exists (nothing recognized, nothing scanned).
+        return {
+          findings: [],
+          status: 'failed',
+          reason: 'no server framework recognized; discovery incomplete — rate-limiting non-applicability not established (no observation basis)',
+          limitations: [...frameworkLimitations, ...discoveryLimitations],
+        };
+      }
       ctx.log('  no server framework detected — skipping');
       return {
         findings: [],
@@ -146,30 +159,30 @@ export const rateLimitProvider = {
 
     // S2C-F01-B (M01/M02): zero eligible inputs — framework recognition alone
     // is NOT usable inspection evidence (S2A-Q04). No absence finding over an
-    // uninspected population, never a partial or completed basis.
+    // uninspected population, never a partial or completed basis. I3-F01:
+    // incomplete discovery here yields 'failed' — no observation basis.
     if (evidence.eligible === 0 && evidence.analyzed === 0 && evidence.readFailures === 0) {
-      if (discoveryIncomplete) {
-        // I3-03 / C7-INV-01: incomplete discovery cannot authorize the
-        // clean non-applicability conclusion.
+      if (goContext) {
         return {
           findings: [],
-          status: 'partially-completed',
-          reason: 'discovery incomplete — no eligible-inputs conclusion',
+          status: 'unsupported',
+          reason: 'no eligible inputs and Go-specific rate-limiting inspection is not supported — no usable inspection evidence established',
           limitations: merged,
         };
       }
-      return goContext
-        ? {
-            findings: [],
-            status: 'unsupported',
-            reason: 'no eligible inputs and Go-specific rate-limiting inspection is not supported — no usable inspection evidence established',
-            limitations: merged,
-          }
-        : {
-            findings: [],
-            status: 'not-applicable',
-            reason: 'no eligible inputs for the recognized server framework — rate-limiting inspection not applicable (nothing to inspect)',
-          };
+      if (discoveryIncomplete) {
+        return {
+          findings: [],
+          status: 'failed',
+          reason: 'discovery incomplete — no eligible inputs inspected; no observation basis (framework recognition is not inspection)',
+          limitations: merged,
+        };
+      }
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no eligible inputs for the recognized server framework — rate-limiting inspection not applicable (nothing to inspect)',
+      };
     }
 
     if (evidence.found) {

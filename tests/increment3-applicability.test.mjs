@@ -18,11 +18,21 @@
  *  - helmet is JS-only evidence (the Zulip emoji `:helmet:` false positive);
  *  - Django recognized from pyproject reads as built-in CSRF protection;
  *  - incomplete DISCOVERY can never authorize a clean not-applicable
- *    conclusion (C7-INV-01 / I3-03);
+ *    conclusion (C7-INV-01 / I3-03), and incomplete discovery WITHOUT usable
+ *    inspection evidence is the established no-usable-evidence non-success
+ *    ('failed') — never a partially-completed observation claim (I3-F01);
+ *  - positive evidence never erases discovery limitations (I3-F01);
+ *  - CI propositions are bounded to the inspected configuration: "no
+ *    recognized test invocation", "configured test invocation without a
+ *    recognized coverage reference" — execution, wrapper behavior and
+ *    coverage enforcement stay unestablished (I3-F02);
  *  - a recognized project-local test wrapper establishes a CONFIGURED
  *    invocation only — execution and behavior stay unestablished; an
  *    unrelated script with a test-like name is not recognized;
- *  - a coverage reference is not established enforcement.
+ *  - a coverage reference is not established enforcement;
+ *  - the downstream coverage summary classifies failed execution as a
+ *    material limitation with NO observation basis, and partial completion
+ *    with usable evidence as an observation basis.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -31,9 +41,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detectServerFrameworks } from '../src/stack.mjs';
 import { headersProvider } from '../src/providers/headers.mjs';
+import { corsProvider } from '../src/providers/cors.mjs';
+import { rateLimitProvider } from '../src/providers/ratelimit.mjs';
 import { csrfProvider } from '../src/providers/csrf.mjs';
 import { ciProvider } from '../src/providers/ci.mjs';
 import { testsProvider } from '../src/providers/tests.mjs';
+import { coverageSummary, coverageConditions } from '../src/report.mjs';
 
 /** Build a temp repo from a file map and return its root.
  * @param {Record<string, string>} files
@@ -142,22 +155,194 @@ test('I3-01: Django recognized from pyproject reads as built-in CSRF protection'
   }
 });
 
-test('I3-03: incomplete discovery never authorizes clean non-applicability (C7-INV-01)', async () => {
-  const root = repo({});
+test('I3-F01: incomplete discovery with zero enumerated inputs → failed, no observation basis (C7-INV-01)', async () => {
+  for (const provider of [corsProvider, headersProvider, rateLimitProvider, csrfProvider]) {
+    const root = repo({});
+    const src = join(root, 'src');
+    mkdirSync(src);
+    chmodSync(src, 0o000);
+    try {
+      const result = await runProvider(provider, root);
+      assert.equal(result.status, 'failed', `${provider.id}: zero enumerated inputs never claim a partial observation basis`);
+      assert.match(String(result.reason ?? ''), /discovery incomplete/);
+      assert.equal((result.findings ?? []).length, 0, `${provider.id}: no findings without an observation basis`);
+      assert.ok(
+        (result.limitations ?? []).some((/** @type {any} */ l) => /could not be listed/.test(l)),
+        `${provider.id}: unlistable target disclosed`,
+      );
+      const summary = coverageSummary(/** @type {any} */ ([{ provider: provider.id, status: result.status }]), [], []);
+      assert.ok(
+        summary.materialIncomplete.some((e) => e.provider === provider.id && e.state === 'failed'),
+        `${provider.id}: summary classifies the outcome as failed execution`,
+      );
+      assert.equal(summary.coverageUnestablished, true, `${provider.id}: no observation basis downstream`);
+      assert.equal(summary.unestablishedCause, 'known-failure');
+      chmodSync(src, 0o755);
+      // Complete discovery over the same (now listable) empty tree.
+      const clean = await runProvider(provider, root);
+      assert.equal(clean.status, 'not-applicable', `${provider.id}: complete empty discovery keeps positive non-applicability`);
+    } finally {
+      try { chmodSync(src, 0o755); } catch { /* restored */ }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('I3-F01: recognized framework, zero eligible inputs, incomplete discovery → failed (recognition is not inspection)', async () => {
+  for (const provider of [corsProvider, headersProvider, rateLimitProvider]) {
+    const root = repo({
+      'package.json': JSON.stringify({ dependencies: { express: '^4' } }),
+    });
+    const src = join(root, 'src');
+    mkdirSync(src);
+    chmodSync(src, 0o000);
+    try {
+      const result = await runProvider(provider, root);
+      assert.equal(result.status, 'failed', `${provider.id}: framework recognition alone is not inspection`);
+      assert.match(String(result.reason ?? ''), /discovery incomplete/);
+      assert.equal((result.findings ?? []).length, 0, `${provider.id}: no absence finding over an uninspected population`);
+    } finally {
+      try { chmodSync(src, 0o755); } catch { /* restored */ }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('I3-F01: no recognized framework + incomplete discovery → failed, non-applicability withheld', async () => {
+  for (const provider of [corsProvider, headersProvider, rateLimitProvider]) {
+    const root = repo({ 'README.md': '# x\n' });
+    const src = join(root, 'src');
+    mkdirSync(src);
+    chmodSync(src, 0o000);
+    try {
+      const result = await runProvider(provider, root, { targets: [join(root, 'README.md'), src] });
+      assert.equal(result.status, 'failed', `${provider.id}: clean non-applicability withheld`);
+      assert.match(String(result.reason ?? ''), /non-applicability not established/);
+    } finally {
+      try { chmodSync(src, 0o755); } catch { /* restored */ }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('I3-F01: csrf — no enumerated auth inputs + incomplete discovery → failed', async () => {
+  const root = repo({ 'src/app.js': 'export const x = 1;\n' });
+  const other = join(root, 'other');
+  mkdirSync(other);
+  chmodSync(other, 0o000);
+  try {
+    const result = await runProvider(csrfProvider, root, { targets: [join(root, 'src'), other] });
+    assert.equal(result.status, 'failed');
+    assert.match(String(result.reason ?? ''), /no observation basis/);
+    assert.equal((result.findings ?? []).length, 0);
+  } finally {
+    try { chmodSync(other, 0o755); } catch { /* restored */ }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('I3-F01: csrf — enumerated auth inputs inspected + incomplete discovery → partially-completed with the discovery limitation', async () => {
+  const root = repo({ 'src/requirements.txt': 'requests==2.0\n' });
+  const other = join(root, 'other');
+  mkdirSync(other);
+  chmodSync(other, 0o000);
+  try {
+    const result = await runProvider(csrfProvider, root, { targets: [join(root, 'src'), other] });
+    assert.equal(result.status, 'partially-completed');
+    assert.match(String(result.reason ?? ''), /discovery incomplete/);
+    assert.ok((result.limitations ?? []).some((/** @type {any} */ l) => /could not be listed/.test(l)), 'discovery limitation disclosed');
+  } finally {
+    try { chmodSync(other, 0o755); } catch { /* restored */ }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('I3-F01: positive evidence does not erase discovery limitations — csrf built-in protection', async () => {
+  const root = repo({ 'package.json': JSON.stringify({ dependencies: { csurf: '^1' } }) });
   const src = join(root, 'src');
   mkdirSync(src);
   chmodSync(src, 0o000);
   try {
-    const result = await runProvider(headersProvider, root);
-    assert.equal(result.status, 'partially-completed', 'unlistable target is incomplete discovery');
+    const result = await runProvider(csrfProvider, root);
+    assert.equal(result.status, 'partially-completed');
     assert.match(String(result.reason ?? ''), /discovery incomplete/);
-    chmodSync(src, 0o755);
-    // Complete discovery over the same (now listable) empty tree.
-    const clean = await runProvider(headersProvider, root);
-    assert.equal(clean.status, 'not-applicable', 'complete empty discovery keeps positive non-applicability');
+    assert.ok((result.limitations ?? []).some((/** @type {any} */ l) => /built in \(csurf\)/.test(l)), 'positive evidence retained');
+    assert.ok((result.limitations ?? []).some((/** @type {any} */ l) => /could not be listed/.test(l)), 'discovery limitation retained');
   } finally {
     try { chmodSync(src, 0o755); } catch { /* restored */ }
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('I3-F01: CI discovery with zero enumerated configs → failed, pipeline-absence withheld', async () => {
+  const root = repo({});
+  const wf = join(root, '.github', 'workflows');
+  mkdirSync(wf, { recursive: true });
+  chmodSync(wf, 0o000);
+  try {
+    const result = await runProvider(ciProvider, root);
+    assert.equal(result.status, 'failed');
+    assert.match(String(result.reason ?? ''), /discovery incomplete/);
+    assert.equal((result.findings ?? []).length, 0, 'pipeline-absence proposition withheld');
+    const summary = coverageSummary(/** @type {any} */ ([{ provider: 'ci', status: result.status }]), [], []);
+    assert.ok(summary.materialIncomplete.some((e) => e.provider === 'ci' && e.state === 'failed'));
+  } finally {
+    try { chmodSync(wf, 0o755); } catch { /* restored */ }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('I3-F01: downstream coverage summary interprets the corrected outcomes from real provider runs', async () => {
+  // (a) failed execution (zero enumeration + incomplete discovery) — a
+  // material limitation with NO observation basis.
+  const rootA = repo({});
+  const srcA = join(rootA, 'src');
+  mkdirSync(srcA);
+  chmodSync(srcA, 0o000);
+  try {
+    const failed = await runProvider(corsProvider, rootA);
+    const summaryA = coverageSummary(/** @type {any} */ ([{ provider: 'cors', status: failed.status }]), [], []);
+    assert.equal(summaryA.coverageUnestablished, true, 'failed execution establishes no observation basis');
+    assert.equal(summaryA.unestablishedCause, 'known-failure');
+    assert.ok(coverageConditions(summaryA).includes('cors failed — verify this analysis separately before launch.'));
+  } finally {
+    try { chmodSync(srcA, 0o755); } catch { /* restored */ }
+    rmSync(rootA, { recursive: true, force: true });
+  }
+
+  // (b) complete empty discovery — positive non-applicability, never a failure.
+  const rootB = repo({ 'src/app.js': 'export const x = 1;\n' });
+  try {
+    const clean = await runProvider(corsProvider, rootB);
+    assert.equal(clean.status, 'not-applicable');
+    const summaryB = coverageSummary(/** @type {any} */ ([{ provider: 'cors', status: clean.status }]), [], []);
+    assert.equal(summaryB.notApplicableCount, 1);
+    assert.equal(summaryB.materialIncomplete.length, 0, 'non-applicability is never a material gap');
+    assert.equal(summaryB.coverageUnestablished, true);
+    assert.equal(summaryB.unestablishedCause, 'non-applicable');
+  } finally {
+    rmSync(rootB, { recursive: true, force: true });
+  }
+
+  // (c) positive evidence + incomplete discovery — partial completion with
+  // usable evidence keeps an observation basis and is disclosed.
+  const rootC = repo({
+    'package.json': JSON.stringify({ dependencies: { express: '^4' } }),
+    'src/app.js': "const app = require('express')();\napp.use(require('cors')({ origin: '*' }));\n",
+  });
+  const otherC = join(rootC, 'other');
+  mkdirSync(otherC);
+  chmodSync(otherC, 0o000);
+  try {
+    const partial = await runProvider(corsProvider, rootC, { targets: [join(rootC, 'src'), otherC] });
+    assert.equal(partial.status, 'partially-completed', 'positive evidence + incomplete discovery stays partial');
+    assert.equal((partial.findings ?? []).length, 1, 'wildcard evidence retained');
+    const summaryC = coverageSummary(/** @type {any} */ ([{ provider: 'cors', status: partial.status }]), [], []);
+    assert.equal(summaryC.coverageUnestablished, false, 'partial completion with usable evidence keeps an observation basis');
+    assert.deepEqual(summaryC.materialIncomplete.map((e) => e.state), ['completed partially']);
+  } finally {
+    try { chmodSync(otherC, 0o755); } catch { /* restored */ }
+    rmSync(rootC, { recursive: true, force: true });
   }
 });
 
@@ -225,8 +410,41 @@ test('I3-02: a coverage reference is not established enforcement', async () => {
     const result = await runProvider(ciProvider, root);
     const finding = (result.findings ?? [])[0];
     assert.equal(finding?.source.ruleId, 'no-coverage');
+    assert.equal(finding?.title, 'Configured test invocation without a recognized coverage reference');
     assert.match(String(finding?.message ?? ''), /not established by the inspected configuration/);
     assert.doesNotMatch(String(finding?.message ?? ''), /not tracked or enforced/, 'no enforcement claim');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('I3-F02: the no-tests proposition is bounded — no recognized test invocation in the inspected configuration', async () => {
+  const root = repo({
+    '.github/workflows/ci.yml': 'jobs:\n  build:\n    steps:\n      - run: echo hi\n',
+  });
+  try {
+    const result = await runProvider(ciProvider, root);
+    const finding = (result.findings ?? [])[0];
+    assert.equal(finding?.source.ruleId, 'no-tests');
+    assert.equal(finding?.title, 'No recognized test invocation in inspected CI configuration');
+    assert.match(String(finding?.message ?? ''), /inspected CI configuration/);
+    assert.match(String(finding?.message ?? ''), /remains unestablished/);
+    assert.doesNotMatch(String(finding?.title ?? ''), /runs no tests/, 'execution is never asserted');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('I3-F02: the no-coverage proposition is bounded — execution, wrapper behavior and coverage enforcement stay unestablished', async () => {
+  const root = repo({
+    '.github/workflows/ci.yml': 'jobs:\n  test:\n    steps:\n      - run: pytest\n',
+  });
+  try {
+    const result = await runProvider(ciProvider, root);
+    const finding = (result.findings ?? [])[0];
+    assert.equal(finding?.source.ruleId, 'no-coverage');
+    assert.match(String(finding?.message ?? ''), /remain unestablished/);
+    assert.doesNotMatch(String(finding?.message ?? ''), /Tests run in CI/, 'execution is never asserted');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

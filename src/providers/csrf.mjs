@@ -112,12 +112,14 @@ export const csrfProvider = {
     if (files.length === 0) {
       ctx.log('  no readable inputs — nothing to scan');
       if (discoveryIncomplete) {
-        // I3-03 / C7-INV-01: zero eligible inputs NEVER establish positive
-        // non-applicability when discovery itself is incomplete.
+        // I3-F01 (C7-INV-01): zero ENUMERATED inputs mean nothing was
+        // inspected — no observation basis exists, so the established
+        // no-usable-evidence non-success ('failed') applies, never a
+        // partially-completed observation claim.
         return {
           findings: [],
-          status: 'partially-completed',
-          reason: 'discovery incomplete — inputs could not be enumerated; no applicable-inputs conclusion',
+          status: 'failed',
+          reason: 'discovery incomplete — inputs could not be enumerated; no inspection performed (no observation basis)',
           limitations: discoveryLimitations,
         };
       }
@@ -132,10 +134,23 @@ export const csrfProvider = {
     const auth = detectCookieAuth(ctx.repoRoot, files);
     if (auth.kind === 'none') {
       if (auth.incomplete || discoveryIncomplete) {
-        // I3-03 / C7-INV-01: incomplete DISCOVERY also withholds the clean
-        // non-applicability conclusion — cookie-auth inputs may exist beyond
-        // the enumerated population.
         if (discoveryIncomplete && !auth.incomplete) {
+          if (auth.eligible === 0) {
+            // I3-F01: incomplete discovery over a population with NO
+            // enumerated authentication inputs — nothing usable was
+            // inspected, so the established no-usable-evidence non-success
+            // ('failed') applies, never a partially-completed claim.
+            return {
+              findings: [],
+              status: 'failed',
+              reason: 'discovery incomplete — no cookie-authentication inputs were inspected; absence not established (no observation basis)',
+              limitations: [...auth.limitations, ...discoveryLimitations],
+            };
+          }
+          // I3-03 / C7-INV-01: incomplete DISCOVERY withholds the clean
+          // non-applicability conclusion — cookie-auth inputs may exist
+          // beyond the enumerated population; enumerated authentication
+          // inputs WERE inspected (usable evidence).
           return {
             findings: [],
             status: 'partially-completed',
@@ -150,7 +165,7 @@ export const csrfProvider = {
           findings: [],
           status: 'partially-completed',
           reason: 'cookie-based-authentication absence not established — auth evidence inspection incomplete',
-          limitations: auth.limitations,
+          limitations: [...auth.limitations, ...discoveryLimitations],
         };
       }
       // Stage 2C (C02/S2A-Q04): a Go application context is recognized (Go
@@ -182,17 +197,24 @@ export const csrfProvider = {
     const goLimitation = 'Go application context recognized (Go module); Go-side cookie-based-authentication applicability is not established and CSRF inspection is not supported for Go stacks — supported authentication evidence does not cover the Go portion';
     if (auth.kind === 'builtin-protected') {
       ctx.log(`  CSRF built in (${auth.label}) — nothing to flag`);
-      // C6A-R02: built-in protection never erases previously observed auth
-      // inspection failures — they remain disclosed and keep the status
-      // partial. (No evidence-scan phase runs here, so no counts are measured.)
-      if (auth.incomplete || goContext) {
+      // I3-F01: positive evidence never erases discovery limitations — an
+      // unlistable portion keeps the outcome partial and is disclosed.
+      const builtinLimitations = [
+        `CSRF protection built in (${auth.label}) — nothing to flag`,
+        ...auth.limitations,
+        ...discoveryLimitations,
+        ...(goContext ? [goLimitation] : []),
+      ];
+      if (auth.incomplete || goContext || discoveryIncomplete) {
         return {
           findings: [],
           status: 'partially-completed',
           reason: auth.incomplete
             ? 'built-in CSRF protection retained; authentication evidence inspection incomplete (disclosed)'
-            : 'built-in CSRF protection retained; Go inspection unsupported (disclosed)',
-          limitations: [`CSRF protection built in (${auth.label}) — nothing to flag`, ...auth.limitations, ...(goContext ? [goLimitation] : [])],
+            : discoveryIncomplete
+              ? 'built-in CSRF protection retained; discovery incomplete (disclosed)'
+              : 'built-in CSRF protection retained; Go inspection unsupported (disclosed)',
+          limitations: builtinLimitations,
         };
       }
       return { findings: [], limitations: [`CSRF protection built in (${auth.label}) — nothing to flag`] };
@@ -216,18 +238,29 @@ export const csrfProvider = {
     // absence finding over an uninspected population, never a partial or
     // completed basis.
     if (evidence.eligible === 0 && evidence.analyzed === 0 && evidence.readFailures === 0 && evidence.boundExceeded === 0) {
-      return goContext
-        ? {
-            findings: [],
-            status: 'unsupported',
-            reason: 'no eligible evidence inputs and Go-side CSRF inspection is not supported — no usable inspection evidence established',
-            limitations: merged,
-          }
-        : {
-            findings: [],
-            status: 'not-applicable',
-            reason: 'no eligible evidence inputs for the recognized authentication context — CSRF inspection not applicable (nothing to inspect)',
-          };
+      if (goContext) {
+        return {
+          findings: [],
+          status: 'unsupported',
+          reason: 'no eligible evidence inputs and Go-side CSRF inspection is not supported — no usable inspection evidence established',
+          limitations: merged,
+        };
+      }
+      if (discoveryIncomplete) {
+        // I3-F01: incomplete discovery with nothing inspected — the
+        // established no-usable-evidence non-success applies.
+        return {
+          findings: [],
+          status: 'failed',
+          reason: 'discovery incomplete — no eligible evidence inputs inspected; no observation basis (authentication recognition is not protection evidence)',
+          limitations: merged,
+        };
+      }
+      return {
+        findings: [],
+        status: 'not-applicable',
+        reason: 'no eligible evidence inputs for the recognized authentication context — CSRF inspection not applicable (nothing to inspect)',
+      };
     }
 
     if (evidence.found) {
@@ -298,7 +331,7 @@ export const csrfProvider = {
  * make the ABSENCE conclusion incomplete — never established.
  * @param {string} repoRoot
  * @param {string[]} files — repo-relative paths.
- * @returns {{ kind: 'none' | 'cookie-auth' | 'builtin-protected'; label: string; incomplete: boolean; limitations: string[] }}
+ * @returns {{ kind: 'none' | 'cookie-auth' | 'builtin-protected'; label: string; incomplete: boolean; limitations: string[]; eligible: number }}
  */
 export function detectCookieAuth(repoRoot, files) {
   /** @type {Set<string>} */
@@ -308,11 +341,23 @@ export function detectCookieAuth(repoRoot, files) {
   /** @type {boolean} */
   let phpSession = false;
   let incomplete = false;
+  // I3-F01: count ENUMERATED authentication inputs — an incomplete discovery
+  // over a population with no authentication inputs establishes no
+  // observation basis (eligible = 0).
+  let eligible = 0;
   /** @type {string[]} */
   const limitations = [];
 
   for (const file of files) {
     const base = file.split(/[\\/]/).pop() ?? '';
+    const isAuthInput =
+      base === 'package.json' ||
+      base === 'requirements.txt' ||
+      base === 'pyproject.toml' ||
+      base === 'composer.json' ||
+      base === 'composer.lock' ||
+      base.endsWith('.php');
+    if (isAuthInput) eligible += 1;
     if (base === 'package.json') {
       const { deps, ok } = readJsonDeps(join(repoRoot, file));
       if (!ok) {
@@ -395,15 +440,15 @@ export function detectCookieAuth(repoRoot, files) {
   }
 
   if (builtin.size > 0) {
-    return { kind: 'builtin-protected', label: [...builtin].join(', '), incomplete, limitations };
+    return { kind: 'builtin-protected', label: [...builtin].join(', '), incomplete, limitations, eligible };
   }
   if (phpSession) {
-    return { kind: 'cookie-auth', label: 'PHP session_start', incomplete, limitations };
+    return { kind: 'cookie-auth', label: 'PHP session_start', incomplete, limitations, eligible };
   }
   if (cookieAuth.size > 0) {
-    return { kind: 'cookie-auth', label: [...cookieAuth].join(', '), incomplete, limitations };
+    return { kind: 'cookie-auth', label: [...cookieAuth].join(', '), incomplete, limitations, eligible };
   }
-  return { kind: 'none', label: '', incomplete, limitations };
+  return { kind: 'none', label: '', incomplete, limitations, eligible };
 }
 
 /**

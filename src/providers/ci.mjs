@@ -9,8 +9,10 @@
  * the CI config files themselves, never executing anything):
  *
  *   1. **No CI pipeline** — no CI config file is committed.
- *   2. **CI runs no tests** — a pipeline exists but no test command appears.
- *   3. **No coverage gate** — tests run, but no coverage tool is referenced.
+ *   2. **No recognized test invocation** — a pipeline exists but no recognized
+ *      test command appears in the inspected configuration.
+ *   3. **No coverage reference** — a test invocation is configured, but no
+ *      coverage tool is referenced.
  *
  * These are process signals (not code defects), so they are **advisories**
  * (reported, not scored) — same rationale as committed config secrets.
@@ -55,13 +57,15 @@ export const ciProvider = {
     if (ciFiles.length === 0) {
       ctx.log('  no CI pipeline detected');
       if (discoveryFailures.length > 0) {
-        // I3-03 / C7-INV-01: the fixed-location discovery could not be fully
-        // listed — "no CI pipeline" must not be asserted from incomplete
-        // discovery.
+        // I3-F01 (C7-INV-01): no CI configuration was enumerated and
+        // discovery could not be completed — nothing was inspected, so the
+        // established no-usable-evidence non-success ('failed') applies;
+        // the pipeline-absence conclusion is withheld without claiming an
+        // observation basis.
         return {
           findings: [],
-          status: 'partially-completed',
-          reason: 'CI discovery incomplete — pipeline absence not established',
+          status: 'failed',
+          reason: 'CI discovery incomplete — pipeline absence not established; no CI configuration enumerated (no observation basis)',
           limitations: discoveryFailures.map((f) => `${f} could not be listed — its pipeline files were not inspected`),
           counts: { eligibleFiles: 0, analyzedFiles: 0, skippedFiles: 0 },
         };
@@ -136,36 +140,37 @@ export const ciProvider = {
           counts,
         };
       }
-      // Readable configs establish tests + coverage; unreadable ones disclosed.
-      // C6A-R02: positive evidence never erases the incomplete status arising
-      // from unreadable configurations — partial with usable evidence.
-      ctx.log(`  tests + coverage detected in readable config — ${detail}`);
+      // Readable configs carry a recognized test invocation + coverage
+      // reference; unreadable ones are disclosed. C6A-R02: positive evidence
+      // never erases the incomplete status arising from unreadable
+      // configurations — partial with usable evidence.
+      ctx.log(`  recognized test invocation + coverage reference in readable config — ${detail}`);
       return {
         findings: [],
         status: 'partially-completed',
-        reason: 'tests and coverage established in readable configuration; inspection incomplete — unreadable configuration disclosed',
+        reason: 'recognized test invocation and coverage reference in readable configuration; inspection incomplete — unreadable configuration disclosed',
         limitations: [...limitations, ...wrapperLimitation],
         counts,
       };
     }
 
     if (!testCmdFound && !wrapper) {
-      ctx.log('  pipeline runs no test command');
+      ctx.log('  no recognized test invocation in the inspected configuration');
       return { findings: [noTestsFinding(ciFiles[0])], counts };
     }
     if (wrapper && !testCmdFound) {
       ctx.log(`  project-local test wrapper recognized (${wrapper.wrapper}) — configured invocation; execution and behavior unestablished`);
       if (!COVERAGE_RE.test(all)) {
-        ctx.log('  tests configured via project-local wrapper without a coverage reference');
+        ctx.log('  test invocation configured via project-local wrapper without a recognized coverage reference');
         return { findings: [noCoverageFinding(ciFiles[0])], limitations: wrapperLimitation, counts };
       }
       return { findings: [], limitations: wrapperLimitation, counts };
     }
     if (!COVERAGE_RE.test(all)) {
-      ctx.log('  tests run without a coverage reference');
+      ctx.log('  no recognized coverage reference for the configured test invocation');
       return { findings: [noCoverageFinding(ciFiles[0])], counts };
     }
-    ctx.log('  tests + coverage detected — nothing to flag');
+    ctx.log('  recognized test invocation + coverage reference — nothing to flag');
     return { findings: [], counts };
   },
 };
@@ -233,7 +238,7 @@ function noCiFinding(ctx) {
 }
 
 /**
- * The "CI runs no tests" advisory.
+ * The "no recognized test invocation" advisory.
  * @param {string} ciFile — repo-relative path of the first CI config.
  * @returns {Finding}
  */
@@ -247,8 +252,11 @@ function noTestsFinding(ciFile) {
     severity: 'medium',
     pillar: 'qa',
     teardownId: null,
-    title: 'CI pipeline runs no tests',
-    message: 'A CI pipeline exists, but no test command (npm test, pytest, go test, manage.py test, …) and no recognized project-local test wrapper was found in its config.',
+    // I3-F02: the proposition is bounded to the inspected configuration —
+    // the pipeline may run tests the recognizer does not see, so execution
+    // is never asserted.
+    title: 'No recognized test invocation in inspected CI configuration',
+    message: 'A CI pipeline exists, but no recognized test command (npm test, pytest, go test, manage.py test, …) and no recognized project-local test wrapper was found in the inspected CI configuration. Whether the pipeline executes tests remains unestablished.',
     fixSummary: 'Add a test step to the pipeline so regressions are caught on every change.',
     source: { provider: 'ci', ruleId: 'no-tests' },
     dependency: null,
@@ -257,7 +265,7 @@ function noTestsFinding(ciFile) {
 }
 
 /**
- * The "no coverage gate" advisory.
+ * The "no recognized coverage reference" advisory.
  * @param {string} ciFile
  * @returns {Finding}
  */
@@ -271,11 +279,12 @@ function noCoverageFinding(ciFile) {
     severity: 'low',
     pillar: 'qa',
     teardownId: null,
-    title: 'CI runs tests without a coverage reference',
-    // I3-02: the observation establishes only that no recognized coverage
-    // tool/flag is REFERENCED — it does not establish that coverage is not
-    // enforced elsewhere.
-    message: 'Tests run in CI, but no coverage tool (jest --coverage, pytest-cov, codecov, …) is referenced — coverage instrumentation is not established by the inspected configuration.',
+    // I3-F02: the observation establishes only that no recognized coverage
+    // tool/flag is REFERENCED for the CONFIGURED invocation — it does not
+    // establish that tests execute, nor that coverage is not enforced
+    // elsewhere.
+    title: 'Configured test invocation without a recognized coverage reference',
+    message: 'A test invocation is configured in the CI pipeline, but no coverage tool (jest --coverage, pytest-cov, codecov, …) is referenced in the inspected configuration — coverage instrumentation is not established by the inspected configuration. Test execution, wrapper behavior, and coverage enforcement remain unestablished.',
     fixSummary: 'Add coverage instrumentation and fail the pipeline when coverage drops below a threshold.',
     source: { provider: 'ci', ruleId: 'no-coverage' },
     dependency: null,
