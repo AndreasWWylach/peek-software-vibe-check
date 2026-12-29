@@ -2,7 +2,7 @@
 # peek.software (https://peek.software) that audits AI-generated SaaS apps.
 # SPDX-License-Identifier: Apache-2.0
 
-# TD-050 — Unverified payment webhook (PHP).
+# TD-050 — Webhook handler without visible signature verification (PHP).
 #
 # A webhook-named handler (Symfony controller / Laravel closure) that reads the
 # request body and acts on it without verifying the provider signature. The
@@ -13,14 +13,14 @@ rules:
     languages:
       - php
     severity: ERROR
-    message: Webhook handler acts on the request body without verifying the provider signature — anyone can forge a webhook and flip billing state.
+    message: Webhook handler acts on the request body — provider-signature verification is not visible in this handler; establish where authenticity is verified before treating the events as trustworthy.
     metadata:
       peek:
         teardownId: TD-050
         pillar: security
         severity: critical
-        title: Unverified payment webhook
-        fixSummary: Verify the signature before acting (Stripe uses Webhook::constructEvent on the raw body; PayPal uses verifyWebhookSignature).
+        title: Webhook handler without visible signature verification
+        fixSummary: 'Establish the webhook verification path before the handler mutates state (Stripe: Webhook::constructEvent on the raw body; PayPal: verifyWebhookSignature).'
       category: security
     patterns:
       - pattern-either:

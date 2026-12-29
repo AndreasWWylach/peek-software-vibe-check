@@ -6,14 +6,14 @@ rules:
     languages:
       - go
     severity: ERROR
-    message: LLM call without a max_tokens cap — output is unbounded and spend is unconstrained.
+    message: LLM call without an explicit output-token cap — the matched invocation does not establish unlimited output or unconstrained spend; verify provider-side limits, inherited configuration and application quotas.
     metadata:
       peek:
         teardownId: TD-002
         pillar: runtime
         severity: critical
-        title: LLM call without a token cap
-        fixSummary: Require auth, rate-limit per user, cap max_tokens, truncate input, use the cheapest model that fits the job, and set a provider-level spend alert.
+        title: LLM call without an explicit output-token cap
+        fixSummary: 'Establish applicable provider-side limits, inherited configuration and application quotas; where the application itself must bound output or spend, cap max_tokens, require auth and rate-limit per user.'
       category: runtime
     patterns:
       - pattern: |
@@ -27,14 +27,14 @@ rules:
     languages:
       - go
     severity: ERROR
-    message: LLM call without a max_tokens cap — output is unbounded and spend is unconstrained.
+    message: LLM call without an explicit output-token cap — the matched invocation does not establish unlimited output or unconstrained spend; verify provider-side limits, inherited configuration and application quotas.
     metadata:
       peek:
         teardownId: TD-002
         pillar: runtime
         severity: critical
-        title: LLM call without a token cap
-        fixSummary: Require auth, rate-limit per user, cap max_tokens, truncate input, use the cheapest model that fits the job, and set a provider-level spend alert.
+        title: LLM call without an explicit output-token cap
+        fixSummary: 'Establish applicable provider-side limits, inherited configuration and application quotas; where the application itself must bound output or spend, cap max_tokens, require auth and rate-limit per user.'
       category: runtime
     patterns:
       - pattern: |

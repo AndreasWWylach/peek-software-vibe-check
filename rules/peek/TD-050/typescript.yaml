@@ -7,14 +7,14 @@ rules:
       - typescript
       - javascript
     severity: ERROR
-    message: Webhook handler acts on the request body without verifying the provider signature — anyone can forge a webhook and flip billing state.
+    message: Webhook handler acts on the request body — provider-signature verification is not visible in this handler; establish where authenticity is verified before treating the events as trustworthy.
     metadata:
       peek:
         teardownId: TD-050
         pillar: security
         severity: critical
-        title: Unverified payment webhook
-        fixSummary: 'Verify the signature before acting (Stripe uses webhooks.constructEvent on the raw body; PayPal uses POST /v1/notifications/verify-webhook-signature).'
+        title: Webhook handler without visible signature verification
+        fixSummary: 'Establish the webhook verification path before the handler mutates state (Stripe: webhooks.constructEvent on the raw body; PayPal: verify-webhook-signature with verification_status === SUCCESS).'
       category: security
     patterns:
       - pattern-either:
@@ -63,14 +63,14 @@ rules:
       - typescript
       - javascript
     severity: ERROR
-    message: Webhook handler acts on the request body without verifying the provider signature — anyone can forge a webhook and flip billing state.
+    message: Webhook handler acts on the request body — provider-signature verification is not visible in this handler; establish where authenticity is verified before treating the events as trustworthy.
     metadata:
       peek:
         teardownId: TD-050
         pillar: security
         severity: critical
-        title: Unverified payment webhook
-        fixSummary: 'Verify the signature before acting (Stripe uses webhooks.constructEvent on the raw body; PayPal uses POST /v1/notifications/verify-webhook-signature).'
+        title: Webhook handler without visible signature verification
+        fixSummary: 'Establish the webhook verification path before the handler mutates state (Stripe: webhooks.constructEvent on the raw body; PayPal: verify-webhook-signature with verification_status === SUCCESS).'
       category: security
     patterns:
       - pattern-either:

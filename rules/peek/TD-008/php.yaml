@@ -1,19 +1,24 @@
 # This file is part of vibe-check — the open-source, local deep-scan engine from peek.software (https://peek.software) that audits AI-generated SaaS apps.
 # SPDX-License-Identifier: Apache-2.0
 
+# TD-008 — Single-id lookup without established authorization (PHP).
+# Increment 1 correction: the message asserts only what the matched expression
+# supports — a single-id Eloquent lookup whose authorization boundary is not
+# established by the expression itself. Authorization checks adjacent to the
+# lookup are intentionally NOT modeled as evidence either way (binding F02).
 rules:
   - id: peek-td-008-idor-unscoped-lookup-php
     languages:
       - php
     severity: ERROR
-    message: Eloquent lookup by raw id — no tenant/user scope (IDOR).
+    message: Single-id database lookup — the matched expression does not establish the calling authorization boundary or tenant scope; establish identifier provenance and caller authorization before treating the lookup as safe.
     metadata:
       peek:
         teardownId: TD-008
         pillar: security
         severity: critical
-        title: Lookup by raw id without tenant scope
-        fixSummary: Scope every query to the authenticated tenant.
+        title: Single-id lookup without established authorization
+        fixSummary: 'Establish the identifier''s provenance and the caller''s authorization boundary; where the object is tenant-owned, scope the query to the authenticated tenant and return 404 for cross-tenant lookups.'
       category: security
     patterns:
       - pattern-either:

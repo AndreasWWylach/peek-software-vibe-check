@@ -1,7 +1,7 @@
 # This file is part of vibe-check — the open-source, local deep-scan engine from peek.software (https://peek.software) that audits AI-generated SaaS apps.
 # SPDX-License-Identifier: Apache-2.0
 
-# TD-050 — Unverified payment webhook (Python: Flask + Django).
+# TD-050 — Webhook handler without visible signature verification (Python: Flask + Django).
 #
 # Same shape as the TypeScript rule: a webhook handler that reads the event
 # from the request and acts on it without verifying the provider signature
@@ -13,14 +13,14 @@ rules:
     languages:
       - python
     severity: ERROR
-    message: Webhook handler acts on the request body without verifying the provider signature — anyone can forge a webhook and flip billing state.
+    message: Webhook handler acts on the request body — provider-signature verification is not visible in this handler; establish where authenticity is verified before treating the events as trustworthy.
     metadata:
       peek:
         teardownId: TD-050
         pillar: security
         severity: critical
-        title: Unverified payment webhook
-        fixSummary: 'Verify the signature before acting (Stripe uses webhooks.construct_event on the raw body; PayPal uses POST /v1/notifications/verify-webhook-signature).'
+        title: Webhook handler without visible signature verification
+        fixSummary: 'Establish the webhook verification path before the handler mutates state (Stripe: webhooks.construct_event on the raw body; PayPal: verify-webhook-signature with verification_status === SUCCESS).'
       category: security
     patterns:
       - pattern-either:
@@ -68,14 +68,14 @@ rules:
     languages:
       - python
     severity: ERROR
-    message: Webhook handler acts on the request body without verifying the provider signature — anyone can forge a webhook and flip billing state.
+    message: Webhook handler acts on the request body — provider-signature verification is not visible in this handler; establish where authenticity is verified before treating the events as trustworthy.
     metadata:
       peek:
         teardownId: TD-050
         pillar: security
         severity: critical
-        title: Unverified payment webhook
-        fixSummary: 'Verify the signature before acting (Stripe uses webhooks.construct_event on the raw body; PayPal uses POST /v1/notifications/verify-webhook-signature).'
+        title: Webhook handler without visible signature verification
+        fixSummary: 'Establish the webhook verification path before the handler mutates state (Stripe: webhooks.construct_event on the raw body; PayPal: verify-webhook-signature with verification_status === SUCCESS).'
       category: security
     patterns:
       - pattern: |

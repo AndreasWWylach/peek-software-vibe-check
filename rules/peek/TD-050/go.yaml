@@ -12,14 +12,14 @@ rules:
     languages:
       - go
     severity: ERROR
-    message: Webhook handler decodes the raw request body directly — no provider-signature verification, so anyone can forge a webhook and flip billing state.
+    message: Webhook handler decodes the request body — provider-signature verification is not visible in this handler; establish where authenticity is verified before treating the events as trustworthy.
     metadata:
       peek:
         teardownId: TD-050
         pillar: security
         severity: critical
-        title: Unverified payment webhook
-        fixSummary: 'Verify the signature before acting (Stripe uses webhook.ConstructEvent on the raw body; PayPal uses POST /v1/notifications/verify-webhook-signature).'
+        title: Webhook handler without visible signature verification
+        fixSummary: 'Establish the webhook verification path before the handler mutates state (Stripe: ConstructEvent on the raw body; PayPal: verify-webhook-signature).'
       category: security
     patterns:
       - pattern-either:

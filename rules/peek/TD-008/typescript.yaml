@@ -7,19 +7,21 @@ rules:
       - typescript
       - javascript
     severity: ERROR
-    message: Prisma data query lacks explicit tenant scope (organizationId / tenantId / userId).
+    message: Single-id database lookup — the matched expression does not establish the calling authorization boundary or tenant scope; establish identifier provenance and caller authorization before treating the lookup as safe.
     metadata:
       peek:
         teardownId: TD-008
         pillar: security
         severity: critical
-        title: Query without tenant scope
-        fixSummary: Scope every query to the authenticated tenant via a compound key or a tenant filter.
+        title: Single-id lookup without established authorization
+        fixSummary: 'Establish the identifier''s provenance and the caller''s authorization boundary; where the object is tenant-owned, scope the query to the authenticated tenant and return 404 for cross-tenant lookups.'
       category: security
     patterns:
       # Any Prisma data-access query (facet-gated to multitenant apps) must carry
       # tenant scope. The pattern-not list enumerates the scoped forms — a
       # compound key (id_organizationId) or an explicit tenant column filter.
+      # A missing tenant filter establishes that no tenant column is visible in
+      # the matched where clause — NOT that authorization is absent elsewhere.
       - pattern-either:
           - pattern: '$PRISMA.$MODEL.findUnique({..., where: $WHERE, ...})'
           - pattern: '$PRISMA.$MODEL.findFirst({..., where: $WHERE, ...})'

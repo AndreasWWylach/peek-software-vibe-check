@@ -1,11 +1,12 @@
-from flask import request
+from django.http import HttpRequest
 
-from models import Project, db
+from models import Project
 
 
-def update_settings(project_id):
-    # ❌ FLAW: fetched by raw id only — no scoping to the authenticated tenant
-    project = db.session.get(Project, project_id)
-    project.name = request.json.get("name")
-    db.session.commit()
+def update_project_settings(request: HttpRequest):
+    # ❌ BOUNDED OBSERVATION: single-id lookup; the matched expression does not
+    # establish the calling authorization boundary — investigate provenance.
+    project = Project.objects.get(id=request.POST["project_id"])
+    project.name = request.POST["name"]
+    project.save()
     return project

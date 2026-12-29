@@ -76,7 +76,8 @@ for (const entry of readdirSync(FIXTURES_ROOT)) {
   for (const fixture of fixtures) {
     const mustFire = fixture.includes('.vulnerable.');
     const isHardened = fixture.includes('.hardened.');
-    if (!mustFire && !isHardened) continue;
+    const isControlSilent = fixture.includes('.control-silent.');
+    if (!mustFire && !isHardened && !isControlSilent) continue;
 
     const expectation = mustFire ? 'fires' : 'is silent';
     test(`golden: ${tdId} ${expectation} on ${fixture}`, { skip: skipReason }, async () => {

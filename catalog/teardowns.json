@@ -7,7 +7,7 @@
       "pillar": "runtime",
       "severity": "critical",
       "points": null,
-      "fixSummary": "Require auth, rate-limit per user, cap max_tokens, truncate input, use the cheapest model that fits the job, and set a provider-level spend alert.",
+      "fixSummary": "Establish applicable provider-side limits, inherited configuration and application quotas; where the application itself must bound output or spend, cap max_tokens, require auth and rate-limit per user.",
       "mappedQuestion": "Q2.2",
       "languages": [
         "typescript",
@@ -20,7 +20,7 @@
       "pillar": "security",
       "severity": "critical",
       "points": null,
-      "fixSummary": "Scope every query to the authenticated tenant via a compound (id + organizationId) key — and return 404 for cross-tenant lookups so the resource's existence isn't leaked.",
+      "fixSummary": "Establish the identifier's provenance and the caller's authorization boundary; where the object is tenant-owned, scope the query to the authenticated tenant and return 404 for cross-tenant lookups.",
       "mappedQuestion": "Q1.3",
       "languages": [
         "typescript",
@@ -136,7 +136,7 @@
       "pillar": "security",
       "severity": "critical",
       "points": null,
-      "fixSummary": "Verify the webhook signature before acting on it — Stripe: webhooks.constructEvent on the raw body; PayPal: POST /v1/notifications/verify-webhook-signature and require verification_status === SUCCESS.",
+      "fixSummary": "Establish the webhook verification path before the handler mutates state — Stripe: constructEvent on the raw body; PayPal: verify-webhook-signature and require verification_status === SUCCESS.",
       "mappedQuestion": null,
       "languages": [
         "typescript",
