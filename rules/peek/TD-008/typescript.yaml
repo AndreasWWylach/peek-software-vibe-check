@@ -7,14 +7,14 @@ rules:
       - typescript
       - javascript
     severity: ERROR
-    message: Single-id database lookup — the matched expression does not establish the calling authorization boundary or tenant scope; establish identifier provenance and caller authorization before treating the lookup as safe.
+    message: Database lookup — the matched expression alone does not establish the calling authorization boundary or applicable tenant scope; establish query-input provenance and caller authorization before treating the lookup as safe.
     metadata:
       peek:
         teardownId: TD-008
         pillar: security
         severity: critical
-        title: Single-id lookup without established authorization
-        fixSummary: 'Establish the identifier''s provenance and the caller''s authorization boundary; where the object is tenant-owned, scope the query to the authenticated tenant and return 404 for cross-tenant lookups.'
+        title: Database lookup without established authorization
+        fixSummary: 'Establish the query inputs'' provenance and the caller''s authorization boundary; where the object is tenant-owned, scope the query to the authenticated tenant and return 404 for cross-tenant lookups.'
       category: security
     patterns:
       # Any Prisma data-access query (facet-gated to multitenant apps) must carry

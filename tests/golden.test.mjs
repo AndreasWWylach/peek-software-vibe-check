@@ -91,6 +91,30 @@ for (const entry of readdirSync(FIXTURES_ROOT)) {
   }
 }
 
+test('golden: TD-008 typescript rule metadata carries the bounded proposition', { skip: skipReason }, async () => {
+  // Closure F01: the TS rule must describe the general lookup population —
+  // the golden gate is the materialized-rule behavior check for the variant
+  // (the production tenant contract withholds the generic TS variant).
+  const fixturePaths = [
+    'td-008.vulnerable.ts',
+    'td-008.vulnerable.unique-field.ts',
+    'td-008.vulnerable.compound-where.ts',
+  ].map((file) => join(FIXTURES_ROOT, 'td-008', file));
+  const args = ['--config', join(RULES_ROOT, 'TD-008', 'typescript.yaml'), '--json', ...fixturePaths];
+  const stdout = await runCommand('semgrep', args);
+  const parsed = JSON.parse(stdout);
+  const results = /** @type {Array<Record<string, any>>} */ (Array.isArray(parsed.results) ? parsed.results : []);
+  assert.ok(results.length > 0, 'expected TS TD-008 matches on the discriminating fixtures');
+  for (const res of results) {
+    const meta = /** @type {{ peek?: { title?: string; teardownId?: string } }} */ (res.extra?.metadata ?? {});
+    assert.equal(meta.peek?.teardownId, 'TD-008', 'teardown attribution preserved');
+    assert.equal(meta.peek?.title, 'Database lookup without established authorization', 'bounded title on every match');
+    const message = String(res.extra?.message ?? '');
+    assert.ok(message.startsWith('Database lookup —'), `message describes the general lookup population: ${message}`);
+    assert.ok(!message.includes('Single-id'), 'message must not characterize the match as a single-id lookup');
+  }
+});
+
 test('every shipped rule has vulnerable + hardened golden fixtures', () => {
   for (const entry of readdirSync(RULES_ROOT)) {
     const ruleDir = join(RULES_ROOT, entry);

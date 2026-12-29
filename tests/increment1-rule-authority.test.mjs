@@ -42,6 +42,28 @@ test('I1: TD-008 python rule has no unconstrained get alternative', () => {
   assert.ok(src.includes("$MODEL.objects.get(id=$ID)"), 'objects.get alternative preserved');
 });
 
+test('I1-F01: TD-008 python coverage limitation is recorded explicitly', () => {
+  const src = read('rules/peek/TD-008/python.yaml');
+  assert.ok(src.includes('COVERAGE LIMITATION'), 'the SQLAlchemy session.get coverage limitation must be stated explicitly');
+  assert.ok(src.includes('session.get(Model, id)'), 'the limitation must name the uncovered accessor shape');
+});
+
+test('I1-F01: TD-008 typescript proposition covers the supported query population', () => {
+  const src = read('rules/peek/TD-008/typescript.yaml');
+  const msgs = ruleMessages('rules/peek/TD-008/typescript.yaml');
+  for (const m of msgs) {
+    assert.ok(m.startsWith('Database lookup —'), `TS message describes the general lookup population: ${m}`);
+    assert.ok(!m.includes('Single-id'), 'TS message must not characterize every match as a single-id lookup');
+  }
+  const titles = ruleTitles('rules/peek/TD-008/typescript.yaml');
+  for (const t of titles) {
+    assert.equal(t, 'Database lookup without established authorization');
+  }
+  assert.ok(src.includes('findUnique'), 'findUnique predicate preserved');
+  assert.ok(src.includes('findMany'), 'findMany predicate preserved');
+  assert.ok(src.includes('where: { tenant_id: $ANY'), 'tenant-column visibility bound preserved');
+});
+
 test('I1: TD-008 variants use bounded investigative wording', () => {
   for (const rel of ['rules/peek/TD-008/python.yaml', 'rules/peek/TD-008/php.yaml', 'rules/peek/TD-008/typescript.yaml']) {
     const msgs = ruleMessages(rel);

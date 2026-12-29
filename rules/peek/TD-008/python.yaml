@@ -13,6 +13,12 @@
 # lookup whose authorization boundary is not established by the expression
 # itself. Authorization checks adjacent to the lookup are intentionally NOT
 # modeled as evidence either way (binding F02).
+#
+# COVERAGE LIMITATION (accepted conservative acquisition correction, NOT
+# complete ORM-accessor coverage — closure F01): the canonical SQLAlchemy
+# `session.get(Model, id)` accessor is no longer detected, because the rule
+# mechanism cannot establish an ORM-session binding without variable-name
+# inference (prohibited by binding F02).
 rules:
   - id: peek-td-008-idor-unscoped-lookup-python
     languages:
