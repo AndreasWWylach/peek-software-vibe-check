@@ -75,6 +75,20 @@ function mergeInto(existing, incoming) {
   if (existing.dependency && incoming.dependency) {
     const union = new Set([...existing.dependency.cveIds, ...incoming.dependency.cveIds]);
     existing.dependency.cveIds = [...union].sort();
+    // I5-F03: preserve bounded fixed-version evidence through the canonical
+    // merge. When the retained record carries no fixed-version evidence and
+    // the incoming record reports one, the reported string is adopted
+    // verbatim (no interpretation). When both carry DIFFERENT non-null
+    // values, the retained record's evidence is kept and the incoming value
+    // is not merged — no invented union formatting of independent advisory
+    // claims (a single source may itself list multiple versions/branches).
+    if (
+      (existing.dependency.fixedVersion === null || existing.dependency.fixedVersion === undefined) &&
+      typeof incoming.dependency.fixedVersion === 'string' &&
+      incoming.dependency.fixedVersion.length > 0
+    ) {
+      existing.dependency.fixedVersion = incoming.dependency.fixedVersion;
+    }
     // Preserve alias-relationship evidence across providers: when BOTH
     // records carry advisory-group metadata, merge groups by primary id and
     // union their identifiers (REG-015 — a merge must never silently drop

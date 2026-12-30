@@ -432,6 +432,30 @@ test('F03-5: osv dependency fixSummary is evidence-qualified too — affected ve
   }
 });
 
+test('F03-6: the canonical dependency merge preserves bounded fixed-version evidence (no interpretation)', () => {
+  const mk = (/** @type {string | null} */ fixedVersion, /** @type {string} */ id) =>
+    finding({
+      id,
+      kind: 'dependency',
+      teardownId: null,
+      pillar: 'security',
+      severity: 'high',
+      advisory: true,
+      title: 'CVE-X',
+      source: { provider: 'x', ruleId: 'CVE-X' },
+      dependency: { package: 'django', version: '3.0.0', ecosystem: 'PyPI', cveIds: ['CVE-X'], fixedVersion },
+    });
+  // Retained record without evidence adopts the incoming reported value verbatim.
+  const adopted = dedupeFindings([mk(null, 'a'), mk('1.11.27, 2.2.9, 3.0.1', 'b')]);
+  assert.equal(adopted.length, 1);
+  assert.equal(adopted[0]?.dependency?.fixedVersion, '1.11.27, 2.2.9, 3.0.1', 'reported evidence preserved verbatim');
+  // Both non-null and different: the retained evidence is kept — no invented
+  // union formatting of independent advisory claims.
+  const distinct = dedupeFindings([mk('1.2.0', 'c'), mk('1.3.0', 'd')]);
+  assert.equal(distinct.length, 1);
+  assert.equal(distinct[0]?.dependency?.fixedVersion, '1.2.0', 'no invented merge of differing reports');
+});
+
 // ---------------------------------------------------------------------------
 // F04 — cross-output engineering-judgment consistency
 // ---------------------------------------------------------------------------
