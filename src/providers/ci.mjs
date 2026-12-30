@@ -228,8 +228,12 @@ function noCiFinding(ctx) {
     severity: 'medium',
     pillar: 'qa',
     teardownId: null,
+    // I5-03 (FND-16 measured-vs-enforced): the observation establishes that
+    // no CI configuration is COMMITTED — it never claims tests and checks
+    // are not enforced (they may be enforced outside the inspected
+    // repository).
     title: 'No CI pipeline detected',
-    message: 'No CI config file (.github/workflows, .gitlab-ci.yml, Jenkinsfile, …) was found — tests and checks are not enforced on every change.',
+    message: 'No CI config file (.github/workflows, .gitlab-ci.yml, Jenkinsfile, …) was found in the inspected repository — automated enforcement of tests and checks on every change is not established by this repository.',
     fixSummary: 'Add a CI pipeline that installs dependencies and runs the test suite on every push.',
     source: { provider: 'ci', ruleId: 'no-pipeline' },
     dependency: null,

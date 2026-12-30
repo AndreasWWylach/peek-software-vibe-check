@@ -34,7 +34,7 @@ import { authorityOf } from './assessment.mjs';
  * @property {boolean} unsupported — members carry an unsupported-abstraction disposition.
  * @property {string} key — the complete grouping identity (kind, id, title, disposition, mode, strategy) used as the deterministic sort tie-breaker.
  * @property {Array<{ file: string; line: number | null; note: string }>} locations
- * @property {Array<{ package: string; ecosystem: string | null; cveIds: string[] }>} packages
+ * @property {Array<{ package: string; ecosystem: string | null; cveIds: string[]; version: string | null; fixedVersion: string | null }>} packages
  * @property {'critical' | 'high' | 'medium' | 'low'} severity — the group's highest severity.
  * @property {boolean} advisory — every member is advisory (policy signal, not scored).
  */
@@ -84,6 +84,8 @@ export function groupRemediationFindings(findings) {
         package: finding.dependency.package,
         ecosystem: finding.dependency.ecosystem,
         cveIds: finding.dependency.cveIds,
+        version: finding.dependency.version,
+        fixedVersion: finding.dependency.fixedVersion ?? null,
       });
       continue;
     }
@@ -250,6 +252,14 @@ function emptyGroup(finding, key) {
  */
 export function renderFixPrompts(report) {
   const groups = groupRemediationFindings(report.findings ?? []);
+  // I5-03 semantic worklist correction: awareness-only observations (mode
+  // `none`) are NOT engineering assignments — they leave the numbered task
+  // population entirely and render as an informational section (no task
+  // numbers, no unchecked work obligations). Their evidence is preserved in
+  // the assessment record (peek-report.json) and the report's advisory
+  // sections.
+  const actionable = groups.filter((group) => group.mode !== 'none');
+  const awarenessOnly = groups.filter((group) => group.mode === 'none');
   /** @type {string[]} */
   const lines = [];
 
@@ -265,22 +275,27 @@ export function renderFixPrompts(report) {
   );
   lines.push('');
 
-  if (groups.length === 0) {
+  if (actionable.length === 0 && awarenessOnly.length === 0) {
     lines.push('No actionable findings — nothing to fix.');
     return { markdown: lines.join('\n') + '\n', count: 0 };
   }
 
-  lines.push(`## Checklist (${groups.length} remediation items)`);
-  lines.push('');
-  groups.forEach((group, index) => {
-    const sev = group.severity.toUpperCase();
-    lines.push(`- [ ] ${index + 1}. ${groupHeading(group)} — ${sev} — ${group.mode.toUpperCase()}`);
-  });
-  lines.push('');
-  lines.push('---');
-  lines.push('');
+  if (actionable.length > 0) {
+    lines.push(`## Checklist (${actionable.length} remediation items)`);
+    lines.push('');
+    actionable.forEach((group, index) => {
+      const sev = group.severity.toUpperCase();
+      lines.push(`- [ ] ${index + 1}. ${groupHeading(group)} — ${sev} — ${group.mode.toUpperCase()}`);
+    });
+    lines.push('');
+    lines.push('---');
+    lines.push('');
+  } else {
+    lines.push('No actionable findings — nothing to fix.');
+    lines.push('');
+  }
 
-  groups.forEach((group, index) => {
+  actionable.forEach((group, index) => {
     lines.push(`## Fix ${index + 1} — ${groupHeading(group)}`);
     lines.push('');
     lines.push(`**Mode:** ${modeBlurb(group.mode)}`);
@@ -290,9 +305,11 @@ export function renderFixPrompts(report) {
     const bullet = locations
       .map((location) => {
         if (group.kind === 'dependency') {
-          const pkg = /** @type {{ package: string; ecosystem: string | null; cveIds: string[] }} */ (location);
+          const pkg = /** @type {{ package: string; ecosystem: string | null; cveIds: string[]; version: string | null; fixedVersion: string | null }} */ (location);
           const cves = pkg.cveIds.length > 0 ? ` (${pkg.cveIds.join(', ')})` : '';
-          return `- \`${pkg.package}\`${pkg.ecosystem ? ` [${pkg.ecosystem}]` : ''}${cves}`;
+          const version = pkg.version ? ` — observed ${pkg.version}` : '';
+          const fixed = pkg.fixedVersion ? ` — fixed in ${pkg.fixedVersion}` : ' — fixed version not established by the advisory record';
+          return `- \`${pkg.package}\`${pkg.ecosystem ? ` [${pkg.ecosystem}]` : ''}${version}${fixed}${cves}`;
         }
         const loc = /** @type {{ file: string; line: number | null; note: string }} */ (location);
         // S3D-A-F01/A01: never fabricate a location — findings without an
@@ -308,10 +325,19 @@ export function renderFixPrompts(report) {
       lines.push('**Affected packages:**');
       lines.push(bullet);
       lines.push('');
-      lines.push('**Fix:** Upgrade every package above to a version that resolves the listed',
-        'advisories — prefer the latest patched release in the same major range, then',
-        're-run the dependency lockfile install. Never pin to a version the',
-        'advisory says is still affected.',
+      // I5-02: evidence-appropriate dependency guidance — fixed-version
+      // evidence is communicated only where the advisory record establishes
+      // it (per-component bullet); no fabricated compatible upgrade targets,
+      // no generic blanket advice. Exploitability, reachability and
+      // application impact stay unestablished.
+      lines.push('**Fix:** Upgrade each affected component to a non-vulnerable',
+        'version. Where the advisory record establishes a fixed version it is',
+        'listed on the component bullet above; otherwise consult the advisory',
+        'or ecosystem database for the first fixed release — do not guess a',
+        'target version. Then re-run the lockfile install for the affected',
+        'ecosystem(s), run the project\'s test suite, and re-scan.',
+        'Exploitability and reachability of these advisories in THIS',
+        'application are not established by the scanner.',
       );
       lines.push('');
     } else {
@@ -337,6 +363,47 @@ export function renderFixPrompts(report) {
     lines.push('');
   });
 
+  if (awarenessOnly.length > 0) {
+    lines.push('## Awareness-only observations');
+    lines.push('');
+    lines.push(
+      'These observations are recorded for awareness only — they are NOT',
+      'engineering assignments, they carry no task numbers, and no modification',
+      'is expected. Their evidence is preserved in the assessment record.',
+    );
+    lines.push('');
+    for (const group of awarenessOnly) {
+      lines.push(`### ${groupHeading(group)}`);
+      lines.push('');
+      const locations = group.kind === 'dependency' ? group.packages : group.locations;
+      const bullet = locations
+        .map((location) => {
+          if (group.kind === 'dependency') {
+            const pkg = /** @type {{ package: string; ecosystem: string | null; cveIds: string[]; version: string | null; fixedVersion: string | null }} */ (location);
+            const version = pkg.version ? ` (observed ${pkg.version})` : '';
+            return `- \`${pkg.package}\`${pkg.ecosystem ? ` [${pkg.ecosystem}]` : ''}${version}`;
+          }
+          const loc = /** @type {{ file: string; line: number | null; note: string }} */ (location);
+          if (!loc.file && loc.line == null) return '';
+          return `- \`${loc.file}${loc.line ? `:${loc.line}` : ''}\``;
+        })
+        .filter((entry) => entry !== '')
+        .join('\n');
+      if (bullet !== '') {
+        lines.push(bullet);
+        lines.push('');
+      }
+      if (group.message) {
+        lines.push(group.message);
+        lines.push('');
+      }
+      lines.push('**No action:** recorded for awareness only — no modification is expected.');
+      lines.push('');
+      lines.push('---');
+      lines.push('');
+    }
+  }
+
   lines.push('');
   lines.push(
     'When every box above is ticked, record the result in the team\'s run log',
@@ -346,7 +413,7 @@ export function renderFixPrompts(report) {
     'A later scan can then cross-check each claim against the code.',
   );
 
-  return { markdown: lines.join('\n') + '\n', count: groups.length };
+  return { markdown: lines.join('\n') + '\n', count: actionable.length };
 }
 
 /**

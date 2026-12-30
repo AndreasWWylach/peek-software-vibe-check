@@ -86,7 +86,7 @@
       "pillar": "security",
       "severity": "critical",
       "points": null,
-      "fixSummary": "Pass the raw value as a %s placeholder argument — the escaping happens inside prepare(), not in the string. Never concatenate input before preparing.",
+      "fixSummary": "Bind VALUE inputs as query parameters (placeholders) — never concatenate input into the SQL string. Identifier and structural fragments (table/column names, ORDER BY expressions) cannot be parameterized: allowlist them against a closed, code-owned set instead.",
       "mappedQuestion": null,
       "languages": [
         "typescript",

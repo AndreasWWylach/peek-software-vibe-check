@@ -389,6 +389,25 @@ export function assessFinding(finding) {
   const artifactRole = finding.inTests === true ? 'test' : 'production';
   const evidence = evidenceFor(finding, artifactRole);
 
+  // I5-01: PHPStan hallucination-class diagnostics (undefined method/class/
+  // function/property/…) are potentially meaningful application-correctness
+  // signals. They receive PROPORTIONATE engineering consideration — a review
+  // obligation (examine + document a decision) — WITHOUT blanket defect
+  // promotion: the analyzer observation does not establish runtime behavior,
+  // exposure or exploitability, and analyzer severity/confidence carry no
+  // defect authority. Reported and unscored (advisory policy unchanged).
+  if (finding.source.provider === 'phpstan') {
+    return {
+      disposition: 'informational',
+      mode: 'review',
+      confidence: 'medium',
+      artifactRole,
+      rationale: 'Analyzer-observed application-correctness diagnostic (e.g. undefined method/class) — a meaningful engineering signal reported without scoring; the observation does not establish runtime behavior, exposure or exploitability. Review and document a decision.',
+      evidence,
+      confirmation: 'observation',
+    };
+  }
+
   if (finding.advisory === true) {
     return {
       disposition: 'informational',

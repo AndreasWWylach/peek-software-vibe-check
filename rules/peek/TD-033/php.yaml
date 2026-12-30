@@ -6,14 +6,14 @@ rules:
     languages:
       - php
     severity: ERROR
-    message: prepare() called with an already-assembled SQL variable — concatenate input as %s placeholders, not in the string.
+    message: prepare() called with an already-assembled SQL variable — bind VALUE inputs as placeholders instead of assembling them into the string.
     metadata:
       peek:
         teardownId: TD-033
         pillar: security
         severity: critical
         title: String-concatenated SQL
-        fixSummary: Pass the raw value as a %s placeholder argument so escaping happens inside prepare().
+        fixSummary: 'Bind VALUE inputs as query parameters — never assemble input into the SQL string. Identifier and structural fragments (table/column names, ORDER BY) cannot be parameterized: allowlist them against a closed set instead.'
       category: security
     patterns:
       - pattern: '$wpdb->prepare($SQL)'

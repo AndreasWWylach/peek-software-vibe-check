@@ -45,6 +45,10 @@
  * @property {Array<{ primary: string; identifiers: string[] }>} [groups] -
  *   per-advisory-group identifier sets; shared aliases between groups are the
  *   evidence two groups are one vulnerability (REG-015).
+ * @property {string | null} [fixedVersion] - the advisory record's established
+ *   fixed version, when the producing analyzer reports one (e.g. Trivy
+ *   `FixedVersion`); null/absent when no fixed version is established — never
+ *   a fabricated compatible upgrade target (I5-02).
  */
 
 /**

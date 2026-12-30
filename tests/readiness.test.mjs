@@ -76,7 +76,7 @@ test('computeReadiness: App Check off is a condition; opt-in disabled checks are
 
 test('computeReadiness: CI precedence — noPipeline beats noTests beats noCoverage', () => {
   const r = readiness({ ci: { noPipeline: true, noTests: true, noCoverage: true } });
-  assert.deepEqual(r.conditions, ['No CI pipeline — tests and checks are not enforced on every change.']);
+  assert.deepEqual(r.conditions, ['No CI pipeline — no CI configuration is committed; automated enforcement of tests and checks on every change is not established.']);
 });
 
 test('detectAppCheckOff: null off-app, off when unwired, on when enforceAppCheck: true', () => {

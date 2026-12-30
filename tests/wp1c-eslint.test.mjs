@@ -1135,7 +1135,7 @@ test('persistence chain: real provider/registry/assessment/identities/schema/rou
     assert.equal(read.findings?.filter((f) => f.source?.ruleId === 'no-unused-vars').length, 2, 'application findings survive persistence');
 
     const { markdown } = renderFixPrompts(read);
-    assert.ok(markdown.includes('**Mode:** No action'), 'the tooling finding renders no-action remediation');
+    assert.ok(markdown.includes('## Awareness-only observations'), 'the tooling finding renders in the awareness section');
     assert.match(markdown, /\*\*Mode:\*\* (Fix|Harden|Investigate|Review)/m, 'the application finding retains a real remediation mode');
   } finally {
     rmSync(root, { recursive: true, force: true });

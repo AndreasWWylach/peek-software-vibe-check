@@ -46,10 +46,23 @@ export function countCodeReadiness(codeFindings) {
     medium: { defect: 0, unresolved: 0 },
     low: { defect: 0, unresolved: 0 },
   };
+  // I5-01: repeated observations of the SAME defect identity (same teardown
+  // or hygiene rule) are related locations, not independent defects — they
+  // contribute ONE distinct defect identity per severity. Independent risk
+  // contributions require an established basis.
+  /** @type {Set<string>} */
+  const defectIdentities = new Set();
+  /** @type {Set<string>} */
+  const unresolvedIdentities = new Set();
   for (const finding of codeFindings) {
     const authority = authorityOf(finding);
+    const identity = finding.teardownId
+      ? `td:${finding.teardownId}`
+      : finding.source?.ruleId
+        ? `hy:${finding.source.ruleId}`
+        : `other:${finding.kind}:${finding.id}`;
     if (authority === 'defect') {
-      counts[finding.severity].defect += 1;
+      defectIdentities.add(`${identity}@${finding.severity}`);
       continue;
     }
     if (authority !== 'unresolved') continue; // non-defect / excluded — no restriction
@@ -58,7 +71,15 @@ export function countCodeReadiness(codeFindings) {
     // hardening (harden mode is an evaluate-don't-fix disposition).
     if (finding.pillar !== 'security') continue;
     if (finding.assessment?.disposition === 'hardening') continue;
-    counts[finding.severity].unresolved += 1;
+    unresolvedIdentities.add(`${identity}@${finding.severity}`);
+  }
+  for (const key of defectIdentities) {
+    const severity = /** @type {Severity} */ (key.slice(key.lastIndexOf('@') + 1));
+    counts[severity].defect += 1;
+  }
+  for (const key of unresolvedIdentities) {
+    const severity = /** @type {Severity} */ (key.slice(key.lastIndexOf('@') + 1));
+    counts[severity].unresolved += 1;
   }
   return {
     criticalDefects: counts.critical.defect,
@@ -123,14 +144,15 @@ export function computeReadiness({ deps, code, ci, appCheckOff, disabledCount, c
     conditions.push(`${code.highUnresolved} unresolved high code observation(s) — investigation required before launch.`);
   }
 
-  // CI maturity: a pipeline that runs tests and enforces coverage catches
-  // regressions before they reach production.
+  // CI maturity (I5-03 / FND-16 measured-vs-enforced): absence of a
+  // committed CI configuration is MEASURED, not enforcement — the conditions
+  // never claim tests/checks are or are not enforced elsewhere.
   if (ci.noPipeline) {
-    conditions.push('No CI pipeline — tests and checks are not enforced on every change.');
+    conditions.push('No CI pipeline — no CI configuration is committed; automated enforcement of tests and checks on every change is not established.');
   } else if (ci.noTests) {
-    conditions.push('CI runs no tests.');
+    conditions.push('No recognized test invocation in the inspected CI configuration — test execution in CI is not established.');
   } else if (ci.noCoverage) {
-    conditions.push('CI runs tests without a coverage gate.');
+    conditions.push('Configured test invocation without a recognized coverage reference — coverage enforcement is not established.');
   }
 
   // Firebase App Check verifies callers are the real client (not a forged SDK).

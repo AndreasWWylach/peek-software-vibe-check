@@ -128,7 +128,6 @@ test('renderFixPrompts handles reports without findings', () => {
   assert.equal(count, 0);
   assert.ok(markdown.includes('No actionable findings'));
 });
-
 test('A1: incompatible strategies never share a group (REG-018)', () => {
   const groups = groupRemediationFindings([
     finding({
@@ -366,7 +365,7 @@ test('C2: review mode — document decision, disappearance NOT required, guardra
   assert.ok(markdown.includes('sanitizers, signature verification, checksums'), 'guardrail present');
 });
 
-test('C2: informational advisories — no action, no scope, no verify', () => {
+test('C2: informational advisories — awareness section, no task number, no action, no scope, no verify', () => {
   const report = {
     ...BASE_REPORT,
     findings: [
@@ -387,11 +386,18 @@ test('C2: informational advisories — no action, no scope, no verify', () => {
       }),
     ],
   };
-  const { markdown } = renderFixPrompts(report);
-  assert.match(markdown, /Mode:\*\* No action/);
+  const { markdown, count } = renderFixPrompts(report);
+  // I5-03 semantic worklist correction: awareness-only observations are NOT
+  // numbered remediation tasks and carry no unchecked work obligations.
+  assert.equal(count, 0, 'awareness-only observations never count as remediation items');
+  assert.ok(markdown.includes('## Awareness-only observations'), 'awareness section rendered');
   assert.ok(markdown.includes('**No action:**'), 'no-action directive');
+  assert.ok(!markdown.includes('- [ ] 1.'), 'no numbered task checkbox');
+  assert.ok(!markdown.includes('## Fix 1'), 'no numbered task section');
+  assert.ok(!markdown.includes('## Checklist'), 'no checklist with zero actionable items');
   assert.ok(!markdown.includes('**Scope:**'), 'no scope section');
   assert.ok(!markdown.includes('**Verify:**'), 'no verify section');
+  assert.ok(!markdown.includes('**Mode:**'), 'no mode directive — awareness entries are not tasks');
 });
 
 test('C1: the assessed mode wins over the catalog strategy (group-level authority)', () => {

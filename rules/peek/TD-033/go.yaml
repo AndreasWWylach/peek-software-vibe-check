@@ -17,7 +17,7 @@ rules:
         pillar: security
         severity: critical
         title: String-built SQL
-        fixSummary: Pass raw values as placeholder arguments — never concatenate input into the SQL string.
+        fixSummary: 'Bind VALUE inputs as query parameters — never concatenate input into the SQL string. Identifier and structural fragments (table/column names, ORDER BY) cannot be parameterized: allowlist them instead.'
       category: security
     patterns:
       - pattern-either:

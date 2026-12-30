@@ -660,6 +660,13 @@ function vulnFinding(vuln, file, ecosystem) {
   const cveId = String(vuln.VulnerabilityID ?? 'CVE-unknown');
   const pkgName = String(vuln.PkgName ?? 'unknown');
   const version = vuln.InstalledVersion != null ? String(vuln.InstalledVersion) : null;
+  // I5-02: the advisory record's established fixed version is preserved as
+  // evidence — never a fabricated compatible upgrade target. Bounded to the
+  // analyzer's own string observation.
+  const fixedVersion =
+    typeof vuln.FixedVersion === 'string' && vuln.FixedVersion.length > 0 && vuln.FixedVersion.length <= 200
+      ? vuln.FixedVersion
+      : null;
   const severity = /** @type {Severity} */ (
     TRIVY_SEVERITY[String(vuln.Severity ?? '').toUpperCase()] ?? 'low'
   );
@@ -675,9 +682,9 @@ function vulnFinding(vuln, file, ecosystem) {
     teardownId: null,
     title: vuln.Title ? String(vuln.Title) : `${pkgName}: ${cveId}`,
     message: vuln.Description ? String(vuln.Description) : null,
-    fixSummary: vuln.FixedVersion ? `Upgrade ${pkgName} beyond ${String(vuln.FixedVersion)}` : null,
+    fixSummary: fixedVersion ? `Upgrade ${pkgName} beyond ${fixedVersion}` : null,
     source: { provider: 'trivy', ruleId: cveId },
-    dependency: { package: pkgName, version, ecosystem, cveIds: [cveId] },
+    dependency: { package: pkgName, version, ecosystem, cveIds: [cveId], fixedVersion },
   };
 }
 

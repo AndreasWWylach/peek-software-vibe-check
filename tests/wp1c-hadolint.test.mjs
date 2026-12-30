@@ -1292,7 +1292,11 @@ test('persistence chain: real provider/registry/assessment/identities/schema/rou
     assert.equal(read.findings?.filter((f) => f.source?.ruleId === 'DL3006').length, 1, 'ordinary findings survive persistence');
 
     const { markdown } = renderFixPrompts(read);
-    assert.match(markdown, /\*\*Mode:\*\* No action/, 'advisory findings render no-action remediation');
+    // I5-03: advisory findings render as awareness-only observations — never
+    // numbered remediation tasks, never unchecked work obligations.
+    assert.ok(markdown.includes('## Awareness-only observations'), 'advisory findings render in the awareness section');
+    assert.ok(markdown.includes('**No action:**'), 'no-action directive');
+    assert.ok(!markdown.includes('**Mode:**'), 'awareness entries are not tasks');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

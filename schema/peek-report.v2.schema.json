@@ -197,6 +197,10 @@
               "identifiers": { "type": "array", "items": { "type": "string" } }
             }
           }
+        },
+        "fixedVersion": {
+          "description": "The advisory record's established fixed version, when the producing analyzer reports one; null when not established (I5-02).",
+          "type": ["string", "null"]
         }
       }
     },
