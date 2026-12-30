@@ -38,7 +38,7 @@
  * dropped. This keeps the QA advisory section a sharp signal, not a dump.
  */
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { IGNORED_DIRS } from '../ignore.mjs';
@@ -611,7 +611,7 @@ export function discoverComposerApps(repoRoot) {
  *
  * @param {string} repoRoot
  * @param {string[]} targets — absolute target paths.
- * @returns {{ action: 'run'; appRoot: string; analysisPaths: string[]; limitations: string[] }
+ * @returns {{ action: 'run'; appRoot: string; analysisPaths: string[]; dependencyDirs: string[]; limitations: string[] }
  *   | { action: 'skip'; status: 'not-applicable' | 'missing-prerequisite' | 'unsupported' | 'excluded-by-scope'; reason: string }}
  */
 export function planPhpstanRun(repoRoot, targets) {
@@ -665,7 +665,85 @@ export function planPhpstanRun(repoRoot, targets) {
       `Composer application(s) without installed dependencies were not analyzed: ${withoutAutoload.join(', ')}.`,
     );
   }
-  return { action: 'run', appRoot, analysisPaths, limitations };
+
+  // I4-F01: the ACTUAL dependency-exclusion boundary — Composer-managed
+  // vendor directories under the analysis scope only (derived from the
+  // existing Composer application discovery). A directory merely NAMED
+  // vendor without a composer.json parent is application-owned and is NOT
+  // excluded. No generalized dependency-discovery subsystem.
+  const dependencyDirs = composerDependencyDirs(repoRoot, analysisPaths);
+  // Honest scope communication: a configured target lying INSIDE an
+  // established dependency directory is disclosed — the exclusion never
+  // silently swallows an explicitly configured application target.
+  const conflicts = targetsInsideDependencyDirs(targets, dependencyDirs);
+  for (const conflict of conflicts) {
+    limitations.push(
+      `configured target ${relative(repoRoot, conflict.target).replace(/^[/\\]+/, '') || conflict.target} lies inside the Composer-managed dependency directory ${relative(repoRoot, conflict.dir).replace(/^[/\\]+/, '') || conflict.dir} — that portion is excluded from analysis and scanning; application-owned content there was not analyzed (scope disclosed)`,
+    );
+  }
+  return { action: 'run', appRoot, analysisPaths, dependencyDirs, limitations };
+}
+
+/**
+ * I4-F01: the actual dependency-directory exclusion boundary. A directory
+ * named `vendor` is a Composer-managed dependency directory ONLY when its
+ * parent is a discovered Composer application root (a directory carrying a
+ * `composer.json` — the Composer convention for `composer install`).
+ *
+ * Bounded contract: existing Composer application discovery is reused; the
+ * returned set contains EXISTING `<app>/vendor` directories that lie inside
+ * (or equal) one of the configured analysis paths — exactly the population
+ * PHPStan would otherwise traverse. Application-owned source under an
+ * unrelated directory named `vendor` (no composer.json parent) is never
+ * excluded.
+ *
+ * @param {string} repoRoot
+ * @param {string[]} analysisPaths — absolute phpstan `paths` (the executed scope).
+ * @returns {string[]} absolute dependency directories (deterministic order).
+ */
+export function composerDependencyDirs(repoRoot, analysisPaths) {
+  const apps = discoverComposerApps(repoRoot);
+  /** @type {string[]} */
+  const dirs = [];
+  for (const app of apps) {
+    const vendor = join(app, 'vendor');
+    if (!existsSync(vendor)) continue;
+    // In-scope when the dependency directory lies under an analysis path
+    // (PHPStan would traverse it), OR an analysis path lies INSIDE the
+    // dependency directory (a configured target inside vendor — excluded and
+    // disclosed by the caller, never silently left "covered").
+    const vendorPrefix = vendor.endsWith('/') ? vendor : `${vendor}/`;
+    const inScope = analysisPaths.some((path) => {
+      const pathPrefix = path.endsWith('/') ? path : `${path}/`;
+      return vendor === path || vendor.startsWith(pathPrefix) || path.startsWith(vendorPrefix);
+    });
+    if (!inScope) continue;
+    dirs.push(vendor);
+  }
+  return dirs.sort();
+}
+
+/**
+ * I4-F01: configured targets lying INSIDE an established dependency
+ * directory — disclosed by the caller, never silently swallowed.
+ * @param {string[]} targets — absolute configured target paths.
+ * @param {string[]} dependencyDirs — absolute dependency directories.
+ * @returns {Array<{ target: string; dir: string }>}
+ */
+export function targetsInsideDependencyDirs(targets, dependencyDirs) {
+  /** @type {Array<{ target: string; dir: string }>} */
+  const conflicts = [];
+  for (const target of targets) {
+    const normalized = target.replace(/[/\\]+$/, '');
+    for (const dir of dependencyDirs) {
+      const prefix = dir.endsWith('/') ? dir : `${dir}/`;
+      if (normalized === dir || normalized.startsWith(prefix)) {
+        conflicts.push({ target, dir });
+        break;
+      }
+    }
+  }
+  return conflicts;
 }
 
 /** Default monotonic elapsed measure (B01). */
@@ -739,7 +817,7 @@ export function createPhpstanOrchestrator({ attemptRunner = runCommandCapture, p
     }
 
     const excludes = (config.exclude ?? []).map((entry) => String(entry));
-    const neon = writeNeon(ctx, includes, appRoot, plan.analysisPaths, excludes);
+    const neon = writeNeon(ctx, includes, appRoot, plan.analysisPaths, excludes, plan.dependencyDirs);
     /** @type {string[]} */
     const args = [
       'analyse',
@@ -1536,21 +1614,26 @@ export function analysisPathsFor(targets, appRoot) {
  * into the generated PHPStan configuration, including `paths` (analysis
  * scope) and `excludePaths` (configured exclusions reaching PHPStan).
  *
- * @param {{ targets: string[]; includes: string[]; appRoot: string; excludes: string[]; stack: Record<string, boolean> | undefined; tmpDir: string }} input
+ * @param {{ targets: string[]; includes: string[]; appRoot: string; excludes: string[]; stack: Record<string, boolean> | undefined; tmpDir: string; dependencyDirs?: string[] }} input
  * @returns {string[]}
  */
-export function buildNeonLines({ targets, includes, appRoot, excludes, stack, tmpDir }) {
+export function buildNeonLines({ targets, includes, appRoot, excludes, stack, tmpDir, dependencyDirs = [] }) {
   const lines = ['parameters:', '    level: 5', '    paths:'];
   for (const target of targets) lines.push(`        - ${target}`);
 
-  // I4-01: dependency directories are excluded from BOTH analysis and
-  // scanning (`analyseAndScan`) — dependency/type resolution stays available
-  // through the Composer autoloader (vendor/autoload.php). Without the
-  // exclusion the analyzer enumerates the entire dependency population
-  // (demonstrated FileFinder memory exhaustion on the Invoice Ninja
-  // specimen). Application analysis scope (`paths`) is unchanged.
+  // I4-01 + I4-F01: Composer-managed dependency directories (established by
+  // application discovery — the caller passes the ACTUAL boundary) are
+  // excluded from BOTH analysis and scanning (`analyseAndScan`);
+  // dependency/type resolution stays available through the Composer
+  // autoloader (vendor/autoload.php). Application analysis scope (`paths`)
+  // is unchanged and NO unconditional `*/vendor/*` wildcard is emitted — a
+  // directory merely NAMED vendor without a composer.json parent is
+  // application-owned and stays analyzed.
   /** @type {Set<string>} */
-  const exclusionPatterns = new Set([`*/vendor/*`, `${appRoot}/vendor/*`]);
+  const exclusionPatterns = new Set();
+  for (const dir of dependencyDirs) {
+    exclusionPatterns.add(`${dir.replace(/[/\\]+$/, '')}/*`);
+  }
 
   // Configured exclusions must reach the actual PHPStan execution. Config
   // `exclude` entries are repo-relative path prefixes (e.g. `vendor`); emit
@@ -1566,9 +1649,11 @@ export function buildNeonLines({ targets, includes, appRoot, excludes, stack, tm
       exclusionPatterns.add(`${join(appRoot, normalized)}/*`);
     }
   }
-  lines.push('    excludePaths:');
-  lines.push('        analyseAndScan:');
-  for (const pattern of exclusionPatterns) lines.push(`        - ${pattern}`);
+  if (exclusionPatterns.size > 0) {
+    lines.push('    excludePaths:');
+    lines.push('        analyseAndScan:');
+    for (const pattern of exclusionPatterns) lines.push(`        - ${pattern}`);
+  }
 
   lines.push(`    tmpDir: ${tmpDir}`);
   lines.push('    reportUnmatchedIgnoredErrors: false');
@@ -1597,9 +1682,10 @@ export function buildNeonLines({ targets, includes, appRoot, excludes, stack, tm
  * @param {string} appRoot — resolved Composer application root (vendor context).
  * @param {string[]} analysisPaths — app-scoped analysis paths (I-01).
  * @param {string[]} excludes — config `exclude` entries (repo-relative prefixes).
+ * @param {string[]} dependencyDirs — I4-F01 Composer-managed dependency directories under the analysis scope.
  * @returns {string} absolute path to the generated `.neon` file.
  */
-function writeNeon(ctx, includes, appRoot, analysisPaths, excludes) {
+function writeNeon(ctx, includes, appRoot, analysisPaths, excludes, dependencyDirs) {
   const scanDir = mkdtempSync(join(tmpdir(), 'vibe-check-phpstan-'));
   const lines = buildNeonLines({
     targets: analysisPaths,
@@ -1608,6 +1694,7 @@ function writeNeon(ctx, includes, appRoot, analysisPaths, excludes) {
     excludes,
     stack: ctx.stack,
     tmpDir: join(scanDir, 'cache'),
+    dependencyDirs,
   });
   const neon = join(scanDir, 'phpstan.neon');
   writeFileSync(neon, `${lines.join('\n')}\n`, 'utf8');

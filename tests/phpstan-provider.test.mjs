@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { analysisPathsFor, buildNeonLines, classifyAttemptIntegrity, classifyFatalStderr, discoverComposerApps, parsePhpstanRun, planPhpstanRun, phpstanProvider, phpstanIdentifier, parsePhpstanJson, resolveExtensions } from '../src/providers/phpstan.mjs';
+import { analysisPathsFor, buildNeonLines, classifyAttemptIntegrity, classifyFatalStderr, composerDependencyDirs, discoverComposerApps, parsePhpstanRun, planPhpstanRun, phpstanProvider, phpstanIdentifier, parsePhpstanJson, resolveExtensions, targetsInsideDependencyDirs } from '../src/providers/phpstan.mjs';
 
 test('phpstanIdentifier passes through the identifier field, else derives it', () => {
   assert.equal(phpstanIdentifier({ identifier: 'method.notFound', message: 'x' }), 'method.notFound');
@@ -399,7 +399,7 @@ test('planPhpstanRun: mixed apps exclude the uninstalled application from analys
   }
 });
 
-test('buildNeonLines: analysis paths, vendor dependency exclusion and configured exclusions reach the neon', () => {
+test('buildNeonLines: analysis paths, established dependency dirs and configured exclusions reach the neon', () => {
   const lines = buildNeonLines({
     targets: ['/repo/api/src'],
     includes: [],
@@ -407,26 +407,101 @@ test('buildNeonLines: analysis paths, vendor dependency exclusion and configured
     excludes: ['vendor', 'fixtures'],
     stack: {},
     tmpDir: '/tmp/cache',
+    dependencyDirs: ['/repo/api/vendor'],
   });
   assert.ok(lines.includes('        - /repo/api/src'), 'analysis path present');
   assert.ok(lines.includes('    excludePaths:'), 'excludePaths emitted');
   assert.ok(lines.includes('        analyseAndScan:'), 'structured analyseAndScan section');
-  assert.ok(lines.includes('        - */vendor/*'), 'segment wildcard covers nested vendor');
+  assert.ok(lines.includes('        - */vendor/*'), 'segment wildcard covers nested vendor (config exclude)');
   assert.ok(lines.includes('        - /repo/api/vendor/*'), 'absolute app-vendor pattern emitted');
   assert.ok(lines.includes('        - */fixtures/*'), 'config exclusion reaches PHPStan');
-  assert.equal(lines.filter((l) => l === '        - */vendor/*').length, 1, 'vendor pattern deduplicated against the config exclude');
+  assert.equal(lines.filter((l) => l === '        - /repo/api/vendor/*').length, 1, 'dependency-dir pattern deduplicated against the config exclude');
   assert.ok(lines.includes('    tmpDir: /tmp/cache'), 'tmpDir inside the parameters section');
   assert.ok(!lines.includes('includes:'), 'no includes section when nothing to include');
   assert.ok(!lines.some((l) => l.includes('/repo/client')), 'disjoint target never appears');
   const withIncludes = buildNeonLines({ targets: ['/repo/api/src'], includes: ['/vendored/extension.neon'], appRoot: '/repo/api', excludes: [], stack: {}, tmpDir: '/tmp/cache' });
   assert.ok(withIncludes.indexOf('    tmpDir: /tmp/cache') < withIncludes.indexOf('includes:'), 'tmpDir precedes includes');
+  // I4-F01: NO unconditional vendor exclusion — only the ESTABLISHED
+  // dependency directories passed by the caller are excluded.
+  const onlyDepDirs = buildNeonLines({ targets: ['/repo/api'], includes: [], appRoot: '/repo/api', excludes: [], stack: {}, tmpDir: '/tmp/cache', dependencyDirs: ['/repo/api/vendor'] });
+  assert.ok(onlyDepDirs.includes('        - /repo/api/vendor/*'), 'established dependency dir emitted');
+  assert.ok(!onlyDepDirs.includes('        - */vendor/*'), 'no unconditional wildcard without a config entry');
   const noExcludes = buildNeonLines({ targets: ['/repo/api'], includes: [], appRoot: '/repo/api', excludes: [], stack: {}, tmpDir: '/tmp/cache' });
-  // I4-01: the vendor dependency-directory exclusion is UNCONDITIONAL (the
-  // analyzer never traverses the dependency population) — application
-  // analysis scope is unchanged.
-  assert.ok(noExcludes.includes('        - */vendor/*'), 'vendor dependency exclusion always emitted');
-  assert.ok(noExcludes.includes('        - /repo/api/vendor/*'), 'app-root vendor exclusion always emitted');
-  assert.ok(!noExcludes.some((l) => l.includes('fixtures')), 'no config-exclusion patterns when nothing configured');
+  assert.ok(!noExcludes.includes('    excludePaths:'), 'no excludePaths when nothing is excluded (no fabricated exclusion scope)');
+});
+
+test('I4-F01: composerDependencyDirs is the actual boundary — composer.json parent, existing dir, inside the analysis scope', () => {
+  const root = makeRepo({
+    'composer.json': '{}',
+    'vendor/autoload.php': '<?php',
+    'vendor/lib/x.php': '<?php',
+    // Application-owned source under a nested directory merely NAMED
+    // vendor with NO composer.json parent: never a dependency directory.
+    'src/vendor/OwnCode.php': '<?php',
+    // A nested composer app under the scope: its vendor IS managed.
+    'apps/backend/composer.json': '{}',
+    'apps/backend/vendor/autoload.php': '<?php',
+    // A composer app OUTSIDE the analysis scope: not part of the boundary.
+    'other/composer.json': '{}',
+    'other/vendor/autoload.php': '<?php',
+  });
+  try {
+    const whole = composerDependencyDirs(root, [root]);
+    assert.deepEqual(
+      whole.sort(),
+      [join(root, 'apps', 'backend', 'vendor'), join(root, 'other', 'vendor'), join(root, 'vendor')].sort(),
+      'every Composer-managed vendor dir under the whole-repo scope',
+    );
+    assert.ok(!whole.includes(join(root, 'src', 'vendor')), 'application-owned src/vendor is NOT excluded');
+    // Narrower scope: nothing under src has a composer.json parent — no
+    // boundary at all, nothing excluded, nothing fabricated.
+    const narrow = composerDependencyDirs(root, [join(root, 'src')]);
+    assert.deepEqual(narrow, [], 'vendor is not under the narrower analysis scope');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('I4-F01: a configured target inside an established dependency dir is disclosed, never silently swallowed', () => {
+  const root = makeRepo({
+    'composer.json': '{}',
+    'vendor/autoload.php': '<?php',
+    'vendor/lib/x.php': '<?php',
+    'src/a.php': '<?php',
+  });
+  try {
+    const target = join(root, 'vendor', 'lib');
+    const plan = planPhpstanRun(root, [target]);
+    assert.equal(plan.action, 'run');
+    if (plan.action === 'run') {
+      assert.deepEqual(plan.dependencyDirs, [join(root, 'vendor')]);
+      assert.equal(plan.limitations.length, 1, 'the conflict is disclosed');
+      assert.match(plan.limitations[0] ?? '', /lies inside the Composer-managed dependency directory/);
+    }
+    const conflicts = targetsInsideDependencyDirs([target, join(root, 'src')], [join(root, 'vendor')]);
+    assert.equal(conflicts.length, 1, 'only the target inside the dependency dir conflicts');
+    assert.equal(conflicts[0]?.target, target);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('I4-F01: narrower targets than the app root carry no dependency-dir boundary (nothing traversed, nothing excluded)', () => {
+  const root = makeRepo({
+    'composer.json': '{}',
+    'vendor/autoload.php': '<?php',
+    'src/a.php': '<?php',
+  });
+  try {
+    const plan = planPhpstanRun(root, [join(root, 'src')]);
+    assert.equal(plan.action, 'run');
+    if (plan.action === 'run') {
+      assert.deepEqual(plan.dependencyDirs, [], 'vendor is not under the analysis scope');
+      assert.equal(plan.limitations.length, 0);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // --- I-02: output integrity ---
