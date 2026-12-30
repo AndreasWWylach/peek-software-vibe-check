@@ -42,6 +42,28 @@ import { isAbsolute, join } from 'node:path';
 import { readLine } from './secretClassify.mjs';
 import { severityRank } from './scoring.mjs';
 
+/**
+ * I5-F02: the positively supported PHPStan diagnostic population.
+ *
+ * Source evidence: the PHPStan provider's admission contract
+ * (`PHPSTAN_KEEP_RE` in `src/providers/phpstan.mjs`) admits ONLY
+ * undefined-symbol families — `(method|class|function|property|constant|
+ * variable|trait|interface).(notFound|undefined)` — as findings; every other
+ * diagnostic identifier is excluded at admission. Those families are
+ * application-correctness diagnostics (a referenced symbol the analyzer
+ * could not resolve), which legitimately supports the review disposition
+ * below.
+ *
+ * The two regular expressions MUST remain behaviorally identical.
+ * `tests/increment5-closure.test.mjs` pins their source-text equality; any
+ * change to one without the other fails that control. Findings OUTSIDE the
+ * population (future admission changes, constructed fixtures) fall through
+ * to the ordinary assessment path — review mode is never granted on
+ * diagnostic identity alone.
+ * @type {RegExp}
+ */
+export const SUPPORTED_PHPSTAN_DIAGNOSTIC_RE = /(method|class|function|property|constant|variable|trait|interface)\.(notFound|undefined)/;
+
 /** @typedef {import('./types.mjs').Finding} Finding */
 
 /** @typedef {'confirmed' | 'suspected' | 'hardening' | 'informational' | 'unsupported' | 'suppressed'} Disposition */
@@ -389,14 +411,21 @@ export function assessFinding(finding) {
   const artifactRole = finding.inTests === true ? 'test' : 'production';
   const evidence = evidenceFor(finding, artifactRole);
 
-  // I5-01: PHPStan hallucination-class diagnostics (undefined method/class/
-  // function/property/…) are potentially meaningful application-correctness
-  // signals. They receive PROPORTIONATE engineering consideration — a review
-  // obligation (examine + document a decision) — WITHOUT blanket defect
-  // promotion: the analyzer observation does not establish runtime behavior,
-  // exposure or exploitability, and analyzer severity/confidence carry no
-  // defect authority. Reported and unscored (advisory policy unchanged).
-  if (finding.source.provider === 'phpstan') {
+  // I5-01/I5-F02: PHPStan application-correctness diagnostics (undefined
+  // method/class/function/property/constant/variable/trait/interface) are
+  // potentially meaningful engineering signals. They receive PROPORTIONATE
+  // consideration — a review obligation (examine + document a decision) —
+  // WITHOUT blanket defect promotion: the analyzer observation does not
+  // establish runtime behavior, exposure or exploitability, and analyzer
+  // severity/confidence carry no defect authority. Reported and unscored
+  // (advisory policy unchanged). Review mode is granted ONLY for the
+  // positively supported diagnostic population (SUPPORTED_PHPSTAN_DIAGNOSTIC_RE,
+  // the provider's own admission families); anything else keeps the ordinary
+  // assessment path — no inference from diagnostic identity alone.
+  if (
+    finding.source.provider === 'phpstan' &&
+    SUPPORTED_PHPSTAN_DIAGNOSTIC_RE.test(String(finding.source.ruleId ?? ''))
+  ) {
     return {
       disposition: 'informational',
       mode: 'review',

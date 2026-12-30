@@ -620,7 +620,7 @@ test('B3-F06 authority: unknown-severity evidence stays visible and merged autho
   const osvFinding = {
     id: 'osv:django:PyPI', kind: 'dependency', file: 'requirements.txt', line: null, column: null,
     severity: 'critical', pillar: 'security', teardownId: null,
-    title: 'django: CVE-2019-19844', message: '1 primary identifier(s), 2 identifier(s)', fixSummary: 'Upgrade django beyond 3.0.0',
+    title: 'django: CVE-2019-19844', message: '1 primary identifier(s), 2 identifier(s)', fixSummary: 'The advisory record reports the affected version: 3.0.0. Reported evidence, not an independently verified compatible upgrade target — consult the advisory or ecosystem database, establish a non-vulnerable release suitable for this project, then upgrade and re-scan.',
     source: { provider: 'osv', ruleId: 'CVE-2019-19844' }, dependency: { package: 'django', version: '3.0.0', ecosystem: 'PyPI', cveIds: ['CVE-2019-19844', 'CVE-2099-1'], primaryIds: ['CVE-2019-19844'], groups: [{ primary: 'CVE-2019-19844', identifiers: ['CVE-2019-19844'] }] },
   };
   const merged = dedupeFindings([trivyFinding, osvFinding]);

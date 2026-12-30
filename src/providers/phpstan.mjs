@@ -79,7 +79,10 @@ const FRAMEWORK_EXTENSIONS = /** @type {Record<string, string>} */ ({
 const VENDORED_EXT_ROOT = fileURLToPath(new URL('../../rules/vendored/phpstan', import.meta.url));
 
 /** Identifiers that are the high-signal "hallucination" class (undefined X). */
-const PHPSTAN_KEEP_RE = /(method|class|function|property|constant|variable|trait|interface)\.(notFound|undefined)/;
+// The admitted diagnostic population (undefined-symbol families). Kept
+// behaviorally identical to SUPPORTED_PHPSTAN_DIAGNOSTIC_RE in
+// ../assessment.mjs — pinned by tests/increment5-closure.test.mjs.
+export const PHPSTAN_KEEP_RE = /(method|class|function|property|constant|variable|trait|interface)\.(notFound|undefined)/;
 
 /**
  * I4-01: the analyzer's own documented memory-limit recommendation

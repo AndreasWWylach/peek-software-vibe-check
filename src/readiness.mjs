@@ -46,23 +46,20 @@ export function countCodeReadiness(codeFindings) {
     medium: { defect: 0, unresolved: 0 },
     low: { defect: 0, unresolved: 0 },
   };
-  // I5-01: repeated observations of the SAME defect identity (same teardown
-  // or hygiene rule) are related locations, not independent defects — they
-  // contribute ONE distinct defect identity per severity. Independent risk
-  // contributions require an established basis.
-  /** @type {Set<string>} */
-  const defectIdentities = new Set();
-  /** @type {Set<string>} */
-  const unresolvedIdentities = new Set();
+  // I5-F01: readiness counting is OCCURRENCE-based. The I5 category-level
+  // deduplication (same teardown/rule identity = one defect) was withdrawn:
+  // sharing a teardown ID or analyzer rule ID does not establish that two
+  // findings describe the same underlying defect, and the engine has no
+  // defect-equivalence predicate beyond the existing identity contracts.
+  // Repeated representations of an ESTABLISHED identical occurrence are
+  // already merged upstream by the findings pipeline (observation/finding
+  // identity — the accepted conservative non-merging contract); readiness
+  // counts every eligible finding occurrence it receives. No speculative
+  // cross-provider or category-level equivalence is introduced.
   for (const finding of codeFindings) {
     const authority = authorityOf(finding);
-    const identity = finding.teardownId
-      ? `td:${finding.teardownId}`
-      : finding.source?.ruleId
-        ? `hy:${finding.source.ruleId}`
-        : `other:${finding.kind}:${finding.id}`;
     if (authority === 'defect') {
-      defectIdentities.add(`${identity}@${finding.severity}`);
+      counts[finding.severity].defect += 1;
       continue;
     }
     if (authority !== 'unresolved') continue; // non-defect / excluded — no restriction
@@ -71,15 +68,7 @@ export function countCodeReadiness(codeFindings) {
     // hardening (harden mode is an evaluate-don't-fix disposition).
     if (finding.pillar !== 'security') continue;
     if (finding.assessment?.disposition === 'hardening') continue;
-    unresolvedIdentities.add(`${identity}@${finding.severity}`);
-  }
-  for (const key of defectIdentities) {
-    const severity = /** @type {Severity} */ (key.slice(key.lastIndexOf('@') + 1));
-    counts[severity].defect += 1;
-  }
-  for (const key of unresolvedIdentities) {
-    const severity = /** @type {Severity} */ (key.slice(key.lastIndexOf('@') + 1));
-    counts[severity].unresolved += 1;
+    counts[finding.severity].unresolved += 1;
   }
   return {
     criticalDefects: counts.critical.defect,
@@ -148,7 +137,7 @@ export function computeReadiness({ deps, code, ci, appCheckOff, disabledCount, c
   // committed CI configuration is MEASURED, not enforcement — the conditions
   // never claim tests/checks are or are not enforced elsewhere.
   if (ci.noPipeline) {
-    conditions.push('No CI pipeline — no CI configuration is committed; automated enforcement of tests and checks on every change is not established.');
+    conditions.push('No CI pipeline — no CI configuration was found in the inspected repository; automated enforcement of tests and checks on every change is not established.');
   } else if (ci.noTests) {
     conditions.push('No recognized test invocation in the inspected CI configuration — test execution in CI is not established.');
   } else if (ci.noCoverage) {

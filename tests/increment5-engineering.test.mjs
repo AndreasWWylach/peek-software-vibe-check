@@ -10,8 +10,8 @@
  *   by advisory policy) and is never lexically promoted;
  * - PHPStan application-correctness diagnostics receive PROPORTIONATE review
  *   consideration without blanket defect promotion or runtime conclusions;
- * - related locations of one defect are one readiness identity, not
- *   independent defects;
+ * - readiness counts OCCURRENCES (category-level dedup withdrawn in the
+ *   I5 correctness closure);
  * - dependency guidance uses established fixed-version evidence only;
  * - SQL remediation separates value parameterization from identifier
  *   allowlisting;
@@ -111,7 +111,7 @@ test('I5-01: PHPStan correctness diagnostics are meaningful review signals — n
   assert.ok(!markdown.includes('Awareness-only'), 'not an awareness-only entry');
 });
 
-test('I5-01: related locations of one defect are ONE readiness identity; distinct defects count separately', () => {
+test('I5-01 (I5-F01 corrected): readiness counts OCCURRENCES — category identity never conflates distinct findings', () => {
   const confirmed = {
     disposition: 'confirmed',
     mode: 'fix',
@@ -121,17 +121,28 @@ test('I5-01: related locations of one defect are ONE readiness identity; distinc
     evidence: { origin: 'application-evidence', proposition: 'defect-demonstrated', trustBoundary: 'unknown', limitations: [] },
     confirmation: 'defect',
   };
-  const same = [
-    finding({ id: 'a1', file: 'a.ts', assessment: { ...confirmed, evidence: { ...confirmed.evidence } } }),
-    finding({ id: 'a2', file: 'b.ts', assessment: { ...confirmed, evidence: { ...confirmed.evidence } } }),
+  const ev = () => ({ ...confirmed, evidence: { ...confirmed.evidence } });
+  // Two independent findings sharing one teardown ID remain distinct
+  // occurrences — the withdrawn category-level dedup must not re-enter.
+  const sharedTd = [
+    finding({ id: 'a1', file: 'a.ts', teardownId: 'TD-008', assessment: ev() }),
+    finding({ id: 'a2', file: 'b.ts', teardownId: 'TD-008', assessment: ev() }),
   ];
-  const counts = countCodeReadiness(/** @type {any} */ (same));
-  assert.equal(counts.criticalDefects, 1, 'two locations, one defect identity');
-  const distinct = [
-    ...same,
-    finding({ id: 'a3', teardownId: 'TD-002', assessment: { ...confirmed, evidence: { ...confirmed.evidence } } }),
+  assert.equal(countCodeReadiness(/** @type {any} */ (sharedTd)).criticalDefects, 2, 'same teardown, two occurrences');
+  // Two independent hygiene findings sharing one analyzer rule ID remain distinct.
+  const sharedRule = [
+    finding({ id: 'h1', file: 'a.ts', teardownId: null, source: { provider: 'gosec', ruleId: 'G101' }, assessment: ev() }),
+    finding({ id: 'h2', file: 'b.ts', teardownId: null, source: { provider: 'gosec', ruleId: 'G101' }, assessment: ev() }),
   ];
-  assert.equal(countCodeReadiness(/** @type {any} */ (distinct)).criticalDefects, 2, 'distinct teardowns are distinct defects');
+  assert.equal(countCodeReadiness(/** @type {any} */ (sharedRule)).criticalDefects, 2, 'same rule, two occurrences');
+  // Distinct occurrences within the same file remain distinct.
+  const sameFile = [
+    finding({ id: 's1', file: 'a.ts', line: 1, teardownId: 'TD-008', assessment: ev() }),
+    finding({ id: 's2', file: 'a.ts', line: 2, teardownId: 'TD-008', assessment: ev() }),
+  ];
+  assert.equal(countCodeReadiness(/** @type {any} */ (sameFile)).criticalDefects, 2, 'same file, two occurrences');
+  const mixed = [...sharedTd, finding({ id: 'a3', teardownId: 'TD-002', assessment: ev() })];
+  assert.equal(countCodeReadiness(/** @type {any} */ (mixed)).criticalDefects, 3, 'distinct teardowns are distinct defects');
 });
 
 test('I5-02: dependency guidance communicates established fixed-version evidence only (trivy FixedVersion persisted, absent = disclosed)', () => {
@@ -153,8 +164,8 @@ test('I5-02: dependency guidance communicates established fixed-version evidence
   assert.equal(known?.dependency?.fixedVersion, '1.2.0', 'established fixed version persisted');
   assert.equal(unknown?.dependency?.fixedVersion, null, 'absent fixed version is null, never fabricated');
   const { markdown } = renderFixPrompts(/** @type {import('../src/types.mjs').Report} */ ({ engine: { name: 'vibe-check', version: '0.1.0', commit: 't' }, generatedAt: '2026-12-29T00:00:00Z', findings }));
-  assert.ok(markdown.includes('fixed in 1.2.0'), 'established evidence communicated');
-  assert.ok(markdown.includes('fixed version not established by the advisory record'), 'absence disclosed, never guessed');
+  assert.ok(markdown.includes('advisory-record fixed version: 1.2.0'), 'established evidence communicated');
+  assert.ok(markdown.includes('advisory-record fixed version: not established'), 'absence disclosed, never guessed');
   assert.ok(!markdown.includes('same major range'), 'no fabricated compatible upgrade targeting');
   assert.ok(markdown.includes('Exploitability and reachability'), 'exploitability/reachability uncertainty preserved');
 });

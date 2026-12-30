@@ -476,7 +476,7 @@ export function renderMarkdown(report) {
   if (advisories.length > 0) {
     lines.push('');
     lines.push('## Advisories (not scored)');
-    lines.push('_Informational — these do not affect the risk score. They are noted for awareness, not as defects._');
+    lines.push('_Informational — these do not affect the risk score and are not defects. Their recorded assessment mode is authoritative: review-mode observations are engineering REVIEW assignments (examine and document a decision; the finding may remain), while awareness-only observations (mode "none") expect no action._');
     renderFindingBlocks(lines, advisories);
   }
 
@@ -1014,7 +1014,11 @@ function formatFinding(finding) {
   // Non-confirmed dispositions render their recorded limitation inline — a
   // reported-but-not-scored observation must never look like a verdict.
   if (disposition && disposition !== 'confirmed' && disposition !== 'hardening' && finding.assessment?.rationale) {
-    parts.push(`  - ${DISPOSITION_BADGE[disposition] ?? 'ℹ️'} **${disposition}** — ${finding.assessment.rationale}`);
+    const modeNote =
+      disposition === 'informational' && finding.assessment.mode
+        ? ` (assessed mode: ${finding.assessment.mode})`
+        : '';
+    parts.push(`  - ${DISPOSITION_BADGE[disposition] ?? 'ℹ️'} **${disposition}**${modeNote} — ${finding.assessment.rationale}`);
   }
   if (finding.teardownId) {
     parts.push(`  → ${teardownPath(finding.teardownId)}`);
@@ -1121,7 +1125,11 @@ function formatFindingGroup(key, findings) {
   }
   const disposition = first.assessment?.disposition;
   if (disposition && disposition !== 'confirmed' && disposition !== 'hardening' && first.assessment?.rationale) {
-    lines.push(`  - ${DISPOSITION_BADGE[disposition] ?? 'ℹ️'} **${disposition}** — ${first.assessment.rationale}`);
+    const modeNote =
+      disposition === 'informational' && first.assessment.mode
+        ? ` (assessed mode: ${first.assessment.mode})`
+        : '';
+    lines.push(`  - ${DISPOSITION_BADGE[disposition] ?? 'ℹ️'} **${disposition}**${modeNote} — ${first.assessment.rationale}`);
   }
   if (first.teardownId) lines.push(`  → ${teardownPath(first.teardownId)}`);
   for (const finding of findings) lines.push(`  - \`${location(finding)}\``);

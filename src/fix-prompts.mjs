@@ -308,7 +308,7 @@ export function renderFixPrompts(report) {
           const pkg = /** @type {{ package: string; ecosystem: string | null; cveIds: string[]; version: string | null; fixedVersion: string | null }} */ (location);
           const cves = pkg.cveIds.length > 0 ? ` (${pkg.cveIds.join(', ')})` : '';
           const version = pkg.version ? ` — observed ${pkg.version}` : '';
-          const fixed = pkg.fixedVersion ? ` — fixed in ${pkg.fixedVersion}` : ' — fixed version not established by the advisory record';
+          const fixed = pkg.fixedVersion ? ` — advisory-record fixed version: ${pkg.fixedVersion}` : ' — advisory-record fixed version: not established';
           return `- \`${pkg.package}\`${pkg.ecosystem ? ` [${pkg.ecosystem}]` : ''}${version}${fixed}${cves}`;
         }
         const loc = /** @type {{ file: string; line: number | null; note: string }} */ (location);
@@ -395,6 +395,15 @@ export function renderFixPrompts(report) {
       }
       if (group.message) {
         lines.push(group.message);
+        lines.push('');
+      }
+      // I5-F04: where potentially useful remediation information is retained
+      // for an awareness-only observation, it is presented as CONDITIONAL
+      // information — never as an assigned action. The entry must not issue
+      // an unconditional modification instruction while stating that no
+      // action is expected.
+      if (group.fixSummary) {
+        lines.push(`**Conditional information (not an assigned action):** ${group.fixSummary}`);
         lines.push('');
       }
       lines.push('**No action:** recorded for awareness only — no modification is expected.');

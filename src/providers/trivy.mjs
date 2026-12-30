@@ -259,7 +259,11 @@ export function analyzeTrivyOutput(stdout, repoRoot) {
       if (rawInstalled !== undefined && rawInstalled !== null && typeof rawInstalled !== 'string') analysis.invalidIdentities += 1;
       if (rawFixed !== undefined && rawFixed !== null && typeof rawFixed !== 'string') analysis.invalidIdentities += 1;
       const installed = typeof rawInstalled === 'string' ? rawInstalled : null;
-      const fixed = typeof rawFixed === 'string' ? rawFixed : null;
+      // I5-02/F03: the advisory record's fixed-version information is
+      // bounded reported evidence (same bound as the legacy parser) — never
+      // an interpreted compatible upgrade target.
+      const fixed =
+        typeof rawFixed === 'string' && rawFixed.length > 0 && rawFixed.length <= 200 ? rawFixed : null;
       const title =
         typeof vuln.Title === 'string' && vuln.Title.length > 0
           ? vuln.Title
@@ -570,9 +574,11 @@ function toVulnFinding(v) {
     advisory: v.advisory,
     title: v.title.length > REPRESENTATION_BOUNDS.title ? v.title.slice(0, REPRESENTATION_BOUNDS.title) : v.title,
     message: v.description !== null && v.description.length > REPRESENTATION_BOUNDS.message ? v.description.slice(0, REPRESENTATION_BOUNDS.message) : v.description,
-    fixSummary: v.fixed ? `Upgrade ${v.pkgName} beyond ${v.fixed}` : null,
+    fixSummary: v.fixed
+      ? `The advisory record reports a fixed version: ${v.fixed}. This is reported evidence, not an independently verified compatible upgrade target — establish the non-vulnerable release suitable for this project, then upgrade and re-scan.`
+      : null,
     source: { provider: 'trivy', ruleId: v.cveId },
-    dependency: { package: v.pkgName, version: v.installed, ecosystem: v.ecosystem, cveIds: [v.cveId] },
+    dependency: { package: v.pkgName, version: v.installed, ecosystem: v.ecosystem, cveIds: [v.cveId], fixedVersion: v.fixed },
   };
 }
 
@@ -682,7 +688,9 @@ function vulnFinding(vuln, file, ecosystem) {
     teardownId: null,
     title: vuln.Title ? String(vuln.Title) : `${pkgName}: ${cveId}`,
     message: vuln.Description ? String(vuln.Description) : null,
-    fixSummary: fixedVersion ? `Upgrade ${pkgName} beyond ${fixedVersion}` : null,
+    fixSummary: fixedVersion
+      ? `The advisory record reports a fixed version: ${fixedVersion}. This is reported evidence, not an independently verified compatible upgrade target — establish the non-vulnerable release suitable for this project, then upgrade and re-scan.`
+      : null,
     source: { provider: 'trivy', ruleId: cveId },
     dependency: { package: pkgName, version, ecosystem, cveIds: [cveId], fixedVersion },
   };

@@ -645,7 +645,9 @@ function toFinding(item) {
     teardownId: null,
     title: item.title ?? `Vulnerable dependency ${item.name}`,
     message: uniqueCves.length > 0 ? `${uniquePrimaries.length} primary identifier(s), ${uniqueCves.length} identifier(s)` : null,
-    fixSummary: item.version ? `Upgrade ${item.name} beyond ${item.version}` : `Upgrade ${item.name}`,
+    fixSummary: item.version
+      ? `The advisory record reports the affected version: ${item.version}. Reported evidence, not an independently verified compatible upgrade target — consult the advisory or ecosystem database, establish a non-vulnerable release suitable for this project, then upgrade and re-scan.`
+      : `Consult the advisory or ecosystem database, establish a non-vulnerable release suitable for this project, then upgrade and re-scan.`,
     source: { provider: 'osv', ruleId: uniqueCves[0] ?? null },
     dependency: {
       package: item.name,
@@ -760,7 +762,9 @@ export function parseOsvJson(stdout, repoRoot) {
         teardownId: null,
         title: titles[0] ?? uniqueCves[0] ?? `Vulnerable dependency ${name}`,
         message: uniqueCves.length > 0 ? `${uniquePrimaries.length} advisory group(s), ${uniqueCves.length} identifier(s)` : null,
-        fixSummary: version ? `Upgrade ${name} beyond ${version}` : `Upgrade ${name}`,
+        fixSummary: version
+          ? `The advisory record reports the affected version: ${version}. Reported evidence, not an independently verified compatible upgrade target — consult the advisory or ecosystem database, establish a non-vulnerable release suitable for this project, then upgrade and re-scan.`
+          : `Consult the advisory or ecosystem database, establish a non-vulnerable release suitable for this project, then upgrade and re-scan.`,
         source: { provider: 'osv', ruleId: uniqueCves[0] ?? null },
         dependency: { package: name, version, ecosystem, cveIds: uniqueCves, primaryIds: uniquePrimaries, groups: advisoryGroups },
       });

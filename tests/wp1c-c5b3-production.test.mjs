@@ -20,7 +20,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run } from '../src/run.mjs';
@@ -97,6 +97,24 @@ test('C5-B3 production chain: osv findings + trivy findings/secret, schema-valid
     const depFindings = report.findings.filter((f) => f.kind === 'dependency' && f.dependency?.package === 'django');
     assert.ok(depFindings.length > 0, 'canonical dependency finding present');
     assert.ok(depFindings.some((f) => f.dependency?.ecosystem === 'PyPI'), 'ecosystem preserved');
+
+    // I5-F03 (real analyzer evidence, canonical output path): reported
+    // fixed-version information is evidence — never an instruction to
+    // upgrade beyond an unverified target, and never fabricated.
+    for (const f of report.findings.filter((x) => x.kind === 'dependency')) {
+      const fix = f.fixSummary ?? '';
+      assert.ok(!fix.includes('beyond'), 'no unsupported upgrade-beyond instruction');
+      if (fix !== '') {
+        assert.ok(
+          /advisory record reports|Consult the advisory/.test(fix),
+          'evidence-qualified remediation intent',
+        );
+      }
+      const fixed = f.dependency?.fixedVersion ?? null;
+      assert.ok(fixed === null || typeof fixed === 'string', 'fixedVersion persisted as bounded evidence or null');
+    }
+    const auditText = existsSync(join(outDir, 'AUDIT-REPORT.md')) ? readFileSync(join(outDir, 'AUDIT-REPORT.md'), 'utf8') : '';
+    assert.ok(!auditText.includes(' beyond '), 'AUDIT carries no upgrade-beyond instruction');
 
     // Secret advisory from trivy (or merged corroboration) + non-persistence.
     const secretFindings = report.findings.filter((f) => f.kind === 'hygiene' && /github-pat|GitHub/.test(`${f.title ?? ''} ${f.source?.ruleId ?? ''}`));
