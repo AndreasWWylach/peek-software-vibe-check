@@ -5,8 +5,9 @@ docs/
 # Windows download metadata sidecars
 *:Zone.Identifier
 
-# Dependencies
+# Dependencies and compilation artifacts
 node_modules/
+dist/
 
 # Scan output artifacts (generated locally at scan time, never committed)
 peek-report.json

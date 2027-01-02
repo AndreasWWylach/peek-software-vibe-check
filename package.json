@@ -1,0 +1,21 @@
+{
+  "name": "vibe-check",
+  "version": "0.0.0",
+  "private": true,
+  "description": "peek.software Vibe Check — engineering intelligence for AI-assisted software development (v0.2.0 development baseline).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "clean": "node scripts/clean-dist.mjs",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test \"dist/test/**/*.test.js\""
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  }
+}
