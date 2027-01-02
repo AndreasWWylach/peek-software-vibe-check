@@ -1,21 +1,25 @@
+# Internal design and derivation documents — local-only, kept out of the public
+# repository (docs/ carries the approved engineering foundation for this worktree).
+docs/
+
+# Windows download metadata sidecars
+*:Zone.Identifier
+
 # Dependencies
 node_modules/
 
-# Engine output artifacts (generated at scan time, never committed)
+# Scan output artifacts (generated locally at scan time, never committed)
 peek-report.json
 AUDIT-REPORT.md
+FIX-PROMPTS.md
 
-# Logs + OS cruft
+# Local evidence, credentials and environment secrets
+evidence/
+.evidence/
+.env
+.env.*
+
+# Logs, coverage and OS cruft
 *.log
-.DS_Store
-
-# Coverage / temp
 coverage/
-.tmp/
-
-# Internal planning & research notes (not part of the public repo)
-internal/
-examples/tmp-tenant-e2e/
-
-# Internal design/derivation docs — kept out of the public repo.
-docs/
+.DS_Store
